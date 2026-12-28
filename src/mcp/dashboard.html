@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>irippybox • Session</title>
+<style>
+:root {color-scheme:light dark;font:14px/1.5 system-ui;--line:color-mix(in srgb,currentColor 18%,transparent)}
+body {margin:16px}
+header,form,nav {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+h1 {font-size:19px;margin:0 auto 0 0;letter-spacing:-.5px}
+h2 {font-size:14px;font-weight:600;margin:16px 0 6px}
+button,input,select {font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:7px;padding:5px 10px;max-width:100%;box-sizing:border-box}
+button {cursor:pointer}
+button:disabled {cursor:default;opacity:.55}
+button:hover {background:var(--line)}
+button[aria-pressed=true] {color:white;background:#16685a}
+pre {white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;background:color-mix(in srgb,currentColor 5%,transparent);padding:12px;border-radius:8px}
+pre:empty {display:none}
+#jobs,#symbols {max-height:150px;overflow:auto}
+#symbols,form,.controls {margin-top:10px}
+.controls {display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.danger {color:light-dark(#a02b19,#ffad98)}
+#confirm:not([hidden]) {border:1px solid var(--line);border-radius:8px;padding:10px;margin:12px 0}
+#table {max-height:245px;overflow:auto}
+table {border-collapse:collapse;font:13px/1.6 monospace;width:100%}
+th,td {border-bottom:1px solid var(--line);padding:5px 10px;text-align:left;white-space:pre;max-width:300px;overflow:auto}
+th {background:color-mix(in srgb,currentColor 7%,transparent)}
+figure {margin:10px 0}
+.bar {display:grid;grid-template-columns:54px 1fr 90px;gap:8px;align-items:center;font:12px/1.6 monospace}
+.bar span:last-child {overflow:hidden;text-overflow:ellipsis;text-align:right}
+.bar i {height:9px;background:light-dark(#187b69,#71cbaf);border-radius:2px}
+summary {cursor:pointer;font-weight:600}
+details {margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+input {flex:1;min-width:120px}
+small {opacity:.7}
+</style>
+<header><h1 id="title">Session</h1><small id="status" role="status">Connecting…</small><button id="refresh">Refresh</button></header>
+<pre id="summary"></pre>
+<div id="confirm" hidden>
+  <strong id="warning"></strong>
+  <div class="controls"><button id="back">Go back</button><button id="apply" class="danger">Confirm</button></div>
+</div>
+<small id="notice" role="status"></small>
+<header><h2>Jobs</h2><input type="search" id="filter" aria-label="Filter jobs" placeholder="Filter by number or status"></header>
+<nav id="jobs" aria-label="Jobs"></nav>
+<details><summary>Recent durations</summary><figure id="duration"></figure></details>
+<section id="viewer" hidden>
+  <header><h2 id="job"></h2><button id="cancel" class="danger" hidden>Cancel job</button></header>
+  <form id="search">
+    <select id="stream" aria-label="Output"><option>stdout</option><option>stderr</option></select>
+    <input id="query" aria-label="Find lines" placeholder="Find text or leave empty for tail">
+    <button>Read log</button>
+    <button id="receipt" type="button">Receipt</button>
+  </form>
+  <div class="controls">
+    <button id="first">From start</button>
+    <button id="more" disabled>Next 8 KiB</button>
+    <small id="range" role="status"></small>
+  </div>
+  <pre id="log" tabindex="0"></pre>
+</section>
+<details>
+  <summary>Python workspace</summary>
+  <form id="inspect"><input id="variable" placeholder="Variable name" aria-label="Variable"><button>Inspect</button>
+    <button id="names" type="button">List variables</button></form>
+  <nav id="symbols" aria-label="Variable names"></nav>
+  <pre id="value"></pre>
+  <div id="table" tabindex="0"></div>
+  <div id="plot" hidden>
+    <label>Plot preview <select id="column"></select></label>
+    <figure id="chart"></figure>
+  </div>
+  <div class="controls">
+    <button id="interrupt">Interrupt current cell</button>
+    <button id="reset" class="danger">Reset Python</button>
+  </div>
+</details>
+<details><summary>Progress and handoff</summary><pre id="history"></pre></details>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+let nextId = 0, selected, timer, generation = 0, jobs = [], nextOffset = 0;
+const pending = new Map();
+function send(message) {
+  parent.postMessage({jsonrpc:"2.0", ...message}, "*");
+}
+function request(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = ++nextId;
+    const timeout = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("No response from host"));
+    }, 15000);
+    pending.set(id, reply => {
+      clearTimeout(timeout);
+      if (reply.error) reject(new Error(reply.error.message));
+      else resolve(reply.result);
+    });
+    send({method, params, id});
+  });
+}
+function text(result) {
+  return (result.content || []).filter(item => item.type === "text").map(item => item.text).join("\n");
+}
+function tool(name, args = {}) {
+  return request("tools/call", {name, arguments:args});
+}
+function node(tag, text) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  return element;
+}
+function bars(target, items, unit = "") {
+  const scale = Math.max(1e-20, ...items.map(item => Math.abs(item.value)));
+  target.replaceChildren();
+  for (const {label, value} of items) {
+    const row = document.createElement("div");
+    row.className = "bar";
+    const bar = document.createElement("i");
+    bar.style.width = Math.abs(value) / scale * 100 + "%";
+    if (value < 0) bar.style.background = "#d56747";
+    const amount = node("span", String(value) + unit);
+    amount.title = amount.textContent;
+    row.append(node("span", label), bar, amount);
+    target.append(row);
+  }
+}
+function render(result) {
+  const {session, handoff, progress} = result.structuredContent || {};
+  jobs = result.structuredContent?.jobs || [];
+  el("title").textContent = session ? "Session · " + session : "Session";
+  el("summary").textContent = jobs.length ? handoff?.summary || "" : text(result) || "No jobs yet.";
+  el("history").textContent = JSON.stringify({handoff, progress}, null, 2);
+  const timed = jobs.filter(job => job.duration_ms != null);
+  bars(el("duration"), timed.slice(-12).map(job => ({label:"#"+job.id, value:job.duration_ms})), " ms");
+  showJobs();
+  el("status").textContent = result.isError ? "Unavailable" : jobs.filter(job => job.status === "running").length + " running";
+}
+function showJobs() {
+  el("jobs").replaceChildren();
+  const current = jobs.find(job => job.id === selected);
+  el("viewer").hidden = !current;
+  el("cancel").hidden = current?.status !== "running";
+  const filter = el("filter").value.trim().toLowerCase();
+  for (const job of [...jobs].reverse()) {
+    if (!("#" + job.id + " " + job.status).includes(filter)) continue;
+    const button = document.createElement("button");
+    const took = job.duration_ms == null ? "duration unknown" : (job.duration_ms/1000).toFixed(1) + "s";
+    button.textContent = "#" + job.id + " · " + job.status + " · " + took;
+    button.setAttribute("aria-pressed", String(selected === job.id));
+    button.onclick = () => {
+      selected = job.id;
+      for (const other of el("jobs").children) other.setAttribute("aria-pressed", String(other === button));
+      el("viewer").hidden = false;
+      el("job").textContent = "Job #" + selected;
+      el("cancel").hidden = job.status !== "running";
+      el("search").requestSubmit();
+    };
+    el("jobs").append(button);
+  }
+}
+el("filter").oninput = showJobs;
+async function refresh() {
+  if (el("refresh").disabled || document.hidden) return;
+  el("refresh").disabled = true;
+  try { render(await tool("resume")); }
+  catch (error) { el("status").textContent = error.message; }
+  finally { el("refresh").disabled = false; }
+}
+async function read(receipt, offset) {
+  const version = ++generation;
+  const query = el("query").value;
+  el("more").disabled = true;
+  el("range").textContent = "";
+  el("log").textContent = "Reading…";
+  try {
+    const selection = offset !== undefined ? {offset,limit:8192} : query ? {grep:query} : {tail:100};
+    const result = receipt ? await tool("receipt", {id:selected}) :
+      await tool("result", {id:selected, stream:el("stream").value, ...selection});
+    if (version !== generation) return;
+    const data = result.structuredContent || {};
+    el("log").textContent = receipt && data.receipt ?
+      JSON.stringify(data.receipt, null, 2) : text(result) || "No matching lines.";
+    if (Number.isInteger(data.next_offset)) {
+      nextOffset = data.next_offset;
+      el("more").disabled = data.eof;
+      el("range").textContent = [data.gap && "Missing bytes before page", data.partial_line && "Partial line",
+        "Bytes " + data.offset + "–" + nextOffset + " of " + data.total_bytes].filter(Boolean).join(" · ");
+    } else if (data.selection_truncated) el("range").textContent = "Partial selection";
+  } catch (error) { if (version === generation) el("log").textContent = error.message; }
+}
+el("first").onclick = () => read(false, 0);
+el("more").onclick = () => read(false, nextOffset);
+el("stream").onchange = () => read(false);
+el("search").onsubmit = event => { event.preventDefault(); read(false); };
+el("receipt").onclick = () => read(true);
+el("refresh").onclick = refresh;
+function tablePreview(table) {
+  el("table").replaceChildren();
+  el("plot").hidden = true;
+  if (!table?.columns?.length || !table.rows?.length) return;
+  const grid = document.createElement("table");
+  const header = grid.insertRow();
+  for (const label of table.columns) header.append(node("th", String(label)));
+  for (const row of table.rows) {
+    const line = grid.insertRow();
+    for (const value of row) line.insertCell().textContent = value === null ? "—" : String(value);
+  }
+  el("table").append(grid);
+  const select = el("column");
+  select.replaceChildren();
+  table.columns.forEach((column, index) => {
+    if (table.rows.every(row => Number.isFinite(row[index]))) select.add(new Option(column, index));
+  });
+  if (!select.length) return;
+  select.onchange = () => bars(el("chart"), table.rows.map((row, index) =>
+    ({label:String(index + 1), value:row[Number(select.value)]})));
+  select.onchange();
+  el("plot").hidden = false;
+}
+let inspection = 0;
+async function inspect(name) {
+  const version = ++inspection;
+  el("variable").value = name;
+  tablePreview(null);
+  try {
+    const result = await tool("inspect", name ? {name} : {});
+    if (version !== inspection) return;
+    const data = result.structuredContent || {};
+    el("value").textContent = data.symbols?.length ? "" : text(result);
+    if (!name) {
+      el("symbols").replaceChildren();
+      for (const item of data.symbols || []) {
+        const button = node("button", item.name + " · " + item.type);
+        button.onclick = () => inspect(item.name);
+        el("symbols").append(button);
+      }
+    }
+    tablePreview(data.table);
+  } catch (error) { if (version === inspection) el("value").textContent = error.message; }
+}
+el("names").onclick = () => inspect("");
+el("inspect").onsubmit = event => {
+  event.preventDefault();
+  inspect(el("variable").value.trim());
+};
+function confirmAction(action, args, warning) {
+  el("warning").textContent = warning;
+  el("confirm").hidden = false;
+  el("back").focus();
+  el("apply").onclick = async () => {
+    el("confirm").hidden = true;
+    el("apply").onclick = null;
+    try {
+      const result = await tool(action, args);
+      el("notice").textContent = text(result);
+      if (!result.isError && action === "reset") {
+        inspection++;
+        el("symbols").replaceChildren();
+        el("value").textContent = "";
+        tablePreview(null);
+      }
+      await refresh();
+    } catch (error) { el("notice").textContent = error.message; }
+  };
+}
+el("back").onclick = () => { el("confirm").hidden = true; el("apply").onclick = null; };
+el("cancel").onclick = () => confirmAction("cancel", {id:selected}, "Cancel job #" + selected + " and its process group?");
+el("interrupt").onclick = () => confirmAction("interrupt", {}, "Interrupt the current cell, even if another client started it?");
+el("reset").onclick = () => confirmAction("reset", {}, "Clear all Python state for this session? Shell jobs will remain.");
+window.addEventListener("message", event => {
+  const msg = event.data;
+  if (event.source !== parent || msg?.jsonrpc !== "2.0") return;
+  if (msg.method === "ui/notifications/tool-result") render(msg.params);
+  else if (msg.method === "ui/resource-teardown") {
+    clearInterval(timer);
+    send({id:msg.id, result:{}});
+  } else if (!msg.method && pending.has(msg.id)) {
+    pending.get(msg.id)(msg);
+    pending.delete(msg.id);
+  }
+});
+request("ui/initialize", {
+  appInfo:{name:"irippybox",version:"0.6.0"}, appCapabilities:{}, protocolVersion:"2026-01-26"
+}).then(host => {
+  send({method:"ui/notifications/initialized",params:{}});
+  el("status").textContent = "Ready";
+  if (host.hostCapabilities?.serverTools) timer = setInterval(refresh, 3000);
+}).catch(error => { el("status").textContent = error.message; });
+</script>
+</html>

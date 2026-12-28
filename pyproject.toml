@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "irippybox"
+version = "0.8.0rc1"
+description = "Python client for local irippybox sessions, background jobs and verification receipts"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.urls]
+Source = "https://github.com/horus14-wq/irippybox"
+Guide = "https://github.com/horus14-wq/irippybox/blob/main/GUIDE.md#python-client"
+
+[tool.setuptools]
+py-modules = ["irippybox"]
+package-dir = {"" = "python"}

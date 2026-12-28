@@ -1,0 +1,22 @@
+[package]
+name = "irippybox"
+version = "0.8.0-rc1"
+edition = "2024"
+rust-version = "1.88"
+description = "Persistent Python, queryable shell jobs and MCP tools for coding agents and humans"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10.9"
+tempfile = "3"
+toml_edit = "0.25"
+
+[profile.release]
+strip = true

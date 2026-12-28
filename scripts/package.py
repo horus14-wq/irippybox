@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Bundle an existing Linux executable and offline dependency notices."""
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+import platform
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tomllib
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def host_target():
+    if sys.platform != "linux":
+        raise ValueError("packaging is supported on Linux only")
+    machine = platform.machine()
+    if machine not in ("x86_64", "aarch64"):
+        raise ValueError("specify --target for this Linux architecture")
+    return f"{machine}-unknown-linux-gnu"
+
+
+def metadata(target):
+    result = subprocess.run(
+        ["cargo", "metadata", "--offline", "--locked", "--format-version", "1", "--filter-platform", target],
+        cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+    )
+    if result.returncode:
+        raise ValueError(f"offline cargo metadata failed: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def inventory(meta, lock):
+    packages = {package["id"]: package for package in meta["packages"]}
+    nodes = {node["id"]: node for node in meta["resolve"]["nodes"]}
+    root = meta["resolve"]["root"]
+    if root not in nodes:
+        raise ValueError("cargo metadata has no root dependency graph")
+    seen, pending = set(), [root]
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        if key not in nodes or key not in packages:
+            raise ValueError("cargo metadata has an incomplete dependency graph")
+        seen.add(key)
+        for dep in nodes[key]["deps"]:
+            if any(kind.get("kind") != "dev" for kind in dep["dep_kinds"]):
+                pending.append(dep["pkg"])
+    locked = {(item["name"], item["version"], item.get("source")): item
+              for item in lock["package"]}
+    result, files = [], []
+    for key in sorted(seen - {root}, key=lambda key: (packages[key]["name"], packages[key]["version"])):
+        package = packages[key]
+        name, version, source = package["name"], package["version"], package.get("source")
+        record = locked.get((name, version, source))
+        if record is None or not source or not record.get("checksum"):
+            raise ValueError(f"missing locked registry provenance for {name} {version}")
+        root_dir = Path(package["manifest_path"]).parent
+        licence = package.get("license")
+        declared_file = package.get("license_file")
+        candidates = [path for path in root_dir.iterdir() if path.is_file() and
+                      path.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE"))]
+        if declared_file:
+            declared = root_dir / declared_file
+            if not declared.is_file():
+                raise ValueError(f"declared licence file missing for {name} {version}")
+            candidates.append(declared)
+        candidates = sorted(set(candidates), key=lambda path: str(path))
+        license_files = [path for path in candidates if not path.name.upper().startswith("NOTICE")]
+        if not licence and not declared_file:
+            raise ValueError(f"missing licence declaration for {name} {version}")
+        if not license_files:
+            raise ValueError(f"missing licence text for {name} {version}; populate the offline cache")
+        paths = []
+        for index, path in enumerate(candidates):
+            # Avoid collisions and do not leak local source paths into the package.
+            package_path = f"licenses/{name}-{version}/{index:02}-{path.name}"
+            paths.append(package_path)
+            files.append((package_path, path.read_bytes(), 0o644))
+        result.append({"name": name, "version": version, "source": source,
+                       "checksum": record["checksum"], "license": licence,
+                       "license_files": paths})
+    return result, files
+
+
+def add(tar, name, data, mode=0o644):
+    info = tarfile.TarInfo("irippybox/" + name)
+    info.size = len(data)
+    info.mode = mode
+    info.mtime = 0
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    tar.addfile(info, io.BytesIO(data))
+
+
+def runtime_notices(target, rust_docs):
+    """Collect notices from the toolchain used to compile the release."""
+    if rust_docs is None:
+        if target.endswith("-musl"):
+            raise ValueError("a musl release requires --rust-docs from the build toolchain")
+        return []
+    docs = Path(rust_docs)
+    rust_licenses = sorted((docs / "licenses").glob("*.txt"))
+    if not rust_licenses:
+        raise ValueError("missing Rust toolchain license texts")
+    notices = [("licenses/rust/COPYRIGHT-library.html",
+                (docs / "COPYRIGHT-library.html").read_bytes(), 0o644)]
+    notices.extend((f"licenses/rust/licenses/{path.name}", path.read_bytes(), 0o644)
+                   for path in rust_licenses)
+    if target.endswith("-musl"):
+        for name in ("musl/COPYRIGHT", "libunwind/LICENSE.TXT"):
+            notices.append((f"licenses/{name}", (ROOT / "third_party" / name).read_bytes(), 0o644))
+    return notices
+
+
+def package(binary, output, target, meta=None, *, rust_docs=None):
+    binary = Path(binary)
+    output = Path(output)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError("--binary must name an existing executable")
+    if "linux" not in target:
+        raise ValueError("target must be a Linux Rust target")
+    lock_bytes = (ROOT / "Cargo.lock").read_bytes()
+    lock = tomllib.loads(lock_bytes.decode("utf-8"))
+    dependencies, licenses = inventory(meta if meta is not None else metadata(target), lock)
+    notices = runtime_notices(target, rust_docs)
+    binary_bytes = binary.read_bytes()
+    files = [
+        ("bin/irippybox", binary_bytes, 0o755),
+        ("python/irippybox.py", (ROOT / "python/irippybox.py").read_bytes(), 0o644),
+        ("skills/irippybox/SKILL.md", (ROOT / "skills/irippybox/SKILL.md").read_bytes(), 0o644),
+        ("README.md", (ROOT / "README.md").read_bytes(), 0o644),
+        ("GUIDE.md", (ROOT / "GUIDE.md").read_bytes(), 0o644),
+        ("LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644),
+        ("THIRD_PARTY_NOTICES.md", (ROOT / "THIRD_PARTY_NOTICES.md").read_bytes(), 0o644),
+        ("Cargo.lock", lock_bytes, 0o644),
+    ]
+    manifest = {"format": 1, "target": target,
+                "binary_sha256": hashlib.sha256(binary_bytes).hexdigest(),
+                "lockfile_sha256": hashlib.sha256(lock_bytes).hexdigest(),
+                "build_provenance": "supplied binary; relationship to lockfile not verified",
+                "dependencies": dependencies,
+                "runtime_notices": [path for path, _, _ in notices]}
+    files.append(("DEPENDENCIES.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(), 0o644))
+    files.extend(licenses)
+    files.extend(notices)
+    # Exclusive creation avoids overwriting an existing package.
+    with output.open("xb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed, mode="w") as tar:
+                for name, data, mode in sorted(files):
+                    add(tar, name, data, mode)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, help="existing irippybox executable")
+    parser.add_argument("--output", required=True, help="new .tar.gz file (never overwritten)")
+    parser.add_argument("--target", help="Rust Linux target triple; defaults to the current host")
+    parser.add_argument("--rust-docs", type=Path, help="build toolchain's share/doc/rust directory")
+    args = parser.parse_args()
+    try:
+        package(args.binary, args.output, args.target or host_target(), rust_docs=args.rust_docs)
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"package failed: {error}\n")
+    print(args.output)
+
+
+if __name__ == "__main__":
+    main()

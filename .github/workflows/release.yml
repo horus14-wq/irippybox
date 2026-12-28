@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Verify all checksums and publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]
+          cd dist
+          cat SHA256SUMS.* | sort -k2 > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 3
+          sha256sum --check --strict SHA256SUMS
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
+            irippybox_linux_amd64.tar.gz irippybox_linux_arm64.tar.gz *.whl SHA256SUMS \
+            --notes 'Download the Linux archive for your processor and SHA256SUMS. Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. Both bundles include the executable, Python SDK, agent skill and guide. Python 3.11 or newer is required. The wheel is an optional way to install just the SDK.'

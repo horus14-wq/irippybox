@@ -1,0 +1,216 @@
+//! Explicit execution policy. Never silently downgrade an unavailable profile.
+use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
+use std::env;
+use std::os::fd::RawFd;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+
+const BWRAP: &str = "/usr/bin/bwrap";
+// Sandbox tmpfs pages are host memory that the address-space limit does not
+// count. /tmp is capped at the memory limit, or at this default without one.
+const SCRATCH_BYTES: u64 = 256 * 1024 * 1024;
+const SHM_BYTES: &str = "16777216";
+const LIMITS: [&str; 3] = [
+    "IRIPPYBOX_MAX_ACTIVE",
+    "IRIPPYBOX_CPU_SECS",
+    "IRIPPYBOX_MEMORY_MB",
+];
+
+pub fn name() -> &'static str {
+    match env::var_os("IRIPPYBOX_PROFILE") {
+        None => "developer",
+        Some(s) if s == "developer" => "developer",
+        Some(s) if s == "restricted" => "restricted",
+        _ => "invalid",
+    }
+}
+
+fn limit(key: &str, max: u64) -> Result<Option<u64>> {
+    let Some(raw) = env::var_os(key) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        raw.to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|v| (1..=max).contains(v))
+            .with_context(|| format!("{key} must be in 1..={max}"))?,
+    ))
+}
+
+pub fn max_active() -> usize {
+    limit(LIMITS[0], 16).ok().flatten().unwrap_or(16) as usize
+}
+
+pub fn scope() -> Result<String> {
+    ensure!(
+        name() != "invalid",
+        "IRIPPYBOX_PROFILE must be developer or restricted"
+    );
+    let active = limit(LIMITS[0], 16)?.unwrap_or(16);
+    let cpu = limit(LIMITS[1], 86400)?.unwrap_or(0);
+    let mem = limit(LIMITS[2], 1048576)?.unwrap_or(0);
+    if name() == "developer" && (active, cpu, mem) == (16, 0, 0) {
+        return Ok(String::new());
+    }
+    Ok(format!("{}-{active}-{cpu}-{mem}", name()))
+}
+
+/// Capture explicit policy settings when emitting a client configuration.
+pub fn client_env() -> Result<BTreeMap<String, String>> {
+    scope()?;
+    let mut values = BTreeMap::new();
+    for key in [
+        "IRIPPYBOX_PROFILE",
+        LIMITS[0],
+        LIMITS[1],
+        LIMITS[2],
+        "IRIPPYBOX_VERIFY_APPROVAL",
+        "IRIPPYBOX_VERIFY_RULES",
+        "IRIPPYBOX_MAIRC",
+        "IRIPPYBOX_MCP_CONFIG",
+    ] {
+        match env::var(key) {
+            Ok(value) => {
+                if key == "IRIPPYBOX_VERIFY_APPROVAL" {
+                    ensure!(
+                        matches!(value.as_str(), "0" | "1"),
+                        "IRIPPYBOX_VERIFY_APPROVAL must be 0 or 1"
+                    );
+                }
+                // Clients can launch in another project. Pin the path chosen
+                // during setup without copying server definitions or secrets.
+                let value = if key == "IRIPPYBOX_MCP_CONFIG" {
+                    if value.is_empty() {
+                        continue;
+                    }
+                    std::path::absolute(value)?
+                        .to_str()
+                        .context("MCP configuration path is not UTF-8")?
+                        .to_owned()
+                } else {
+                    value
+                };
+                values.insert(key.to_owned(), value);
+            }
+            Err(env::VarError::NotPresent) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(values)
+}
+
+pub fn storage_name(session: &str) -> String {
+    match scope() {
+        Ok(s) if s.is_empty() => session.into(),
+        Ok(s) => format!("{s}:{session}"),
+        Err(_) => format!("invalid:{session}"),
+    }
+}
+
+pub fn command(original: Command) -> Result<Command> {
+    command_with_info(original, None)
+}
+
+pub fn worker(original: Command, info_fd: Option<RawFd>) -> Result<Command> {
+    command_with_info(original, info_fd)
+}
+
+fn command_with_info(mut original: Command, info_fd: Option<RawFd>) -> Result<Command> {
+    scope()?;
+    let cpu = limit(LIMITS[1], 86400)?;
+    let memory = limit(LIMITS[2], 1048576)?.map(|n| n * 1024 * 1024);
+    if name() == "restricted" {
+        let cwd = env::current_dir()?;
+        ensure!(
+            cwd.parent().is_some(),
+            "refuse to expose filesystem root as workspace"
+        );
+        ensure!(
+            Path::new(BWRAP).is_file(),
+            "restricted mode requires /usr/bin/bwrap"
+        );
+        if let Some(root) = crate::jobs::storage_root()? {
+            let root = root
+                .canonicalize()
+                .context("restricted job storage must exist")?;
+            ensure!(
+                !root.starts_with(&cwd) && !root.starts_with("/usr"),
+                "keep restricted job storage outside the exposed workspace and /usr"
+            );
+        }
+        let mut wrapper = Command::new(BWRAP);
+        wrapper
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            // The sandbox has no user database, so name lookups need these.
+            .env("USER", "user")
+            .env("LOGNAME", "user")
+            .env("LANG", "C.UTF-8")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+        wrapper.args([
+            "--unshare-user",
+            "--unshare-all",
+            "--disable-userns",
+            "--new-session",
+            "--die-with-parent",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            // /dev is itself a writable tmpfs: give shared memory its own
+            // bounded mount, then make the rest read-only.
+            "--size",
+            SHM_BYTES,
+            "--tmpfs",
+            "/dev/shm",
+            "--remount-ro",
+            "/dev",
+            "--size",
+            &memory.unwrap_or(SCRATCH_BYTES).to_string(),
+            "--tmpfs",
+            "/tmp",
+        ]);
+        if let Some(fd) = info_fd {
+            wrapper.args(["--as-pid-1", "--info-fd", &fd.to_string()]);
+        }
+        // Debian-style systems link many /usr/bin commands through here.
+        for path in ["/bin", "/lib", "/lib64", "/sbin", "/etc/alternatives"] {
+            if Path::new(path).exists() {
+                wrapper.args(["--ro-bind", path, path]);
+            }
+        }
+        wrapper
+            .arg("--ro-bind")
+            .arg(cwd)
+            .args(["/workspace", "--chdir", "/workspace", "--"])
+            .arg(original.get_program())
+            .args(original.get_args());
+        original = wrapper;
+    }
+    if cpu.is_some() || memory.is_some() {
+        // SAFETY: only setrlimit and errno access run between fork and exec.
+        unsafe {
+            original.pre_exec(move || {
+                for (resource, amount) in [(libc::RLIMIT_CPU, cpu), (libc::RLIMIT_AS, memory)] {
+                    if let Some(n) = amount {
+                        let cap = libc::rlimit {
+                            rlim_cur: n as _,
+                            rlim_max: n as _,
+                        };
+                        if libc::setrlimit(resource, &cap) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(original)
+}
