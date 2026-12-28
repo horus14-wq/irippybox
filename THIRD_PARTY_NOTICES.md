@@ -14,9 +14,10 @@ prove it was compiled from this lockfile; the package records the binary and
 lockfile SHA-256 digests separately for verification.
 
 The official Linux archives use Rust 1.100.1 and its static musl targets. The
-Rust library copyright report and license texts from the build toolchain are
-in `licenses/rust/`. The runtime notices are listed separately from Cargo
-dependencies in `DEPENDENCIES.json`.
+Rust library copyright report and the toolchain's full set of license texts
+are in `licenses/rust/`. See `COPYRIGHT-library.html` for the terms that apply
+to individual Rust library components. The runtime notices are listed
+separately from Cargo dependencies in `DEPENDENCIES.json`.
 
 - `licenses/musl/COPYRIGHT` comes from the [musl 1.2.5 source archive](https://musl.libc.org/releases/musl-1.2.5.tar.gz).
   See [Rust's musl build recipe](https://github.com/rust-lang/rust/blob/1.100.1/src/ci/docker/scripts/musl.sh)

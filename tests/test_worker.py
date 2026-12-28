@@ -253,7 +253,12 @@ class WorkerTests(unittest.TestCase):
         self.assert_text("calls", "[]")
 
     def test_file_helpers_use_the_workspace(self):
-        self.assert_text("read('python/worker.py', 3), str(find('*.py', 'python')[0])", "('\"\"\"', 'python/worker.py')")
+        self.assert_text("read('python/worker.py', 3)", repr('"""'))
+        # The filesystem determines the order of Path.glob's results.
+        expected = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "python").iterdir() if p.suffix == ".py")
+        self.assertIn("python/worker.py", expected)
+        self.assert_text("sorted(map(str, find('*.py', 'python')))", repr(expected))
+        self.assert_text("len(find('*.py', 'python', limit=1))", "1")
 
     def test_server_can_supply_embedded_helpers(self):
         self.assert_text("configured_helper()", "77")
