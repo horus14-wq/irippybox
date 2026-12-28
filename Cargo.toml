@@ -1,6 +1,6 @@
 [package]
 name = "irippybox"
-version = "0.8.0-rc2"
+version = "0.8.0-rc3"
 edition = "2024"
 rust-version = "1.88"
 description = "Persistent Python, queryable shell jobs and MCP tools for coding agents and humans"

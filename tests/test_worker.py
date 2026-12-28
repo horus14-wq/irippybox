@@ -181,13 +181,14 @@ class WorkerTests(unittest.TestCase):
         self.assert_text("await asyncio.sleep(0, result=before_interrupt * 2)", "42")
 
     def test_sigint_during_workspace_returns_a_reply(self):
+        # This worker runs without the supervisor's syscall wakeup. Let it
+        # check pending signals even if SIGINT arrives just before sleep.
         self.assert_text(
-            "import os\n"
+            "import os, time\n"
             "original_getcwd = os.getcwd\n"
             "def pause_getcwd():\n"
             "    os.write(1, b'workspace\\n')\n"
-            "    os.read(0, 1)\n"
-            "    return original_getcwd()\n"
+            "    while True: time.sleep(0.01)\n"
             "os.getcwd = pause_getcwd",
             "",
         )

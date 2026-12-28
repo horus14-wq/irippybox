@@ -252,31 +252,50 @@ class CancellationTests(unittest.TestCase):
         self.assertEqual(reply["content"][0]["text"].strip(), "42 running cancelled")
 
     def test_pending_interrupt_wakes_blocked_cell_without_losing_state(self):
-        # Recreate the window where SIGINT is pending but Python has already
-        # entered a blocking call. A wakeup should let it handle SIGINT once.
+        self.check_pending_interrupt(manual=False)
+
+    def test_manual_interrupt_wakes_blocked_cell_and_returns_interrupted_reply(self):
+        self.check_pending_interrupt(manual=True)
+
+    def check_pending_interrupt(self, *, manual):
+        # Hold SIGINT pending across a pipe read. Only a different caught
+        # signal can put a byte in the pipe, even if it arrives before read.
         peer = self.peer()
         peer.call(1, """
-import signal
+import os, signal
 from pathlib import Path
 preserved, hits = 42, []
 def on_interrupt(signum, frame):
     hits.append(signum)
     raise KeyboardInterrupt
 signal.signal(signal.SIGINT, on_interrupt)
+reader, writer = os.pipe()
+os.set_blocking(writer, False)
+old_fd = signal.set_wakeup_fd(writer)
 previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
 try:
     Path('armed').touch()
-    signal.pause()
+    wake = os.read(reader, 1)
 finally:
+    signal.set_wakeup_fd(old_fd)
+    os.close(reader)
+    os.close(writer)
     signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 """)
         self.wait_marker("armed", peer.process)
-        peer.cancel(1)
-        peer.call(2, "print(preserved, len(hits))")
+        if manual:
+            self.cli("interrupt")
+            stopped = peer.wait_id(1)["result"]
+            self.assertTrue(stopped["isError"], stopped)
+            self.assertIn("KeyboardInterrupt", stopped["content"][0]["text"])
+        else:
+            peer.cancel(1)
+        peer.call(2, "print(preserved, len(hits), wake == bytes([signal.SIGURG]))")
         reply = peer.wait_id(2)["result"]
         self.assertFalse(reply["isError"], reply)
-        self.assertEqual(reply["content"][0]["text"].strip(), "42 1")
-        self.assertNotIn(1, [message.get("id") for message in peer.messages])
+        self.assertEqual(reply["content"][0]["text"].strip(), "42 1 True")
+        if not manual:
+            self.assertNotIn(1, [message.get("id") for message in peer.messages])
 
     def test_async_cleanup_respects_existing_signal_handler(self):
         peer = self.peer()

@@ -14,7 +14,7 @@ use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WORKER: &str = concat!(
     "IRIPPYBOX_VERSION = '",
@@ -257,6 +257,7 @@ impl Drop for Worker {
 struct Execution {
     pid: u32,
     signal_fd: Option<RawFd>,
+    completion: Arc<UnixStream>,
     armed: bool,
     can_wake: bool,
 }
@@ -306,6 +307,7 @@ impl Kernel {
         }
         let worker = slot.as_mut().unwrap();
         let (done, wake) = UnixStream::pair()?;
+        let wake = Arc::new(wake);
         let control = worker.io.get_ref().try_clone()?;
         self.interrupted.store(false, Ordering::Release);
         let response = std::thread::scope(|scope| {
@@ -314,6 +316,7 @@ impl Kernel {
             *self.executing.lock().unwrap() = Some(Execution {
                 pid: worker.child.id(),
                 signal_fd: worker.signal_fd.as_ref().map(AsRawFd::as_raw_fd),
+                completion: Arc::clone(&wake),
                 armed: false,
                 can_wake: false,
             });
@@ -357,26 +360,16 @@ impl Kernel {
         }
         // A CLI exit, SDK timeout or cancelled MCP call closes the write
         // half of exactly one socket. Allow Python to unwind first.
+        let deadline = Instant::now() + Duration::from_secs(1);
         if !self.interrupt(false, jobs) {
             return false;
         }
         let mut done = [watch_fd(wake)];
-        if !matches!(poll_hangup(&mut done, 250), Ok(false)) {
-            return false;
-        }
-        // A signal can arrive just before Python blocks in a native call.
-        // Wake the syscall once so CPython can process its pending SIGINT.
-        // A second SIGINT could interrupt cleanup or cancel a task twice.
-        {
-            let active = self.executing.lock().unwrap();
-            let Some(cell) = active.as_ref() else {
-                return false;
-            };
-            if cell.can_wake {
-                signal_python(cell.pid, cell.signal_fd, libc::SIGURG);
-            }
-        }
-        if !matches!(poll_hangup(&mut done, 750), Ok(false)) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !matches!(
+            poll_hangup(&mut done, remaining.as_millis() as i32),
+            Ok(false)
+        ) {
             return false;
         }
         if self.interrupt(true, jobs) {
@@ -388,20 +381,39 @@ impl Kernel {
 
     pub fn interrupt(&self, force: bool, jobs: &Jobs) -> bool {
         let active = self.executing.lock().unwrap();
-        if let Some(cell) = active.as_ref() {
-            self.interrupted.store(true, Ordering::Release);
-            if force {
-                signal_group(cell.pid, libc::SIGKILL);
-            } else if cell.armed {
-                // Helpers such as mairc have their own signal handlers. Only
-                // interrupt Python. Supervised shell jobs are cancelled separately.
-                signal_python(cell.pid, cell.signal_fd, libc::SIGINT);
-            }
-            // Keep this cell current until we have handled its shell job.
-            jobs.interrupt_foreground();
+        let Some(cell) = active.as_ref() else {
+            return false;
+        };
+        self.interrupted.store(true, Ordering::Release);
+        if force {
+            signal_group(cell.pid, libc::SIGKILL);
+        } else if cell.armed {
+            // Helpers such as mairc have their own signal handlers. Only
+            // interrupt Python. Supervised shell jobs are cancelled separately.
+            signal_python(cell.pid, cell.signal_fd, libc::SIGINT);
+        }
+        // Keep this cell current until we have handled its shell job.
+        jobs.interrupt_foreground();
+        if force || !cell.can_wake {
             return true;
         }
-        false
+
+        // A signal can arrive just before Python blocks in a native call.
+        // Wake the syscall once so CPython can process its pending SIGINT.
+        // A second SIGINT could interrupt cleanup or cancel a task twice.
+        let completion = Arc::clone(&cell.completion);
+        drop(active);
+        if matches!(poll_hangup(&mut [watch_fd(&completion)], 250), Ok(false)) {
+            let active = self.executing.lock().unwrap();
+            // A manual interrupt can outlive its cell. A later request can
+            // reuse the same PID, but has its own completion socket.
+            if let Some(cell) = active.as_ref()
+                && Arc::ptr_eq(&completion, &cell.completion)
+            {
+                signal_python(cell.pid, cell.signal_fd, libc::SIGURG);
+            }
+        }
+        true
     }
 }
 
