@@ -49,8 +49,13 @@ class WorkerTests(unittest.TestCase):
             self.process.kill()
             self.process.communicate(timeout=5)
 
-    def send(self, message):
+    def send_frame(self, message):
         self.socket.sendall(json.dumps(message).encode() + b"\n")
+
+    def send(self, message):
+        self.send_frame(message)
+        if "op" in message:
+            self.respond_to_rpc({"op": "cell_ready", "can_wake": True}, proceed=True)
 
     def receive(self):
         frame = self.reader.readline()
@@ -212,12 +217,14 @@ class WorkerTests(unittest.TestCase):
             "json.loads, json.dumps = pause_loads, pause_dumps",
             "",
         )
-        self.send({"op": "execute", "code": "'framing_probe'"})
+        self.send_frame({"op": "execute", "code": "'framing_probe'"})
         for marker in (b"reading frame", b"writing frame"):
             self.assert_worker_ready(marker)
             self.process.send_signal(signal.SIGINT)
             self.process.stdin.write(b"x")
             self.process.stdin.flush()
+            if marker == b"reading frame":
+                self.respond_to_rpc({"op": "cell_ready", "can_wake": True}, proceed=True)
         self.assertEqual(self.receive()["text"], "'framing_probe'")
         self.assert_text("6 * 7", "42")
 
@@ -266,7 +273,7 @@ class WorkerTests(unittest.TestCase):
 
     def respond_to_rpc(self, expected, **response):
         self.assertEqual(self.receive(), {"rpc": expected})
-        self.send({"ok": True, "text": "", **response})
+        self.send_frame({"ok": True, "text": "", **response})
 
     def test_jobs_and_output_selectors_call_supervisor(self):
         self.send({"op": "execute", "code": "build = bg(['printf', 'message']); build.id"})

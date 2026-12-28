@@ -215,8 +215,9 @@ impl Worker {
         &mut self,
         request: &Value,
         jobs: &Jobs,
-        abandoned: &AtomicBool,
+        kernel: &Kernel,
         workspace: &Workspace,
+        client: &UnixStream,
     ) -> Result<Value> {
         write_frame(self.io.get_mut(), request)?;
         loop {
@@ -225,8 +226,15 @@ impl Worker {
                 ensure!(message["ok"].is_boolean(), "invalid Python reply");
                 return Ok(message);
             };
+            if rpc["op"] == "cell_ready" {
+                // Startup and framing can mask SIGINT. The worker has armed
+                // its handler now. Never start code for an abandoned call.
+                let proceed = kernel.arm(client, rpc["can_wake"] == true)?;
+                write_frame(self.io.get_mut(), &json!({"ok":true,"proceed":proceed}))?;
+                continue;
+            }
             let response = workspace
-                .handle(rpc, jobs, Some(abandoned))
+                .handle(rpc, jobs, Some(&kernel.interrupted))
                 .unwrap_or_else(crate::session::error);
             write_frame(self.io.get_mut(), &response)?;
         }
@@ -246,16 +254,36 @@ impl Drop for Worker {
     }
 }
 
+struct Execution {
+    pid: u32,
+    signal_fd: Option<RawFd>,
+    armed: bool,
+    can_wake: bool,
+}
+
 #[derive(Default)]
 pub struct Kernel {
     worker: Mutex<Option<Worker>>,
     // Separate lock so interrupts do not wait behind the execution they target.
-    executing: Mutex<Option<(u32, Option<RawFd>)>>,
+    executing: Mutex<Option<Execution>>,
     // Reset only by the owner of the worker slot before publishing its PID.
     interrupted: AtomicBool,
 }
 
 impl Kernel {
+    // Check for cancellation and enable signals under the same lock. An
+    // interrupt either prevents dispatch or reaches the installed handler.
+    fn arm(&self, client: &UnixStream, can_wake: bool) -> Result<bool> {
+        let mut active = self.executing.lock().unwrap();
+        let cell = active.as_mut().context("no active Python worker")?;
+        if self.interrupted.load(Ordering::Acquire) || disconnected(client)? {
+            return Ok(false);
+        }
+        cell.armed = true;
+        cell.can_wake = can_wake;
+        Ok(true)
+    }
+
     pub fn request(
         &self,
         req: &Value,
@@ -283,12 +311,14 @@ impl Kernel {
         let response = std::thread::scope(|scope| {
             // Only the owner of this worker slot may watch this socket. Join
             // the watcher before a subsequent cell can acquire the worker.
-            *self.executing.lock().unwrap() = Some((
-                worker.child.id(),
-                worker.signal_fd.as_ref().map(AsRawFd::as_raw_fd),
-            ));
+            *self.executing.lock().unwrap() = Some(Execution {
+                pid: worker.child.id(),
+                signal_fd: worker.signal_fd.as_ref().map(AsRawFd::as_raw_fd),
+                armed: false,
+                can_wake: false,
+            });
             let watcher = scope.spawn(|| self.watch_client(client, &wake, &control, jobs));
-            let response = worker.exchange(req, jobs, &self.interrupted, workspace);
+            let response = worker.exchange(req, jobs, self, workspace, client);
             *self.executing.lock().unwrap() = None;
             drop(done);
             // Even a buffered success cannot make a forcibly killed worker reusable.
@@ -331,7 +361,22 @@ impl Kernel {
             return false;
         }
         let mut done = [watch_fd(wake)];
-        if !matches!(poll_hangup(&mut done, 1000), Ok(false)) {
+        if !matches!(poll_hangup(&mut done, 250), Ok(false)) {
+            return false;
+        }
+        // A signal can arrive just before Python blocks in a native call.
+        // Wake the syscall once so CPython can process its pending SIGINT.
+        // A second SIGINT could interrupt cleanup or cancel a task twice.
+        {
+            let active = self.executing.lock().unwrap();
+            let Some(cell) = active.as_ref() else {
+                return false;
+            };
+            if cell.can_wake {
+                signal_python(cell.pid, cell.signal_fd, libc::SIGURG);
+            }
+        }
+        if !matches!(poll_hangup(&mut done, 750), Ok(false)) {
             return false;
         }
         if self.interrupt(true, jobs) {
@@ -343,34 +388,40 @@ impl Kernel {
 
     pub fn interrupt(&self, force: bool, jobs: &Jobs) -> bool {
         let active = self.executing.lock().unwrap();
-        if let Some((pid, signal_fd)) = *active {
+        if let Some(cell) = active.as_ref() {
             self.interrupted.store(true, Ordering::Release);
             if force {
-                signal_group(pid, libc::SIGKILL);
-            } else {
+                signal_group(cell.pid, libc::SIGKILL);
+            } else if cell.armed {
                 // Helpers such as mairc have their own signal handlers. Only
                 // interrupt Python. Supervised shell jobs are cancelled separately.
-                // SAFETY: the executing lock protects the unreaped child's PID.
-                if let Some(fd) = signal_fd {
-                    // SAFETY: the worker owns this pidfd while the executing lock is held.
-                    unsafe {
-                        libc::syscall(
-                            libc::SYS_pidfd_send_signal,
-                            fd,
-                            libc::SIGINT,
-                            std::ptr::null::<libc::siginfo_t>(),
-                            0,
-                        )
-                    };
-                } else {
-                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
-                }
+                signal_python(cell.pid, cell.signal_fd, libc::SIGINT);
             }
             // Keep this cell current until we have handled its shell job.
             jobs.interrupt_foreground();
             return true;
         }
         false
+    }
+}
+
+// Signal only Python, using the child pidfd inside the restricted profile.
+// Callers hold the executing lock, which pins the worker and its descriptor.
+fn signal_python(pid: u32, signal_fd: Option<RawFd>, signal: libc::c_int) {
+    if let Some(fd) = signal_fd {
+        // SAFETY: the worker owns the pidfd and the kernel supplies the siginfo.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd,
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+    } else {
+        // SAFETY: the executing lock protects the unreaped child's PID.
+        unsafe { libc::kill(pid as libc::pid_t, signal) };
     }
 }
 

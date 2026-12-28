@@ -112,6 +112,7 @@ class CancellationTests(unittest.TestCase):
         self.env = os.environ.copy()
         for name in ("IRIPPYBOX_STATE_DIR", "IRIPPYBOX_MCP_CONFIG", "IRIPPYBOX_PYTHON", "IRIPPYBOX_SESSION"):
             self.env.pop(name, None)
+        self.env["IRIPPYBOX_PYTHON"] = sys.executable
         self.peers = []
 
     def tearDown(self):
@@ -194,6 +195,41 @@ class CancellationTests(unittest.TestCase):
         self.assertFalse((self.cwd / "queued-ran").exists())
         self.assertFalse({11, 12} & {message.get("id") for message in peer.messages}, peer.messages)
 
+    def test_cancel_before_python_dispatch_preserves_worker(self):
+        wrapper = self.cwd / "python-wrapper"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "def interrupted(signum, frame):\n"
+            "    Path('wrapper-interrupted').touch()\n"
+            "signal.signal(signal.SIGINT, interrupted)\n"
+            "Path('wrapper-ready').write_text(str(os.getpid()))\n"
+            "while not Path('wrapper-release').exists():\n"
+            "    time.sleep(0.001)\n"
+            f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n"
+        )
+        wrapper.chmod(0o700)
+        self.env["IRIPPYBOX_PYTHON"] = str(wrapper)
+        peer = self.peer()
+        peer.call(1, "from pathlib import Path; import time; "
+                  "Path('cancelled-ran').touch(); time.sleep(30)")
+        self.wait_marker("wrapper-ready", peer.process)
+        peer.cancel(1)
+        # Ping is answered after the server has synchronously cancelled the
+        # call. Hold Python until then, even if the supervisor sends no signal.
+        peer.send({"jsonrpc":"2.0", "id":"sync", "method":"ping"})
+        peer.wait_id("sync")
+        (self.cwd / "wrapper-release").touch()
+        peer.call(2, "import os; print(os.getpid())")
+        reply = peer.wait_id(2)["result"]
+        self.assertFalse(reply["isError"], reply)
+        self.assertFalse((self.cwd / "cancelled-ran").exists())
+        self.assertFalse((self.cwd / "wrapper-interrupted").exists())
+        worker_pid = (self.cwd / "wrapper-ready").read_text()
+        self.assertEqual(reply["content"][0]["text"].strip(), worker_pid)
+        self.assertNotIn(1, [message.get("id") for message in peer.messages])
+
     def test_unknown_mcp_cancel_does_not_interrupt_another_client(self):
         owner, other = self.peer(), self.peer()
         owner.call(77, "from pathlib import Path; import time; Path('owner-ready').write_text('ready')\nwhile not Path('release').exists(): time.sleep(0.01)\nprint('owner finished')")
@@ -214,6 +250,61 @@ class CancellationTests(unittest.TestCase):
         peer.call("after", "print(value, jobs()[0]['status'], jobs()[1]['status'])")
         reply = peer.wait_id("after")["result"]
         self.assertEqual(reply["content"][0]["text"].strip(), "42 running cancelled")
+
+    def test_pending_interrupt_wakes_blocked_cell_without_losing_state(self):
+        # Recreate the window where SIGINT is pending but Python has already
+        # entered a blocking call. A wakeup should let it handle SIGINT once.
+        peer = self.peer()
+        peer.call(1, """
+import signal
+from pathlib import Path
+preserved, hits = 42, []
+def on_interrupt(signum, frame):
+    hits.append(signum)
+    raise KeyboardInterrupt
+signal.signal(signal.SIGINT, on_interrupt)
+previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+try:
+    Path('armed').touch()
+    signal.pause()
+finally:
+    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+""")
+        self.wait_marker("armed", peer.process)
+        peer.cancel(1)
+        peer.call(2, "print(preserved, len(hits))")
+        reply = peer.wait_id(2)["result"]
+        self.assertFalse(reply["isError"], reply)
+        self.assertEqual(reply["content"][0]["text"].strip(), "42 1")
+        self.assertNotIn(1, [message.get("id") for message in peer.messages])
+
+    def test_async_cleanup_respects_existing_signal_handler(self):
+        peer = self.peer()
+        peer.call(1, """
+import asyncio, signal
+from pathlib import Path
+events = []
+def urgent(signum, frame):
+    events.append('urgent')
+signal.signal(signal.SIGURG, urgent)
+""")
+        self.assertFalse(peer.wait_id(1)["result"]["isError"])
+        peer.call(2, """
+try:
+    Path('async-ready').touch()
+    await asyncio.Event().wait()
+finally:
+    # Run across the supervisor's wakeup deadline during cancellation.
+    await asyncio.sleep(0.4)
+    events.append('cleaned')
+""")
+        self.wait_marker("async-ready", peer.process)
+        peer.cancel(2)
+        peer.call(3, "await asyncio.sleep(0, result=events)")
+        reply = peer.wait_id(3)["result"]
+        self.assertFalse(reply["isError"], reply)
+        self.assertEqual(reply["content"][0]["text"], "['cleaned']")
+        self.assertNotIn(2, [message.get("id") for message in peer.messages])
 
     def test_abandoned_cell_ignoring_interrupt_does_not_block_queue(self):
         peer = self.peer()

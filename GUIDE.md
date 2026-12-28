@@ -9,12 +9,12 @@
 
 **Run only trusted code and connect only trusted clients.** Developer mode runs Python, shell commands, recipes and configured MCP servers with your user permissions. The optional [restricted profile](#execution-profiles) limits file, network and environment access on supported Linux hosts.
 
-**Linux release candidate 0.8.0-rc1.** In a fresh directory, download the x86-64 bundle and
+**Linux release candidate 0.8.0-rc2.** In a fresh directory, download the x86-64 bundle and
 check its checksum. For ARM64, use `irippybox_linux_arm64.tar.gz` in the second line.
 The exports affect only this shell.
 
 ```sh
-release=https://github.com/horus14-wq/irippybox/releases/download/v0.8.0-rc1
+release=https://github.com/horus14-wq/irippybox/releases/download/v0.8.0-rc2
 archive=irippybox_linux_amd64.tar.gz
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/SHA256SUMS" &&
@@ -255,7 +255,9 @@ Cells from a single MCP connection run in request order. An overlapping Python r
 
 ### Cancelling a cell
 
-An SDK timeout, a CLI disconnect such as Ctrl-C, or MCP `notifications/cancelled` abandons that client's request. Queued cancellations skip execution. For a running cell the supervisor interrupts Python and its foreground shell job. Background jobs continue. An ordinary interrupt keeps the interpreter and connected MCP helpers available. A helper call already sent can still finish and have side effects.
+An SDK timeout, a CLI disconnect such as Ctrl-C, or MCP `notifications/cancelled` abandons that client's request. A cell cancelled in the queue or while Python starts skips execution. For a running cell the supervisor interrupts Python and its foreground shell job. Background jobs continue. An ordinary interrupt keeps the interpreter and connected MCP helpers available. A helper call already sent can still finish and have side effects.
+
+Python receives one `SIGINT` for an abandoned running cell. If it stays blocked for 250 ms, the supervisor can send `SIGURG` once to wake it without a second interrupt. The worker reserves `SIGURG` for this purpose. If your code needs its own `SIGURG` handler, install it in a separate setup cell. The supervisor skips the wakeup when it sees a custom handler at the start of a cell.
 
 If an abandoned cell ignores the interrupt for about one second, the supervisor terminates the worker group. **This discards live Python variables and outgoing helper connections.** The next cell starts a fresh worker. For a deliberate session-wide interrupt use `irippybox interrupt`. For a particular shell job use `irippybox cancel ID`.
 
@@ -277,7 +279,7 @@ PY
 
 A generated session stops when the context exits. `Session(name="work", cwd="/path/to/workspace")`
 attaches to a named session and leaves it running by default. You can also install
-`irippybox-0.8.0rc1-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.8.0rc1-py3-none-any.whl`.
+`irippybox-0.8.0rc2-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.8.0rc2-py3-none-any.whl`.
 The executable must be available separately.
 
 Pass `binary=` to select an executable or `auto_stop=True` to stop a named session on
@@ -527,7 +529,7 @@ irippybox stop
 
 Python and each shell job run with isolated network namespaces, a fresh temporary directory, a minimal environment and read-only mounts for the workspace at `/workspace` and system executables and libraries. The worker does not inherit outgoing MCP configuration. Keep durable state outside the exposed paths. Requested restrictions fail closed if unavailable. The limits apply per process, including cumulative CPU time for the persistent Python worker. Memory is an address-space limit. Files in the temporary directory use host memory outside that limit, so the directory is capped at `IRIPPYBOX_MEMORY_MB`, or 256 MiB without one, and `/dev/shm` at 16 MiB. Restricting simultaneous jobs does not cap all descendant processes. Avoid exposing secrets or local service sockets in the mounted workspace. Use a separate OS account or VM for hostile code.
 
-The selected profile and limits distinguish sessions and archives. `install` and `config` preserve explicit profile, resource and verification approval settings. The storage path and external server configuration remain opt-in host settings.
+The selected profile and limits distinguish sessions and archives. `install` and `config` preserve explicit profile, resource and verification approval settings. The optional `IRIPPYBOX_MCP_CONFIG` entry points to a trusted server file. The archive directory stays in the host environment.
 
 ## Limits and tests
 
@@ -558,7 +560,7 @@ After `cargo build --release --locked`, run `python3 scripts/benchmark.py --runs
 
 ## Release status
 
-**0.8.0-rc1** is a Linux release candidate. Expect changes to the CLI, MCP extensions and
+**0.8.0-rc2** is a Linux release candidate. Expect changes to the CLI, MCP extensions and
 archive format before 1.0. Keep important source and results outside the session.
 
 ## License and packaging
@@ -569,7 +571,7 @@ After building on Linux with the locked Cargo sources available locally, package
 
 ```sh
 python3 scripts/package.py --binary target/release/irippybox --output irippybox_linux_amd64.tar.gz
-python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.8.0-rc1
+python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.8.0-rc2
 ```
 
 The local example above uses the native GNU target. The [release workflow](https://github.com/horus14-wq/irippybox/blob/main/.github/workflows/ci.yml)

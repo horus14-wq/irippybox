@@ -788,6 +788,9 @@ def dispatch_interruptibly(worker, request):
     try:
         try:
             signal.signal(signal.SIGINT, signal.default_int_handler)
+            can_wake = signal.getsignal(signal.SIGURG) is _wake_for_interrupt
+            if not worker.channel.rpc("cell_ready", can_wake=can_wake)["proceed"]:
+                raise KeyboardInterrupt
             return worker.dispatch(request)
         finally:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -796,8 +799,16 @@ def dispatch_interruptibly(worker, request):
         return reply(False, "KeyboardInterrupt", interrupted=True)
 
 
+def _wake_for_interrupt(_signum, _frame):
+    # A returning handler wakes an interruptible syscall without raising
+    # another exception. CPython checks pending signals before retrying it.
+    pass
+
+
 def main():
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if signal.getsignal(signal.SIGURG) == signal.SIG_DFL:
+        signal.signal(signal.SIGURG, _wake_for_interrupt)
     if sys.flags.safe_path and not os.environ.get("PYTHONSAFEPATH"):
         # The supervisor starts the worker with -P so that a project file such
         # as token.py cannot replace a standard-library module imported above.
