@@ -1,0 +1,26 @@
+name: Nested
+
+on:
+  workflow_call:
+    inputs:
+      system:
+        type: string
+        required: true
+
+jobs:
+  linux:
+    if: inputs.system != 'darwin'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo linux
+  mac:
+    if: inputs.system != 'linux'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo mac
+  sdk:
+    needs: linux
+    if: inputs.system == 'linux'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo sdk

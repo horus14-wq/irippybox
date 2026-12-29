@@ -8,88 +8,28 @@ permissions:
   contents: read
 
 jobs:
-  # The same calls as in release.yml, but without a tag nothing is published.
-  verify:
-    uses: ./.github/workflows/ci.yml
+  # Does a job still run when a part of the workflow it needs was skipped?
+  linux:
+    uses: ./.github/workflows/nested.yml
     with:
       system: linux
-      arch: amd64
-
-  platform:
-    name: ${{ matrix.system }}
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {system: linux, arch: arm64}
-          - {system: darwin, arch: arm64}
-          - {system: darwin, arch: amd64}
-    uses: ./.github/workflows/platform.yml
+  darwin:
+    uses: ./.github/workflows/nested.yml
     with:
-      system: ${{ matrix.system }}
-      arch: ${{ matrix.arch }}
-
-  quickstart:
-    needs: platform
-    if: '!cancelled()'
-    name: Quickstart ${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: macos-15, arch: arm64}
-          - {os: macos-15-intel, arch: amd64}
+      system: darwin
+  after-linux:
+    needs: linux
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
-        with:
-          name: dist-darwin-${{ matrix.arch }}
-      - name: Follow the guide with the old Python of the system
-        run: |
-          archive=irippybox_darwin_${{ matrix.arch }}.tar.gz
-          shasum -a 256 --check "$archive.sha256" &&
-          tar -xzf "$archive" --keep-old-files &&
-          cd irippybox &&
-          export PATH="$PWD/bin:$PATH" &&
-          export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
-          if IRIPPYBOX_PYTHON=/usr/bin/python3 irippybox exec '1'; then exit 1; fi
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version: '3.13'
-      - name: Follow the guide
-        run: |
-          cd irippybox
-          export PATH="$PWD/bin:$PATH"
-          irippybox --version
-          irippybox doctor
-          irippybox exec 'numbers = [1, 2, 3]'
-          test "$(irippybox exec 'sum(numbers)' | tail -1)" = 6
-          irippybox inspect numbers
-          xattr -w com.apple.quarantine '0081;00000000;Safari;' bin/irippybox
-          xattr -d com.apple.quarantine bin/irippybox
-          irippybox stop
-          sleep 1
-          if pgrep -fl irippybox; then exit 1; fi
-
-  probe:
-    if: false
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: macos-15, script: mac, python: python3}
-          - {os: macos-15-intel, script: mac, python: python3}
-          - {os: windows-2025, script: win, python: python}
-          - {os: windows-11-arm, script: win, python: python}
+      - run: echo "${{ needs.linux.result }}"
+  after-darwin:
+    needs: darwin
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
-        with:
-          persist-credentials: false
-      - name: Run the experiments
-        run: ${{ matrix.python }} -B probes/${{ matrix.script }}.py
+      - run: echo "${{ needs.darwin.result }}"
+  after-after:
+    needs: after-linux
+    uses: ./.github/workflows/nested.yml
+    with:
+      system: darwin
