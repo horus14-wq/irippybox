@@ -324,10 +324,13 @@ Treat detailed error text like cell output. It may contain private information.
 
 ## Python client
 
-The local SDK is a single standard-library module in `python/`. Set `PYTHONPATH` to that directory and put the binary on `PATH`, or set `IRIPPYBOX_BIN` to its path.
+The Linux bundle includes a Python package in `python/irippybox/`. It uses only the standard
+library. From the extracted `irippybox/` directory, add `python/` to `PYTHONPATH` and put
+the binary on `PATH`, or set `IRIPPYBOX_BIN` to its path.
 
 ```sh
 export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+export IRIPPYBOX_BIN="$PWD/bin/irippybox"
 python3 - <<'PY'
 from irippybox import Session
 
@@ -341,7 +344,9 @@ PY
 A generated session stops when the context exits. `Session(name="work", cwd="/path/to/workspace")`
 attaches to a named session and leaves it running by default. You can also install
 `irippybox-0.9.0rc2-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.9.0rc2-py3-none-any.whl`.
-The executable must be available separately.
+The wheel needs a separate executable. Both installation methods include `py.typed` for
+editors and type checkers. If you previously copied the standalone file, use the whole
+`python/irippybox/` directory now. The imports stay the same.
 
 Pass `binary=` to select an executable or `auto_stop=True` to stop a named session on
 context exit. Each CLI call inherits the host environment and has a 30-second timeout by default.
