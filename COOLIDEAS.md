@@ -119,7 +119,7 @@ Improvements to skills in general:
 
 - Receipt references work between sessions on one host. Across machines, send the verdict and keep evidence in place.
 - A receipt is not tamper-proof against a process running as the same OS user.
-- The SDKs need the Linux executable on the same machine.
+- The SDKs need the irippybox executable on the same machine.
 - MAIRC delivery is best effort. Anything that matters needs a job record or a recorded review.
 - Chat never grants permission to run something. A warden accepts approved recipe names, not commands.
 - Whether an idle agent wakes depends on its client.

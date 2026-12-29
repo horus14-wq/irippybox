@@ -1,14 +1,14 @@
 # irippybox for Rust
 
 Run Python cells, inspect local shell jobs and share verification receipts from
-a synchronous Rust program on Linux or macOS. The client invokes the irippybox executable
-directly and uses `serde` and `serde_json` to decode its replies.
+a synchronous Rust program on Linux, macOS or Windows. The client invokes the irippybox executable
+directly. It uses `serde` and `serde_json` to decode its replies and `getrandom` for session names.
 
 Use Rust 1.88 or newer. Install the matching
 [executable](https://github.com/horus14-wq/irippybox/releases) and Python
 3.11+, then put `irippybox` on `PATH` or set `IRIPPYBOX_BIN` to its absolute path.
 To use the released source from an existing Cargo project, run
-`cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc4`.
+`cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc5`.
 With a local irippybox checkout beside your project, add the following dependency instead.
 
 ```toml

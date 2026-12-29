@@ -71,15 +71,16 @@ jobs:
             * \
             --notes 'The download for each system appears here once its tests have passed. If yours is missing, look again later.
 
-          irippybox now also runs on macOS, on Apple silicon (`darwin_arm64`) and Intel (`darwin_amd64`). The macOS version has only been tested on the macOS 15 machines of GitHub, so please report what does not work.
+          irippybox now also runs on Windows, on x86-64 (`windows_amd64`) and ARM64 (`windows_arm64`). So do the clients for Python, TypeScript, Rust and Go. The Windows version has only been tested on the Windows machines of GitHub, so please report what does not work.
 
-          Differences on macOS:
+          Differences on Windows:
 
-          - The restricted profile and the memory limit are not available. irippybox refuses to start with them.
-          - The program is not signed by Apple. macOS can block a copy downloaded with a browser. The guide shows how to allow it. A download with `curl` is not affected.
-          - The `python3` that comes with the Apple developer tools is too old. Install a newer Python, or use `irippybox install --provision`.
-          - After an update, a server that is already running starts new sessions with the new version.
+          - Shell commands run in Git Bash if Git for Windows is installed, else in PowerShell. `IRIPPYBOX_SHELL` chooses another shell.
+          - The restricted profile and the limits for memory and processor time are not available. irippybox refuses to start with them.
+          - The program is not signed. Windows can warn about a copy downloaded with a browser. The guide shows how to prevent that.
+          - A session can end together with the agent that started it, depending on that agent.
+          - Before an update, rename the old `irippybox.exe`, because Windows cannot overwrite a running program.
 
-          On every system, irippybox now names the Python version it found when that is too old.
+          The guide lists all differences and has the commands for Windows.
 
           After updating, reconnect or restart your MCP clients. Running sessions keep the old build until they stop. Python 3.11 or newer is required. Each download has a `.sha256` file. Check the archive with it before extracting, as shown in the guide. Run `irippybox sdk` for the Python, TypeScript, Rust and Go clients. Report security problems privately as described in SECURITY.md.'

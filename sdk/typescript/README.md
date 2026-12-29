@@ -6,18 +6,20 @@ runtime npm dependencies. It calls the local `irippybox --json` executable.
 
 ## Install
 
-Use Node.js 22.18 or newer and Python 3.11 or newer on Linux or macOS. Download the CLI,
+Use Node.js 22.18 or newer and Python 3.11 or newer on Linux, macOS or Windows. Download the CLI,
 the npm tarball and the checksums from the
-[v0.9.0-rc4 release](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc4).
-The npm version is `0.9.0-rc.4`. In a fresh directory on x86-64 Linux, run
+[v0.9.0-rc5 release](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc5).
+The npm version is `0.9.0-rc.5`. In a fresh directory on x86-64 Linux, run
 the following commands. For ARM64, set `archive=irippybox_linux_arm64.tar.gz`. On macOS, choose
 `irippybox_darwin_arm64.tar.gz` for Apple silicon or `irippybox_darwin_amd64.tar.gz` for Intel, and
-replace `sha256sum` with `shasum -a 256`.
+replace `sha256sum` with `shasum -a 256`. On Windows, install the CLI as the
+[guide](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc5/GUIDE.md#on-windows) shows, then
+download the npm tarball and install it with `npm install`.
 
 ```sh
-release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc4
+release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc5
 archive=irippybox_linux_amd64.tar.gz
-sdk=irippybox-0.9.0-rc.4.tgz
+sdk=irippybox-0.9.0-rc.5.tgz
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/$sdk" &&
 curl -fLO "$release/$archive.sha256" &&
@@ -78,7 +80,7 @@ settings. Use `session.job(id, runId)` to reattach to the saved run. A bare
 Use `await session.stop()` before closing to explicitly stop the session for
 everyone. A detached handle rejects `stop()`. A stopped session loses Python
 variables. Job results and notes can
-survive a restart with [opt-in storage](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc4/GUIDE.md#keep-job-results-across-restarts).
+survive a restart with [opt-in storage](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc5/GUIDE.md#keep-job-results-across-restarts).
 
 **Run only trusted code.** Developer mode gives Python, recipes and shell jobs
 your user permissions. A session name provides no access control. The client
@@ -192,7 +194,7 @@ after the job finishes. `await reader.openResult(ref)` returns a compact
 receipt without the command or logs. The owner can inspect `audit()` and
 call `revoke(ref)`. The expiry is in seconds.
 
-For optional [private completion routes](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc4/GUIDE.md#private-completion-routes),
+For optional [private completion routes](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc5/GUIDE.md#private-completion-routes),
 a trusted host registers a route and calls `await session.route("build", grant)`.
 After a successful registration, use
 `await session.start("make check", { route: "build" })` once. Only the label

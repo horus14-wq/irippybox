@@ -262,7 +262,7 @@ jobs:
               touch "$RUNNER_TEMP/tests/$1.failed"
           }
           export -f check
-          find tests -name 'test_*.py' -printf '%f\n' | sed 's/\.py$//' | xargs -P 6 -I '{}' bash -c 'check {}'
+          find tests -name 'test_*.py' -printf '%f\n' | sed 's/\.py$//' | xargs -P 4 -I '{}' bash -c 'check {}'
           cd "$RUNNER_TEMP/tests"
           tail -n 3 *.txt
           for name in *.failed; do

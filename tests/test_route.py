@@ -221,7 +221,8 @@ class RouteTests(unittest.TestCase):
 
     def test_a_job_lost_with_its_daemon_is_reported_as_failed_after_recovery(self) -> None:
         self.call("route", "crash", stdin=GRANT + "\n")
-        job_id = self.call("bg", "--route", "crash", "exec sleep 30")["id"]
+        # On a busy Windows machine, finding the daemon alone can take half a minute.
+        job_id = self.call("bg", "--route", "crash", "exec sleep 300")["id"]
         found = daemons(self.name)
         self.assertTrue(found)
         for pid in found:
