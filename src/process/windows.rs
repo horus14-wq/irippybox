@@ -338,6 +338,26 @@ pub fn start_detached(mut command: Command) -> io::Result<Child> {
     command.creation_flags(CREATE_NO_WINDOW).spawn()
 }
 
+/// What a user of a new session has to know: the shell, and whether the
+/// session ends with the agent. The session itself asks this at its start.
+pub fn remarks() -> Option<String> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let size = size_of_val(&limits) as u32;
+    // SAFETY: the structure is writable for its size. No handle stands for the
+    // job object of this process, and without one the call fails.
+    let bound = unsafe {
+        let data = (&raw mut limits).cast();
+        let class = JobObjectExtendedLimitInformation;
+        QueryInformationJobObject(null_mut(), class, data, size, null_mut()) != 0
+    } && limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        != 0;
+    let mut text = format!("Shell commands run in {}", interpreter().display());
+    if bound {
+        text.push_str(". This session ends with the program that started it, because that program does not let others outlive it");
+    }
+    Some(text)
+}
+
 /// Every child leads a group here.
 pub fn lead_group(_command: &mut Command) {}
 

@@ -91,7 +91,11 @@ pub fn client_env() -> Result<BTreeMap<String, String>> {
         "IRIPPYBOX_VERIFY_RULES",
         "IRIPPYBOX_MAIRC",
         "IRIPPYBOX_MCP_CONFIG",
+        "IRIPPYBOX_SHELL",
     ] {
+        if key == "IRIPPYBOX_SHELL" && !cfg!(windows) {
+            continue;
+        }
         match env::var(key) {
             Ok(value) => {
                 if key == "IRIPPYBOX_VERIFY_APPROVAL" {

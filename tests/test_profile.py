@@ -211,8 +211,9 @@ print([path for path in {linked!r} if not os.path.exists(path)])
             del policy["IRIPPYBOX_MEMORY_MB"]
         if WINDOWS:
             del policy["IRIPPYBOX_CPU_SECS"]
+            policy["IRIPPYBOX_SHELL"] = "powershell.exe"
         kept = [key for key in policy if key in ("IRIPPYBOX_PROFILE", "IRIPPYBOX_MAX_ACTIVE", "IRIPPYBOX_CPU_SECS",
-                                                 "IRIPPYBOX_MEMORY_MB")]
+                                                 "IRIPPYBOX_MEMORY_MB", "IRIPPYBOX_SHELL")]
         policy.update(IRIPPYBOX_VERIFY_APPROVAL="1", IRIPPYBOX_VERIFY_RULES="test,build")
         path = self.cwd / "client.json"
         self.cli("install", "--client", "json", "--path", str(path), "--apply", env=policy)

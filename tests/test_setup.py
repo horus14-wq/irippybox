@@ -270,6 +270,8 @@ class SetupTests(unittest.TestCase):
         previous = json.loads(original)["mcpServers"]["irippybox"]["env"]["IRIPPYBOX_PYTHON"]
         self.env.pop("IRIPPYBOX_PYTHON")
         self.env["PATH"] = str(self.root / "no-tools")
+        # Windows finds its launcher for Python without PATH. This version is not there.
+        self.env["PY_PYTHON3"] = "3.1"
         preview = self.cli("install", "json", "--provision", path=config)
         self.assertTrue(preview["changed"])
         self.assertFalse(preview["applied"])

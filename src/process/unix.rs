@@ -40,6 +40,11 @@ pub fn start_detached(mut command: Command) -> io::Result<Child> {
     command.spawn()
 }
 
+/// What a user of a new session has to know about this system: nothing here.
+pub fn remarks() -> Option<String> {
+    None
+}
+
 /// Let a child lead a group, which `in_group` and `kill_group` find by its ID.
 pub fn lead_group(command: &mut Command) {
     command.process_group(0);

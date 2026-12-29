@@ -31,6 +31,7 @@ def live_binary() -> Path:
 
 
 def live_env(cwd: Path) -> dict[str, str]:
+    """This folder is also the home, so its name is short: the path of a socket has a limit."""
     return {**home_env(cwd), "PATH": os.defpath, "IRIPPYBOX_PYTHON": sys.executable}
 
 
@@ -413,7 +414,7 @@ class SessionSdkTests(unittest.TestCase):
 
     def test_live_old_handle_cannot_read_share_or_cancel_a_recycled_job(self) -> None:
         binary = live_binary()
-        with tempfile.TemporaryDirectory(prefix="irippybox-sdk-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="sdk-") as cwd:
             with patch.dict(os.environ, live_env(Path(cwd)), clear=True), sdk.Session(
                 cwd=cwd, binary=binary
             ) as session, sdk.Session(cwd=cwd, binary=binary) as reader:
@@ -439,7 +440,7 @@ class SessionSdkTests(unittest.TestCase):
 
     def test_live_job_handles_keep_exit_status_and_selection_metadata(self) -> None:
         binary = live_binary()
-        with tempfile.TemporaryDirectory(prefix="irippybox-sdk-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="sdk-") as cwd:
             with patch.dict(os.environ, live_env(Path(cwd)), clear=True), sdk.Session(
                 cwd=cwd, binary=binary
             ) as session:
@@ -463,7 +464,7 @@ class SessionSdkTests(unittest.TestCase):
 
     def test_live_bounded_wait_does_not_cancel_a_running_job(self) -> None:
         binary = live_binary()
-        with tempfile.TemporaryDirectory(prefix="irippybox-sdk-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="sdk-") as cwd:
             with patch.dict(os.environ, live_env(Path(cwd)), clear=True), sdk.Session(
                 cwd=cwd, binary=binary
             ) as session:
@@ -478,7 +479,7 @@ class SessionSdkTests(unittest.TestCase):
 
     def test_live_session_persists_and_reset_clears_state(self) -> None:
         binary = live_binary()
-        with tempfile.TemporaryDirectory(prefix="irippybox-sdk-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="sdk-") as cwd:
             env = live_env(Path(cwd))
             with patch.dict(os.environ, env, clear=True), sdk.Session(cwd=cwd, binary=binary) as session:
                 session.execute("sdk_value = 8")
@@ -491,7 +492,7 @@ class SessionSdkTests(unittest.TestCase):
 
     def test_live_recipe_and_handoff_roundtrip(self) -> None:
         binary = live_binary()
-        with tempfile.TemporaryDirectory(prefix="irippybox-sdk-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="sdk-") as cwd:
             directory = Path(cwd)
             recipes = directory / ".irippybox/recipes"
             recipes.mkdir(parents=True)
@@ -518,7 +519,8 @@ class SessionSdkTests(unittest.TestCase):
 class AsyncSessionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.binary = live_binary()
-        directory = tempfile.TemporaryDirectory(prefix="irippybox-async-")
+        # Windows can hold the file of a program for a moment after its end.
+        directory = tempfile.TemporaryDirectory(prefix="sdk-", ignore_cleanup_errors=WINDOWS)
         self.addCleanup(directory.cleanup)
         self.cwd = Path(directory.name)
         self.enterContext(patch.dict(os.environ, live_env(self.cwd), clear=True))

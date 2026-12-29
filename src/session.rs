@@ -703,7 +703,8 @@ fn executable() -> Result<PathBuf> {
     })
 }
 
-fn launch(name: &str) -> Result<()> {
+/// Start a session. The result is what its users have to know about it.
+fn launch(name: &str) -> Result<Option<String>> {
     let executable = executable()?;
     let mut cmd = Command::new(&executable);
     cmd.args(["--session", name, "daemon"])
@@ -723,7 +724,7 @@ fn launch(name: &str) -> Result<()> {
     let reply =
         read_frame(&mut BufReader::new(stdout)).context("could not start session daemon")?;
     ensure!(reply["ok"] == true, "{}", reply["text"]);
-    Ok(())
+    Ok(reply["remarks"].as_str().map(str::to_owned))
 }
 
 /// A cancellation belongs to a single client socket. Half-close its write
@@ -756,6 +757,7 @@ pub fn call_cancellable(
 ) -> Result<Value> {
     let addr = address(name)?;
     let mut started = false;
+    let mut remarks = None;
     let conn = match addr.connect() {
         Ok(c) => c,
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
@@ -787,7 +789,7 @@ pub fn call_cancellable(
                 }
                 return Err(refuse("no_session", detail));
             }
-            launch(name)?;
+            remarks = launch(name)?;
             started = true;
             addr.connect()?
         }
@@ -815,8 +817,8 @@ pub fn call_cancellable(
             return Ok(reply);
         }
         let mut note = format!("Started session '{name}' with a fresh Python");
-        if let Some(hint) = earlier_path() {
-            note.push_str(&format!(". {hint}"));
+        for more in [remarks, earlier_path()].into_iter().flatten() {
+            note.push_str(&format!(". {more}"));
         }
         reply["session_note"] = json!(note);
     }
@@ -1157,7 +1159,10 @@ pub fn daemon(name: &str) -> Result<()> {
         began: crate::events::now(),
         folder: identity(Path::new(".")),
     });
-    write_frame(std::io::stdout(), &json!({"ok":true}))?;
+    write_frame(
+        std::io::stdout(),
+        &json!({"ok":true,"remarks":process::remarks()}),
+    )?;
     std::io::stdout().flush()?;
     let mut last = Instant::now();
     let outcome: Result<()> = loop {

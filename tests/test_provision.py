@@ -37,6 +37,8 @@ class ProvisionTests(unittest.TestCase):
         self.home = Path(tmp.name)
         self.env = {**home_env(self.home), "PATH": tmp.name, "PY_FIXTURE": sys.executable}
         self.env["UV_ROOT"] = str(Path(sys.executable).resolve().parent)
+        # Windows finds its launcher for Python without PATH. This version is not there.
+        self.env["PY_PYTHON3"] = "3.1"
         self.config = self.home / "client.json"
         self.log = self.home / "uv.log"
         program(self.home / "uv", UV)

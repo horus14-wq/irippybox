@@ -715,6 +715,18 @@ The macOS version runs the same tests as the Linux version, but so far only on G
 - Sessions are reached through files in `~/.irippybox/run`, which only you can open. Leftovers of a crash are removed when the next session starts.
 - Each session has a small helper process, `irippybox guard`. If the session is killed, the helper ends Python and the jobs.
 
+### Differences on Windows
+
+- Shell commands run in Git Bash if [Git for Windows](https://gitforwindows.org) is installed, else in PowerShell. To choose another shell, set `IRIPPYBOX_SHELL` to the full path of its program. `install` keeps this setting. The Bash of WSL is never chosen by itself, because it sees other files and programs.
+- An interrupt ends Python code and `time.sleep` at once. A cell that waits for a lock, a socket or other native code sees it only when that call returns. If it doesn't return, a forced stop of the cell helps, but clears the variables.
+- Programs are ended at once, without a chance to clean up. A job that was ended has exit code 137.
+- A session outlives the agent that started it only if that agent lets its programs do so. Otherwise the session ends with the agent.
+- Windows does not rename or delete a folder while a session works in it. Run `irippybox stop` first.
+- The restricted profile, `IRIPPYBOX_MEMORY_MB` and `IRIPPYBOX_CPU_SECS` are refused, and nothing runs without the restrictions you asked for.
+- Setup for Prime Agent is refused, because its entry needs `/usr/bin/env`.
+- Windows cannot overwrite a program that runs. Before an update, rename the old `irippybox.exe`.
+- Sessions are reached through files in `%LOCALAPPDATA%\irippybox\run`, which only you can open. Leftovers of a crash are removed when the next session starts.
+
 ## Limits and tests
 
 On Linux, abstract sockets are scoped by user ID, working directory, storage setting and session name. Both peers verify the user ID. Another local user could occupy the socket name first and prevent a session from starting. The client checks the peer before sending code. Other processes running as the same user are trusted. Cancellation targets the job process group. A descendant that leaves that group may survive.

@@ -638,6 +638,36 @@ class LifetimeTests(SessionCase):
         self.cli("--session=left", "stop")
         self.until(lambda: not running(marker), "stop left the child")
 
+    @unittest.skipUnless(WINDOWS, "only Windows has job objects")
+    def test_a_new_session_says_whether_it_ends_with_its_agent(self):
+        # An agent that keeps its programs in a job object, which ends with it.
+        agent = """
+import ctypes, subprocess, sys
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel.CreateJobObjectW.restype = kernel.GetCurrentProcess.restype = ctypes.c_void_p
+job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+limits = bytearray(144)
+limits[16:20] = int(sys.argv[1], 16).to_bytes(4, "little")
+assert kernel.SetInformationJobObject(job, 9, bytes(limits), len(limits)), ctypes.get_last_error()
+assert kernel.AssignProcessToJobObject(job, ctypes.c_void_p(kernel.GetCurrentProcess())), ctypes.get_last_error()
+subprocess.run(sys.argv[2:], check=True)
+"""
+        ends = "ends with the program that started it"
+        kill_on_close, breakaway = 0x2000, 0x800
+        for name, flags, bound in (("bound", kill_on_close, True), ("free", kill_on_close | breakaway, False)):
+            with self.subTest(name):
+                result = subprocess.run([sys.executable, "-c", agent, hex(flags), str(self.binary), "--json",
+                                         f"--session={name}", "exec", "1"], cwd=self.cwd, env=self.env, text=True,
+                                        capture_output=True, timeout=15, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                note = json.loads(result.stdout)["session_note"]
+                self.assertIn("Shell commands run in ", note)
+                self.assertEqual(ends in note, bound, note)
+                if bound:
+                    self.until(lambda: name not in self.cli("sessions")["sessions"], "the session outlived its agent")
+                else:
+                    self.assertIn(name, self.cli("sessions")["sessions"])
+
     @unittest.skipIf(WINDOWS, "Windows does not move or delete the folder of a running program")
     def test_a_moved_or_deleted_folder_keeps_its_session_within_reach(self):
         top, folder = self.cwd, self.cwd / "project"

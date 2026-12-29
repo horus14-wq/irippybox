@@ -22,12 +22,12 @@ pub use system::{
 #[cfg(windows)]
 pub use system::{
     exit_status, in_group, interpreter, kill_group, kill_session, lead_group, let_go, outcome,
-    parent, restore_signals, shell, start, start_detached,
+    parent, remarks, restore_signals, shell, start, start_detached,
 };
 #[cfg(unix)]
 pub use unix::{
     exit_status, in_group, interpreter, kill_group, kill_session, lead_group, let_go, outcome,
-    parent, restore_signals, shell, start, start_detached,
+    parent, remarks, restore_signals, shell, start, start_detached,
 };
 
 #[cfg(test)]
