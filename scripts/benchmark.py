@@ -265,9 +265,8 @@ class Wire:
 def trial(kind: str, executable: Path, source: Path | None = None) -> dict:
     sample = {"accepted": False, "sent_bytes": 0, "received_bytes": 0, "calls": 0,
               "returned_text_bytes": 0, "cells": [], "duplicate_build_avoided": False}
-    # The name is short because the path of a socket has a limit. On Windows a
-    # stopped session can hold its folder for a moment longer.
-    with tempfile.TemporaryDirectory(prefix="bench-", ignore_cleanup_errors=WINDOWS) as temp:
+    # The name is short because the path of a socket has a limit.
+    with tempfile.TemporaryDirectory(prefix="bench-") as temp:
         cwd = Path(temp)
         session = f"comparison_{secrets.token_hex(8)}"
         # No API keys, host workspace, private settings, or ambient model configuration.
