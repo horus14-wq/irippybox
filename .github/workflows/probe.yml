@@ -8,28 +8,17 @@ permissions:
   contents: read
 
 jobs:
-  # Does a job still run when a part of the workflow it needs was skipped?
-  linux:
-    uses: ./.github/workflows/nested.yml
-    with:
-      system: linux
-  darwin:
-    uses: ./.github/workflows/nested.yml
-    with:
-      system: darwin
-  after-linux:
-    needs: linux
-    runs-on: ubuntu-24.04
+  probe:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
     steps:
-      - run: echo "${{ needs.linux.result }}"
-  after-darwin:
-    needs: darwin
-    if: github.ref_type == 'branch'
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo "${{ needs.darwin.result }}"
-  after-after:
-    needs: after-linux
-    uses: ./.github/workflows/nested.yml
-    with:
-      system: darwin
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+      - name: Run the experiments
+        run: python -B probes/winsock.py
