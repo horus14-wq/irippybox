@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -6,14 +7,30 @@ import { test, type TestContext } from "node:test";
 import { inspect } from "node:util";
 import { IrippyboxError, Job, Session, TimeoutError, withSession } from "../src/index.ts";
 
+/** Windows starts no scripts. Python's pip has a launcher that makes programs of them. */
+const launcher = process.platform === "win32" ? readFileSync(execFileSync(
+  process.env.IRIPPYBOX_PYTHON || "python",
+  ["-c", `import pip._vendor.distlib as d, os; print(os.path.join(os.path.dirname(d.__file__), "${
+    process.arch === "arm64" ? "t64-arm.exe" : "t64.exe"}"), end="")`],
+  { encoding: "utf8" },
+)) : undefined;
+
 /** Exercise process boundaries without connecting to any daemon or chat service. */
 function cli(t: TestContext, source: string, timeoutMs?: number): Session {
   const cwd = mkdtempSync(join(tmpdir(), "irippybox-transport-"));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const binary = join(cwd, "local cli.mjs");
-  writeFileSync(binary, `#!${process.execPath}
+  // Windows removes no folder that is in use, and a killed program needs a moment to end.
+  t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const script = join(cwd, "local cli.mjs");
+  const binary = launcher ? join(cwd, "local cli.exe") : script;
+  if (launcher) {
+    // The launcher runs this line and adds its own path before the arguments.
+    // It looks for the line in front of a ZIP archive, which can be empty.
+    const archive = Buffer.concat([Buffer.from("PK\x05\x06"), Buffer.alloc(18)]);
+    writeFileSync(binary, Buffer.concat([launcher, Buffer.from(`#!"${process.execPath}" "${script}"\n`), archive]));
+  }
+  writeFileSync(script, `#!${process.execPath}
 import { readFileSync } from "node:fs";
-const args = process.argv.slice(2);
+const args = process.argv.slice(${launcher ? 3 : 2});
 const input = readFileSync(0, "utf8");
 const reply = (fields) => console.log(JSON.stringify({ ok: true, text: "", ...fields }));
 ${source}

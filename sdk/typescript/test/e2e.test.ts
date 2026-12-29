@@ -10,9 +10,14 @@ const binary = process.env.IRIPPYBOX_BIN || (existsSync(debug) ? debug : "irippy
 
 function workspace(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), "irippybox-node-"));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  // On Windows a stopped session can hold its folder for a moment longer.
+  t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   // Do not inherit any routes, storage, client configuration or MCP settings.
-  return { binary, cwd, env: { HOME: cwd, PATH: process.env.PATH } };
+  const env = { HOME: cwd, PATH: process.env.PATH, IRIPPYBOX_PYTHON: process.env.IRIPPYBOX_PYTHON };
+  const data = join(cwd, "AppData");
+  return { binary, cwd, env: process.platform !== "win32" ? env : {
+    ...env, USERPROFILE: cwd, APPDATA: join(data, "Roaming"), LOCALAPPDATA: join(data, "Local"),
+  } };
 }
 
 test("generated sessions isolate Python state and stop even on callback failure", async (t) => {
@@ -126,7 +131,7 @@ test("job handles preserve failed exits, numbered selections, exact bytes and re
 
 test("a complete tail can follow a missing middle in the byte stream", async (t) => {
   await withSession(async (session) => {
-    const job = await session.start(`python3 -c "print('x' * 1200000); print('done')"`);
+    const job = await session.start("head -c 1200000 /dev/zero | tr '\\0' x; echo; echo done");
     await job.wait(10_000);
     const tail = await job.result({ tail: 1 });
     assert.ok(tail.ok);

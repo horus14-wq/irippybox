@@ -9,18 +9,21 @@ import json
 import os
 import platform
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tarfile
 import tomllib
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def host_target():
-    system = {"linux": "unknown-linux-gnu", "darwin": "apple-darwin"}.get(sys.platform)
-    machine = {"x86_64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(platform.machine())
+    system = {"linux": "unknown-linux-gnu", "darwin": "apple-darwin", "win32": "pc-windows-msvc"}.get(sys.platform)
+    machine = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
+        platform.machine().lower())
     if not system or not machine:
         raise ValueError("specify --target for this system")
     return f"{machine}-{system}"
@@ -100,6 +103,15 @@ def add(tar, name, data, mode=0o644):
     tar.addfile(info, io.BytesIO(data))
 
 
+def add_zip(archive, name, data, mode=0o644):
+    # The oldest date that ZIP can hold keeps the archive reproducible.
+    info = zipfile.ZipInfo("irippybox/" + name)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3
+    info.external_attr = (stat.S_IFREG | mode) << 16
+    archive.writestr(info, data)
+
+
 def runtime_notices(target, rust_docs):
     """Collect notices from the toolchain used to compile the release."""
     if rust_docs is None:
@@ -125,15 +137,18 @@ def package(binary, output, target, meta=None, *, rust_docs=None):
     output = Path(output)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("--binary must name an existing executable")
-    if not target.endswith(("-linux-gnu", "-linux-musl", "-apple-darwin")):
-        raise ValueError("target must be a Linux or macOS Rust target")
+    if not target.endswith(("-linux-gnu", "-linux-musl", "-apple-darwin", "-windows-msvc")):
+        raise ValueError("target must be a Linux, macOS or Windows Rust target")
+    windows = target.endswith("-windows-msvc")
+    if not output.name.endswith(".zip" if windows else ".tar.gz"):
+        raise ValueError("--output must end with .zip for Windows and .tar.gz for other systems")
     lock_bytes = (ROOT / "Cargo.lock").read_bytes()
     lock = tomllib.loads(lock_bytes.decode("utf-8"))
     dependencies, licenses = inventory(meta if meta is not None else metadata(target), lock)
     notices = runtime_notices(target, rust_docs)
     binary_bytes = binary.read_bytes()
     files = [
-        ("bin/irippybox", binary_bytes, 0o755),
+        ("bin/irippybox.exe" if windows else "bin/irippybox", binary_bytes, 0o755),
         ("python/irippybox/__init__.py", (ROOT / "python/irippybox/__init__.py").read_bytes(), 0o644),
         ("python/irippybox/py.typed", (ROOT / "python/irippybox/py.typed").read_bytes(), 0o644),
         ("skills/irippybox/SKILL.md", (ROOT / "skills/irippybox/SKILL.md").read_bytes(), 0o644),
@@ -157,6 +172,11 @@ def package(binary, output, target, meta=None, *, rust_docs=None):
     files.extend(notices)
     # Exclusive creation avoids overwriting an existing package.
     with output.open("xb") as raw:
+        if windows:
+            with zipfile.ZipFile(raw, "w") as archive:
+                for name, data, mode in sorted(files):
+                    add_zip(archive, name, data, mode)
+            return
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
             with tarfile.open(fileobj=compressed, mode="w") as tar:
                 for name, data, mode in sorted(files):
@@ -166,7 +186,7 @@ def package(binary, output, target, meta=None, *, rust_docs=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, help="existing irippybox executable")
-    parser.add_argument("--output", required=True, help="new .tar.gz file (never overwritten)")
+    parser.add_argument("--output", required=True, help="new .tar.gz file, or .zip for Windows (never overwritten)")
     parser.add_argument("--target", help="Rust target triple; defaults to the current host")
     parser.add_argument("--rust-docs", type=Path, help="build toolchain's share/doc/rust directory")
     args = parser.parse_args()

@@ -1,7 +1,6 @@
 //! Real CLI tests. Set IRIPPYBOX_BIN to the matching executable.
 
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ struct Workspace(PathBuf);
 impl Workspace {
     fn new() -> Result<Self> {
         let dir = std::env::temp_dir().join(Session::new()?.name());
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
 

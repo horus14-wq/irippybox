@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -103,8 +104,27 @@ class PackageTests(unittest.TestCase):
             notices = json.load(tar.extractfile("irippybox/DEPENDENCIES.json"))["runtime_notices"]
         self.assertIn("licenses/rust/licenses/MIT.txt", notices)
         self.assertFalse([path for path in notices if "musl" in path])
-        with self.assertRaisesRegex(ValueError, "Linux or macOS"):
-            packager.package(self.binary, self.path / "other.tar.gz", "x86_64-pc-windows-msvc", self.meta)
+        with self.assertRaisesRegex(ValueError, "Linux, macOS or Windows"):
+            packager.package(self.binary, self.path / "other.tar.gz", "x86_64-unknown-freebsd", self.meta)
+        target = "aarch64-pc-windows-msvc"
+        with self.assertRaisesRegex(ValueError, "zip for Windows"):
+            packager.package(self.binary, self.path / "other.tar.gz", target, self.meta, rust_docs=docs)
+        first, second = self.path / "first.zip", self.path / "second.zip"
+        for output in (first, second):
+            packager.package(self.binary, output, target, self.meta, rust_docs=docs)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        with zipfile.ZipFile(first) as archive:
+            self.assertIsNone(archive.testzip())
+            program = archive.getinfo("irippybox/bin/irippybox.exe")
+            self.assertEqual(program.external_attr >> 16, 0o100755)
+            self.assertEqual(archive.read(program), self.binary.read_bytes())
+            manifest = json.loads(archive.read("irippybox/DEPENDENCIES.json"))
+            self.assertEqual({name.removeprefix("irippybox/") for name in archive.namelist()}
+                             & set(manifest["runtime_notices"]), set(manifest["runtime_notices"]))
+        self.assertEqual(manifest["target"], target)
+        self.assertIn("licenses/rust/licenses/MIT.txt", manifest["runtime_notices"])
+        with self.assertRaises(FileExistsError):
+            packager.package(self.binary, first, target, self.meta, rust_docs=docs)
 
     def test_refuses_missing_license_text_before_creating_package(self):
         (self.source / "LICENSE-MIT").rename(self.path / "outside")

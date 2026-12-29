@@ -8,7 +8,7 @@ on:
     # Without these, all systems are checked.
     inputs:
       system:
-        description: linux or darwin
+        description: linux, darwin or windows
         type: string
       arch:
         description: amd64 or arm64
@@ -20,7 +20,7 @@ permissions:
 jobs:
   linux:
     name: Linux ${{ matrix.arch }}
-    if: inputs.system != 'darwin'
+    if: ${{ !inputs.system || inputs.system == 'linux' }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 25
     strategy:
@@ -117,7 +117,7 @@ jobs:
   mac:
     name: Mac ${{ matrix.arch }}
     # Mac machines cost money in a private repository.
-    if: ${{ inputs.system != 'linux' && !github.event.repository.private }}
+    if: ${{ (!inputs.system || inputs.system == 'darwin') && !github.event.repository.private }}
     runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 25
     strategy:
@@ -210,6 +210,136 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: dist-darwin-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Windows ${{ matrix.arch }}
+    # Windows machines cost money in a private repository.
+    if: ${{ (!inputs.system || inputs.system == 'windows') && !github.event.repository.private }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.arch && format('["{0}"]', inputs.arch) || '["amd64", "arm64"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      PYTHONUTF8: '1'
+      IRIPPYBOX_BUILD_TARGET: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-pc-windows-msvc
+      IRIPPYBOX_BIN: ${{ github.workspace }}\target\${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-pc-windows-msvc\release\irippybox.exe
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - name: Prepare Rust
+        run: |
+          python -c 'import tomllib; print("VERSION=" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_ENV"
+          echo "IRIPPYBOX_PYTHON=$(cygpath -w "$(command -v python)")" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target "$IRIPPYBOX_BUILD_TARGET" --no-self-update
+          # A new Windows does not have the C library that Rust would look for.
+          echo "RUSTFLAGS=-Ctarget-feature=+crt-static --remap-path-prefix=$GITHUB_WORKSPACE=/src/irippybox --remap-path-prefix=$USERPROFILE=/builder" >> "$GITHUB_ENV"
+      - name: Check formatting, lints and Rust
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets --target "$IRIPPYBOX_BUILD_TARGET" -- -D warnings
+          cargo test --locked --all-targets --target "$IRIPPYBOX_BUILD_TARGET"
+          cargo build --locked --release --bin irippybox --target "$IRIPPYBOX_BUILD_TARGET"
+          "$IRIPPYBOX_BIN" doctor
+      - name: Check Python and MCP
+        timeout-minutes: 10
+        run: |
+          mkdir "$RUNNER_TEMP/tests"
+          check() {
+            python -B -m unittest discover -s tests -p "$1.py" > "$RUNNER_TEMP/tests/$1.txt" 2>&1 ||
+              touch "$RUNNER_TEMP/tests/$1.failed"
+          }
+          export -f check
+          find tests -name 'test_*.py' -printf '%f\n' | sed 's/\.py$//' | xargs -P 6 -I '{}' bash -c 'check {}'
+          cd "$RUNNER_TEMP/tests"
+          tail -n 3 *.txt
+          for name in *.failed; do
+            [ -e "$name" ] || exit 0
+            cat "${name%.failed}.txt"
+          done
+          exit 1
+      - name: Check with the Python of a virtual environment
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          export IRIPPYBOX_PYTHON="$(cygpath -w "$RUNNER_TEMP/venv/Scripts/python.exe")"
+          python -B -m unittest discover -s tests -p test_cancel.py
+      - name: Check that no session or helper outlives the tests
+        shell: pwsh
+        run: |
+          Start-Sleep 2
+          $left = Get-CimInstance Win32_Process | Where-Object CommandLine -Match 'irippybox.* (daemon|guard)'
+          if ($left) { $left | Format-List ProcessId, CommandLine; exit 1 }
+      - name: Package and test the native executable, Python SDK and both skills
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir dist
+          archive="irippybox_windows_${ARCH}.zip"
+          if grep -aiq -e 'vcruntime140' -e 'api-ms-win-crt' "$IRIPPYBOX_BIN"; then
+            echo 'Unexpected library that a new Windows may not have' >&2
+            exit 1
+          fi
+          if grep -aFq -e "$GITHUB_WORKSPACE" -e "$USERPROFILE" "$IRIPPYBOX_BIN"; then
+            echo 'Unexpected build path in executable' >&2
+            exit 1
+          fi
+          docs="$(rustc --print sysroot)/share/doc/rust"
+          python scripts/package.py --binary "$IRIPPYBOX_BIN" --output "dist/$archive" \
+            --target "$IRIPPYBOX_BUILD_TARGET" --rust-docs "$docs"
+          python scripts/verify_release.py "dist/$archive" "$VERSION"
+          cd dist
+          sha256sum "$archive" > "$archive.sha256"
+      - name: Follow the quickstart of the guide with the archive
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:IRIPPYBOX_BIN = $null
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\quickstart" | Out-Null
+          Copy-Item dist\* "$env:RUNNER_TEMP\quickstart"
+          Set-Location "$env:RUNNER_TEMP\quickstart"
+          $archive = "irippybox_windows_$env:ARCH.zip"
+          if ((Get-FileHash $archive).Hash -ne (Get-Content "$archive.sha256").Split()[0]) { throw "wrong checksum" }
+          Expand-Archive $archive .
+          Set-Location irippybox
+          $env:PATH = "$PWD\bin;$env:PATH"
+          if ((Get-Command irippybox).Source -ne "$PWD\bin\irippybox.exe") { throw "wrong program" }
+          irippybox doctor
+          irippybox exec 'numbers = [1, 2, 3]'
+          if ((irippybox exec 'sum(numbers)') -ne 6) { throw "wrong sum" }
+          irippybox inspect numbers
+          irippybox stop
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '22.18.0'
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Check the Go, Rust and TypeScript clients
+        run: |
+          failed=0
+          (cd sdk/go && go test -count=1 ./...) || failed=1
+          (cd sdk/rust && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked) || failed=1
+          (cd sdk/typescript && npm ci --ignore-scripts --no-audit --no-fund && npm test) || failed=1
+          exit "$failed"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: dist-windows-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
           retention-days: 7

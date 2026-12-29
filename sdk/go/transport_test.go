@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +15,22 @@ import (
 
 	irippybox "github.com/horus14-wq/irippybox/sdk/go"
 )
+
+// Windows starts no shell scripts. There a copy of this test program hands the
+// script beside it to the shell that comes with Git.
+func TestMain(m *testing.M) {
+	self, err := os.Executable()
+	if err != nil || filepath.Base(self) != "test cli.exe" {
+		os.Exit(m.Run())
+	}
+	cmd := exec.Command("sh", append([]string{strings.TrimSuffix(self, ".exe")}, os.Args[1:]...)...)
+	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
+	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+		fmt.Fprintln(os.Stderr, "the tests need the sh of Git on PATH:", err)
+		os.Exit(2)
+	}
+	os.Exit(cmd.ProcessState.ExitCode())
+}
 
 // The stand-in exposes argv and simulates damaged or malicious replies that the real CLI never emits.
 func fixture(t *testing.T, body string) (*irippybox.Session, string) {
@@ -28,9 +46,22 @@ func fixtureTimeout(t *testing.T, body string, timeout time.Duration) (*irippybo
 	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" {
+		self, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		program, err := os.ReadFile(self)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binary+".exe", program, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return open(t, irippybox.Options{
 		Dir: dir, Name: "-owner", Timeout: timeout,
-		Env: []string{"PATH=/usr/bin:/bin", "IRIPPYBOX_BIN=" + binary, "PRIVATE=keep-private"},
+		Env: environment(dir, "IRIPPYBOX_BIN="+binary, "PRIVATE=keep-private"),
 	}), dir
 }
 
@@ -95,13 +126,13 @@ func TestBadRepliesDoNotExposeGrantsOrRepeatRegistration(t *testing.T) {
 }
 
 func TestCancellationOnlyDisconnectsThisRequest(t *testing.T) {
-	s, dir := fixture(t, "exec sleep 30")
+	s, dir := fixture(t, "cd /; exec sleep 30") // Windows removes no folder that is in use.
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := s.Start(cancelled, "ignored"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-cancelled start: %v", err)
 	}
-	ctx, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, stop := context.WithTimeout(context.Background(), time.Second)
 	defer stop()
 	if _, err := s.Execute(ctx, "pass"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("cell timeout: %v", err)
@@ -186,7 +217,7 @@ cat <<'REPLY'
 REPLY
 exit 1`)
 			s := open(t, irippybox.Options{
-				Binary: filepath.Join(dir, "test cli"), Dir: dir, Env: []string{"PATH=/usr/bin:/bin"},
+				Binary: filepath.Join(dir, "test cli"), Dir: dir, Env: environment(dir),
 			})
 			if _, err := s.Jobs(context.Background()); err != nil {
 				t.Fatal(err)
@@ -207,7 +238,7 @@ func TestMissingBinaryOrDirectoryPointsToConfiguration(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "IRIPPYBOX_BIN") {
 		t.Fatalf("missing executable: %v", err)
 	}
-	s := open(t, irippybox.Options{Binary: "/bin/sh", Dir: missing, Name: "named"})
+	s := open(t, irippybox.Options{Binary: os.Args[0], Dir: missing, Name: "named"})
 	_, err = s.Jobs(context.Background())
 	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "Options.Dir") {
 		t.Fatalf("missing directory: %v", err)
@@ -318,7 +349,7 @@ func TestWaitBudgetsForContextAndCLITimeouts(t *testing.T) {
 
 func TestWaitAbandonsOnlyThePendingRequest(t *testing.T) {
 	s, dir := fixture(t, `printf '%s\n' "$*" >> calls
-if [ "${5-}" = "--wait-ms" ]; then exec sleep 30; fi
+if [ "${5-}" = "--wait-ms" ]; then cd /; exec sleep 30; fi
 echo '`+running+`,"max_wait_ms":5000}'`)
 	job, err := s.Job(7)
 	if err != nil {
