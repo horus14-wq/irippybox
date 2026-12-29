@@ -35,8 +35,8 @@ FRAME_LIMIT = 8 * 1024 * 1024
 SOURCE_LIMIT = 64_000
 HISTORY_SOURCE_LIMIT = 8_192
 # The supervisor sends this instead of SIGINT while os.system() waits, because
-# Python ignores SIGINT then. Keep it equal to the number in kernel.rs.
-DEFERRED_INTERRUPT = 42
+# Python ignores SIGINT then. Keep it equal to the numbers in src/process.
+DEFERRED_INTERRUPT = signal.SIGINFO if sys.platform == "darwin" else 42
 LAST_VALUE = "@irippybox:last-value"
 FUTURE_FLAGS = 0
 for feature in __future__.all_feature_names:
@@ -1120,8 +1120,8 @@ def main():
     if signal.getsignal(signal.SIGURG) == signal.SIG_DFL:
         signal.signal(signal.SIGURG, _wake_for_interrupt)
     signal.signal(DEFERRED_INTERRUPT, _interrupt_later)
-    if sys.flags.safe_path and not os.environ.get("PYTHONSAFEPATH"):
-        # The supervisor starts the worker with -P so that a project file such
+    if "" not in sys.path and not os.environ.get("PYTHONSAFEPATH"):
+        # The supervisor leaves this out at first, so that a project file such
         # as token.py cannot replace a standard-library module imported above.
         # Cells still import from the working directory, as with python -c.
         sys.path.insert(0, "")

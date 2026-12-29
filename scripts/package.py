@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bundle an existing Linux executable and offline dependency notices."""
+"""Bundle an existing executable and offline dependency notices."""
 
 import argparse
 import gzip
@@ -19,12 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def host_target():
-    if sys.platform != "linux":
-        raise ValueError("packaging is supported on Linux only")
-    machine = platform.machine()
-    if machine not in ("x86_64", "aarch64"):
-        raise ValueError("specify --target for this Linux architecture")
-    return f"{machine}-unknown-linux-gnu"
+    system = {"linux": "unknown-linux-gnu", "darwin": "apple-darwin"}.get(sys.platform)
+    machine = {"x86_64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(platform.machine())
+    if not system or not machine:
+        raise ValueError("specify --target for this system")
+    return f"{machine}-{system}"
 
 
 def metadata(target):
@@ -104,8 +103,8 @@ def add(tar, name, data, mode=0o644):
 def runtime_notices(target, rust_docs):
     """Collect notices from the toolchain used to compile the release."""
     if rust_docs is None:
-        if target.endswith("-musl"):
-            raise ValueError("a musl release requires --rust-docs from the build toolchain")
+        if not target.endswith("-gnu"):
+            raise ValueError("a release requires --rust-docs from the build toolchain")
         return []
     docs = Path(rust_docs)
     rust_licenses = sorted((docs / "licenses").glob("*.txt"))
@@ -126,8 +125,8 @@ def package(binary, output, target, meta=None, *, rust_docs=None):
     output = Path(output)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("--binary must name an existing executable")
-    if "linux" not in target:
-        raise ValueError("target must be a Linux Rust target")
+    if not target.endswith(("-linux-gnu", "-linux-musl", "-apple-darwin")):
+        raise ValueError("target must be a Linux or macOS Rust target")
     lock_bytes = (ROOT / "Cargo.lock").read_bytes()
     lock = tomllib.loads(lock_bytes.decode("utf-8"))
     dependencies, licenses = inventory(meta if meta is not None else metadata(target), lock)
@@ -168,7 +167,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, help="existing irippybox executable")
     parser.add_argument("--output", required=True, help="new .tar.gz file (never overwritten)")
-    parser.add_argument("--target", help="Rust Linux target triple; defaults to the current host")
+    parser.add_argument("--target", help="Rust target triple; defaults to the current host")
     parser.add_argument("--rust-docs", type=Path, help="build toolchain's share/doc/rust directory")
     args = parser.parse_args()
     try:

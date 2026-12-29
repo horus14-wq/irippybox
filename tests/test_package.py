@@ -95,6 +95,16 @@ class PackageTests(unittest.TestCase):
                                  (ROOT / "third_party" / path).read_bytes())
             self.assertEqual(tar.extractfile("irippybox/licenses/rust/COPYRIGHT-library.html").read(),
                              b"toolchain report")
+        mac = self.path / "mac.tar.gz"
+        with self.assertRaisesRegex(ValueError, "--rust-docs"):
+            packager.package(self.binary, mac, "aarch64-apple-darwin", self.meta)
+        packager.package(self.binary, mac, "aarch64-apple-darwin", self.meta, rust_docs=docs)
+        with tarfile.open(mac, "r:gz") as tar:
+            notices = json.load(tar.extractfile("irippybox/DEPENDENCIES.json"))["runtime_notices"]
+        self.assertIn("licenses/rust/licenses/MIT.txt", notices)
+        self.assertFalse([path for path in notices if "musl" in path])
+        with self.assertRaisesRegex(ValueError, "Linux or macOS"):
+            packager.package(self.binary, self.path / "other.tar.gz", "x86_64-pc-windows-msvc", self.meta)
 
     def test_refuses_missing_license_text_before_creating_package(self):
         (self.source / "LICENSE-MIT").rename(self.path / "outside")

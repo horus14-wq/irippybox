@@ -1,4 +1,6 @@
 mod events;
+mod files;
+mod ipc;
 mod jobs;
 mod kernel;
 mod mcp;
@@ -37,20 +39,7 @@ fn spawn_child(mut command: Command) -> io::Result<Child> {
         drop(handle);
         Ok(tx)
     });
-    let parent = std::process::id() as libc::pid_t;
-    use std::os::unix::process::CommandExt;
-    // SAFETY: only async-signal-safe system calls in the forked child.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::getppid() != parent {
-                return Err(io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
+    process::tie(&mut command)?;
     let (tx, rx) = mpsc::channel();
     SPAWNER
         .as_ref()
@@ -246,6 +235,9 @@ enum Action {
     Doctor,
     #[command(hide = true)]
     Daemon,
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    Guard,
 }
 
 #[derive(clap::Args)]
@@ -285,6 +277,10 @@ fn run() -> Result<ExitCode> {
     let mut request = match action {
         Action::Mcp => {
             profile::client_env()?;
+            if cfg!(target_os = "macos") {
+                // Read the program file before an upgrade can replace it.
+                std::thread::spawn(session::build);
+            }
             let (own, _reserved) = session::own_connection();
             let agent = own.clone();
             let start = fixed.unwrap_or_else(|| own.clone());
@@ -352,6 +348,11 @@ fn run() -> Result<ExitCode> {
             session::daemon(&name)?;
             return Ok(ExitCode::SUCCESS);
         }
+        #[cfg(target_os = "macos")]
+        Action::Guard => {
+            process::guard();
+            return Ok(ExitCode::SUCCESS);
+        }
         Action::Doctor => {
             return display(
                 provision::doctor(&name).unwrap_or_else(session::error),
@@ -366,7 +367,7 @@ fn run() -> Result<ExitCode> {
             return display(
                 json!({
                     "ok": true, "version": version, "guide": guide, "release": release,
-                    "text": format!("Use a local irippybox binary with the matching SDK.\nPython, TypeScript, Rust and Go guides: {guide}\nLinux bundles, Python wheel and npm tarball: {release}")
+                    "text": format!("Use a local irippybox binary with the matching SDK.\nPython, TypeScript, Rust and Go guides: {guide}\nLinux and macOS bundles, Python wheel and npm tarball: {release}")
                 }),
                 cli.json,
             );
@@ -417,7 +418,7 @@ fn run() -> Result<ExitCode> {
         }
         Action::Config => {
             let mut config = json!({"mcpServers":{"irippybox":{
-                "command":std::env::current_exe()?,
+                "command":process::executable()?,
                 "args":setup::server_args(fixed.as_deref())
             }}});
             let env = profile::client_env()?;

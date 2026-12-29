@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -13,6 +14,7 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
+LINUX = sys.platform == "linux"
 
 
 class ProfileTests(unittest.TestCase):
@@ -28,11 +30,11 @@ class ProfileTests(unittest.TestCase):
         self.name = "profile_" + uuid.uuid4().hex[:12]
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("IRIPPYBOX_")}
         self.restricted = {**self.env, "IRIPPYBOX_PROFILE": "restricted", "IRIPPYBOX_TEST_SECRET": uuid.uuid4().hex}
+        self.limited = {**self.env, "IRIPPYBOX_CPU_SECS": "1", **({"IRIPPYBOX_MEMORY_MB": "64"} if LINUX else {})}
 
     def tearDown(self):
         try:
-            for env in (self.env, self.restricted, {**self.env, "IRIPPYBOX_MAX_ACTIVE": "1"},
-                        {**self.env, "IRIPPYBOX_CPU_SECS": "1", "IRIPPYBOX_MEMORY_MB": "64"}):
+            for env in (self.env, self.restricted, {**self.env, "IRIPPYBOX_MAX_ACTIVE": "1"}, self.limited):
                 self.cli("stop", env=env, check=False)
         finally:
             self.temp.cleanup()
@@ -54,6 +56,9 @@ class ProfileTests(unittest.TestCase):
         doctor = self.cli("doctor", env=self.restricted, check=False)
         if not doctor["ok"]:
             detail = doctor["text"].lower()
+            if not LINUX:
+                self.assertIn("works only on linux", detail)
+                self.skipTest("restricted sandbox needs Linux")
             self.assertTrue(any(word in detail for word in ("bwrap", "bubblewrap", "namespace", "pidfd")), doctor)
             self.skipTest("restricted sandbox unavailable on this host")
         self.assertEqual(doctor["profile"], "restricted")
@@ -195,11 +200,16 @@ print([path for path in {linked!r} if not os.path.exists(path)])
 
     def test_installed_configuration_preserves_explicit_policy(self):
         policy = {**self.restricted, "IRIPPYBOX_MAX_ACTIVE": "2", "IRIPPYBOX_CPU_SECS": "20", "IRIPPYBOX_MEMORY_MB": "512"}
+        if not LINUX:
+            policy["IRIPPYBOX_PROFILE"] = "developer"
+            del policy["IRIPPYBOX_MEMORY_MB"]
+        kept = [key for key in policy if key in ("IRIPPYBOX_PROFILE", "IRIPPYBOX_MAX_ACTIVE", "IRIPPYBOX_CPU_SECS",
+                                                 "IRIPPYBOX_MEMORY_MB")]
         policy.update(IRIPPYBOX_VERIFY_APPROVAL="1", IRIPPYBOX_VERIFY_RULES="test,build")
         path = self.cwd / "client.json"
         self.cli("install", "--client", "json", "--path", str(path), "--apply", env=policy)
         entry = json.loads(path.read_text())["mcpServers"]["irippybox"]
-        for key in ("IRIPPYBOX_PROFILE", "IRIPPYBOX_MAX_ACTIVE", "IRIPPYBOX_CPU_SECS", "IRIPPYBOX_MEMORY_MB"):
+        for key in kept:
             self.assertEqual(entry["env"][key], policy[key])
         self.assertNotIn("IRIPPYBOX_TEST_SECRET", entry["env"])
         self.assertEqual(entry["env"]["IRIPPYBOX_VERIFY_APPROVAL"], "1")
@@ -213,17 +223,24 @@ print([path for path in {linked!r} if not os.path.exists(path)])
         toml_env = tomllib.loads(toml.read_text())["mcp_servers"]["irippybox"]["env"]
         self.assertEqual(toml_env["IRIPPYBOX_VERIFY_APPROVAL"], "1")
         self.assertEqual(toml_env["IRIPPYBOX_VERIFY_RULES"], "test,build")
-        for key in ("IRIPPYBOX_PROFILE", "IRIPPYBOX_MAX_ACTIVE", "IRIPPYBOX_CPU_SECS", "IRIPPYBOX_MEMORY_MB"):
+        for key in kept:
             self.assertEqual(toml_env[key], policy[key])
 
+    @unittest.skipIf(LINUX, "Linux has a memory limit")
+    def test_a_memory_limit_is_refused_where_it_would_not_work(self):
+        limited = {**self.env, "IRIPPYBOX_MEMORY_MB": "64"}
+        self.assertIn("IRIPPYBOX_MEMORY_MB works only on Linux", self.cli("doctor", env=limited, check=False)["text"])
+        self.assertFalse(self.cli("exec", "1", env=limited, check=False)["ok"])
+
     def test_cpu_and_memory_limits_apply_to_jobs(self):
-        limits = {**self.env, "IRIPPYBOX_CPU_SECS": "1", "IRIPPYBOX_MEMORY_MB": "64"}
-        for command in ("exec /usr/bin/python3 -c 'while True: pass'",
-                        "exec /usr/bin/python3 -c 'bytearray(256 * 1024 * 1024)'"):
-            job = self.cli("bg", command, env=limits)
+        commands = ["exec python3 -c 'while True: pass'"]
+        if LINUX:
+            commands.append("exec python3 -c 'bytearray(256 * 1024 * 1024)'")
+        for command in commands:
+            job = self.cli("bg", command, env=self.limited)
             deadline = time.monotonic() + 8
             while True:
-                result = self.cli("result", str(job["id"]), env=limits)
+                result = self.cli("result", str(job["id"]), env=self.limited)
                 if result["status"] != "running":
                     break
                 if time.monotonic() >= deadline:

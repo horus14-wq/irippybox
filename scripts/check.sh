@@ -17,13 +17,13 @@ unset IRIPPYBOX_STATE_DIR IRIPPYBOX_MAX_JOBS IRIPPYBOX_MAX_TASKS IRIPPYBOX_JOB_T
 cargo fmt --check
 "${runner[@]}" clippy --locked --all-targets -- -D warnings
 "${runner[@]}" test --locked --all-targets
-build_args=()
+build=(build --locked --release --bin irippybox)
 output=${CARGO_TARGET_DIR:-$PWD/target}
 if [[ -n "${IRIPPYBOX_BUILD_TARGET:-}" ]]; then
-    build_args=(--target "$IRIPPYBOX_BUILD_TARGET")
+    build+=(--target "$IRIPPYBOX_BUILD_TARGET")
     output="$output/$IRIPPYBOX_BUILD_TARGET"
 fi
-"${runner[@]}" build --locked --release --bin irippybox "${build_args[@]}"
+"${runner[@]}" "${build[@]}"
 export IRIPPYBOX_BIN="$output/release/irippybox"
 "$IRIPPYBOX_BIN" doctor
 python3 -B -m unittest discover -s tests

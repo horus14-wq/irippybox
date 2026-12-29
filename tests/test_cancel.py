@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 
 
@@ -158,6 +159,7 @@ class CancellationTests(unittest.TestCase):
         return f"from pathlib import Path; import time; Path({marker!r}).write_text('ready'); time.sleep(30)"
 
     def test_sdk_timeout_stops_its_cell(self):
+        self.enterContext(mock.patch.dict(os.environ, IRIPPYBOX_PYTHON=sys.executable))
         session = sdk.Session(name=self.name, cwd=self.cwd, binary=self.binary, timeout=5)
         session.execute("preserved = 42")
         session.timeout = 1.0

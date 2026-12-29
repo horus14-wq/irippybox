@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Seek, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -55,6 +54,14 @@ pub fn scope() -> Result<String> {
     let active = limit(LIMITS[0], 16)?.unwrap_or(16);
     let cpu = limit(LIMITS[1], 86400)?.unwrap_or(0);
     let mem = limit(LIMITS[2], 1048576)?.unwrap_or(0);
+    if cfg!(target_os = "macos") {
+        ensure!(
+            name() != "restricted",
+            "the restricted profile works only on Linux"
+        );
+        // macOS refuses to lower the address space of a process.
+        ensure!(mem == 0, "{} works only on Linux", LIMITS[2]);
+    }
     if name() == "developer" && (active, cpu, mem) == (16, 0, 0) {
         return Ok(String::new());
     }
@@ -194,19 +201,9 @@ fn sandbox_options(surroundings: &Surroundings) -> Result<Option<File>> {
     if options.is_empty() {
         return Ok(None);
     }
-    // SAFETY: the name is a C string. The new descriptor has no other owner.
-    let mut file = unsafe {
-        let fd = libc::memfd_create(c"irippybox-options".as_ptr(), libc::MFD_CLOEXEC);
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error()).context("cannot pass sandbox options");
-        }
-        File::from_raw_fd(fd)
-    };
-    for option in options {
-        file.write_all(option)?;
-        file.write_all(&[0])?;
-    }
-    file.rewind()?;
+    let mut content = options.join(&0);
+    content.push(0);
+    let file = crate::files::unnamed(&content).context("cannot pass sandbox options")?;
     Ok(Some(file))
 }
 

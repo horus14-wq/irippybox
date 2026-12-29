@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import select
 import shutil
 import socket
@@ -505,7 +508,7 @@ class SessionCase(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="irippybox-sessions-")
         self.addCleanup(directory.cleanup)
-        self.cwd = Path(directory.name)
+        self.cwd = Path(directory.name).resolve()
         self.binary = executable()
         hosts = ("CLAUDE_CODE_SESSION_ID", "GEMINI_SESSION_ID", "GROK_SESSION_ID")
         self.env = {key: value for key, value in os.environ.items()
@@ -543,16 +546,43 @@ class SessionCase(unittest.TestCase):
 
 def running(marker):
     """The processes whose command line has this marker, without their shells."""
-    found = []
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdigit():
+    listing = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True, check=True)
+    rows = [line.split() for line in listing.stdout.splitlines()]
+    return [int(pid) for pid, *argv in rows if argv[:1] == ["sleep"] and marker in argv]
+
+
+RUN = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".irippybox/run"
+
+
+def addresses():
+    """The addresses on which sessions listen."""
+    if sys.platform == "linux":
+        return [word[1:] for word in Path("/proc/net/unix").read_text().split() if word.startswith("@")]
+    return [path.read_text() for path in RUN.glob("*.lock")]
+
+
+@contextmanager
+def listening(address):
+    """Take the place of a session."""
+    with socket.socket(socket.AF_UNIX) as listener:
+        if sys.platform == "linux":
+            listener.bind("\0" + address)
+            listener.listen()
+            yield listener
+            return
+        file = RUN / hashlib.sha256(address.encode()).hexdigest()[:16]
+        lock, name = file.with_suffix(".lock"), file.with_suffix(".sock")
+        with open(lock, "x") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            held.write(address)
+            held.flush()
+            listener.bind(str(name))
+            listener.listen()
             try:
-                argv = (entry / "cmdline").read_bytes().split(b"\0")
-            except OSError:
-                continue
-            if argv[0] == b"sleep" and marker.encode() in argv:
-                found.append(int(entry.name))
-    return found
+                yield listener
+            finally:
+                name.unlink()
+                lock.unlink()
 
 
 class LifetimeTests(SessionCase):
@@ -621,6 +651,33 @@ class LifetimeTests(SessionCase):
         del self.env["IRIPPYBOX_PYTHON"]
         self.assertEqual(self.cli("--session=python", "exec", "kept")["text"], "1")
 
+    def test_an_old_python_is_named_with_what_is_needed(self):
+        old = self.cwd / "old-python"
+        old.write_text(f"#!{sys.executable}\nimport sys\nsys.version_info, sys.version = (3, 9, 6), '3.9.6 (old)'\n"
+                       "exec(sys.argv[sys.argv.index('-c') + 1])\n")
+        old.chmod(0o755)
+        self.env["IRIPPYBOX_PYTHON"] = str(old)
+        for command in (["exec", "1"], ["doctor"]):
+            text = self.cli("--session=old", *command, check=False)["text"]
+            self.assertIn("irippybox needs Python 3.11 or newer.", text)
+            self.assertIn("is Python 3.9.6", text)
+
+        # A newer one that appears on PATH is used at once, without a stop.
+        del self.env["IRIPPYBOX_PYTHON"]
+        path, folder = self.env["PATH"], self.cwd / "tools"
+        folder.mkdir()
+        (folder / "python3").symlink_to(old)
+        self.env["PATH"] = f"{folder}:{path}"
+        self.assertIn("is Python 3.9.6", self.cli("--session=old", "exec", "1", check=False)["text"])
+        self.env["PATH"] = f"{Path(sys.executable).parent}:{path}"
+        self.assertEqual(self.cli("--session=old", "exec", "6 * 7")["text"], "42")
+
+        # A session that has a job stays, whatever happens to Python.
+        self.env["PATH"] = f"{folder}:{path}"
+        self.cli("--session=job", "bg", "echo kept")
+        self.assertFalse(self.cli("--session=job", "exec", "1", check=False)["ok"])
+        self.until(lambda: self.cli("--session=job", "result", "1").get("status") == "completed", "job is gone")
+
     def test_a_command_inside_a_shared_session_uses_that_session(self):
         first, second = self.agent("chat-one"), self.agent("chat-two")
         first.run("where = 'shared'", session="team")
@@ -638,10 +695,12 @@ class LifetimeTests(SessionCase):
         self.assertIn("any agent can use", second.run("print(jobs[2].stderr)", session="team"))
 
     def test_the_session_does_not_hold_descriptors_of_its_starter(self):
-        lock = self.cwd / "lock"
-        subprocess.run(["flock", lock, self.binary, "--session=fds", "exec", "1"], cwd=self.cwd,
-                       env=self.env, capture_output=True, timeout=15, check=True)
-        subprocess.run(["flock", "--nonblock", lock, "true"], timeout=5, check=True)
+        with open(self.cwd / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            subprocess.run([self.binary, "--session=fds", "exec", "1"], cwd=self.cwd, env=self.env,
+                           pass_fds=[lock.fileno()], capture_output=True, timeout=15, check=True)
+        with open(self.cwd / "lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.cli("--session=fds", "stop")
         piped = subprocess.run(["sh", "-c", '"$1" --session=fds exec 1 3>&1 | cat', "sh", self.binary],
                                cwd=self.cwd, env=self.env, capture_output=True, timeout=10, check=True)
@@ -655,12 +714,12 @@ class LifetimeTests(SessionCase):
                     "os.execv(sys.argv[1], sys.argv[1:])")
         subprocess.run([sys.executable, "-c", launcher, self.binary, "--session=signals", "exec", "1"],
                        cwd=self.cwd, env=self.env, capture_output=True, timeout=15, check=True)
+        # A new program keeps the ignored and blocked signals of its starter.
+        probe = ("import signal; print(signal.pthread_sigmask(signal.SIG_BLOCK, []), [number for number in (1, 2, 3, 15) "
+                 "if signal.getsignal(number) == signal.SIG_IGN])")
         state = self.cli("--session=signals", "exec",
-                         "print(sh(['grep', '-E', 'Sig(Blk|Ign)', '/proc/self/status']).stdout)")["text"]
-        masks = dict(line.split(":\t") for line in state.split("\n") if ":\t" in line)
-        # Signals 1 to 3 and 15 are neither ignored nor blocked.
-        for name in ("SigBlk", "SigIgn"):
-            self.assertEqual(int(masks[name], 16) & 0b100_0000_0000_0111, 0, state)
+                         f"import sys; print(sh([sys.executable, '-c', {probe!r}]).stdout)")["text"]
+        self.assertEqual(state.strip(), "set() []")
         agent = self.agent(None, "--session=signals")
         call = agent.send("execute", code="open('started', 'w').close()\nimport time; time.sleep(30)")
         self.until((self.cwd / "started").exists, "the cell did not start")
@@ -777,7 +836,8 @@ class LifetimeTests(SessionCase):
 
     def test_cancel_ends_a_job_whose_descendant_left_its_group(self):
         marker = self.marker()
-        self.cli("--session=group", "bg", f"setsid sleep {marker} & sleep {marker}")
+        leave = "import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])"
+        self.cli("--session=group", "bg", f"python3 -c '{leave}' sleep {marker} & sleep {marker}")
         self.until(lambda: len(running(marker)) == 2, "the job did not start")
         try:
             self.cli("--session=group", "cancel", "1")
@@ -937,13 +997,10 @@ class SessionChoiceTests(SessionCase):
     def test_a_session_without_details_says_whether_it_is_old_or_slow(self):
         probe = "probe_" + uuid.uuid4().hex
         self.cli(f"--session={probe}", "exec", "1")
-        sockets = Path("/proc/net/unix").read_text().split()
-        prefix = next(word for word in sockets if word.endswith(probe))[1:].removesuffix(probe)
+        prefix = next(word for word in addresses() if word.endswith(probe)).removesuffix(probe)
         for name, answer, expected in (("old", b'{"ok":false,"text":"unknown operation"}\n', "older irippybox version"),
                                        ("slow", None, "did not answer in time")):
-            with self.subTest(session=name), socket.socket(socket.AF_UNIX) as listener:
-                listener.bind("\0" + prefix + name)
-                listener.listen()
+            with self.subTest(session=name), listening(prefix + name) as listener:
                 process = subprocess.Popen([self.binary, "sessions"], cwd=self.cwd, env=self.env,
                                            text=True, stdout=subprocess.PIPE)
                 connection, _ = listener.accept()

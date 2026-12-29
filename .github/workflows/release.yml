@@ -8,8 +8,29 @@ permissions:
   contents: read
 
 jobs:
+  # The release needs only this part. Every other system adds its archive when it passes.
   verify:
     uses: ./.github/workflows/ci.yml
+    with:
+      system: linux
+      arch: amd64
+
+  platform:
+    name: ${{ matrix.system }}
+    needs: publish
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {system: linux, arch: arm64}
+          - {system: darwin, arch: arm64}
+          - {system: darwin, arch: amd64}
+    uses: ./.github/workflows/platform.yml
+    with:
+      system: ${{ matrix.system }}
+      arch: ${{ matrix.arch }}
 
   publish:
     needs: verify
@@ -40,20 +61,23 @@ jobs:
             exit 1
           fi
           cd dist
-          cat SHA256SUMS.* | sort -k2 > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" = 4
-          sha256sum --check --strict SHA256SUMS
+          test "$(cat *.sha256 | wc -l)" = 3
+          sha256sum --check --strict *.sha256
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
-            irippybox_linux_amd64.tar.gz irippybox_linux_arm64.tar.gz *.whl *.tgz SHA256SUMS \
-            --notes 'Each agent now gets its own session by default and can join or switch to shared ones. This release also fixes 40 reported bugs:
+            * \
+            --notes 'The download for each system appears here once its tests have passed. If yours is missing, look again later.
 
-          - Logging and other saved output streams keep working in later cells. Replies include what subprocesses and threads print.
-          - An interrupt also ends the programs a cell started. `stop` ends everything before it answers.
-          - Shell jobs use the directory and environment of the cell and never wait for an editor.
-          - A reply says when variables are gone, and why Python ended.
-          - `irippybox sessions --all` lists sessions in every folder. `stop --folder` ends those of moved or deleted folders.
-          - The time limit for calls to other MCP servers can be changed. Reaching it no longer ends the server.
+          irippybox now also runs on macOS, on Apple silicon (`darwin_arm64`) and Intel (`darwin_amd64`). The macOS version has only been tested on the macOS 15 machines of GitHub, so please report what does not work.
 
-          After updating, reconnect or restart your MCP clients. Running sessions keep the old build until they stop. Python 3.11 or newer is required. Download SHA256SUMS and run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. Run `irippybox sdk` for the Python, TypeScript, Rust and Go clients. Report security problems privately as described in SECURITY.md.'
+          Differences on macOS:
+
+          - The restricted profile and the memory limit are not available. irippybox refuses to start with them.
+          - The program is not signed by Apple. macOS can block a copy downloaded with a browser. The guide shows how to allow it. A download with `curl` is not affected.
+          - The `python3` that comes with the Apple developer tools is too old. Install a newer Python, or use `irippybox install --provision`.
+          - After an update, a server that is already running starts new sessions with the new version.
+
+          On every system, irippybox now names the Python version it found when that is too old.
+
+          After updating, reconnect or restart your MCP clients. Running sessions keep the old build until they stop. Python 3.11 or newer is required. Each download has a `.sha256` file. Check the archive with it before extracting, as shown in the guide. Run `irippybox sdk` for the Python, TypeScript, Rust and Go clients. Report security problems privately as described in SECURITY.md.'

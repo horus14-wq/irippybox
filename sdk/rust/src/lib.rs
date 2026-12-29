@@ -1,4 +1,4 @@
-//! A synchronous client for local Linux irippybox sessions and jobs.
+//! A synchronous client for local irippybox sessions and jobs.
 //!
 //! The SDK invokes a separately installed executable directly. Use trusted
 //! code and commands. Developer mode runs with your user permissions.

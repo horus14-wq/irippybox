@@ -1,7 +1,10 @@
-//! Abstract Linux sockets disappear with the process, including after crashes.
-//! Both ends verify the peer uid before passing any user code or state.
+//! Find, start and serve sessions. Both ends of a connection verify that they
+//! belong to the same user before passing any user code or state.
+use crate::files::{identity, user};
+use crate::ipc::{self, Address, Listener, Stream, check_peer};
 use crate::jobs::Jobs;
 use crate::kernel::{Kernel, read_frame, write_frame};
+use crate::process;
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -10,48 +13,13 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufReader, ErrorKind, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) const MAX_CLIENTS: usize = 32;
-
-fn uid() -> libc::uid_t {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() }
-}
-
-fn check_peer(stream: &UnixStream) -> Result<libc::pid_t> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: cred and len are writable and the socket is borrowed for this call.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut len,
-        )
-    };
-    ensure!(
-        rc == 0 && len as usize == size_of::<libc::ucred>() && cred.uid == uid(),
-        "session peer has a different uid or could not be verified"
-    );
-    Ok(cred.pid)
-}
 
 fn prefix() -> Result<String> {
     let mut hash = DefaultHasher::new();
@@ -70,7 +38,7 @@ fn prefix() -> Result<String> {
         );
         root.hash(&mut hash);
     }
-    Ok(format!("irippybox.{}.{:016x}.", uid(), hash.finish()))
+    Ok(format!("irippybox.{}.{:016x}.", user(), hash.finish()))
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -84,12 +52,9 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn address(name: &str) -> Result<SocketAddr> {
+fn address(name: &str) -> Result<Address> {
     validate_name(name)?;
-    Ok(SocketAddr::from_abstract_name(format!(
-        "{}{name}",
-        prefix()?
-    ))?)
+    Ok(Address::new(format!("{}{name}", prefix()?)))
 }
 
 /// Selects an agent's own session wherever a session name is accepted.
@@ -125,17 +90,15 @@ fn conversation(inherited: &[u8]) -> Option<String> {
 
 /// Find the own session of the agent at the other end of this MCP connection.
 /// The listener, if any, reserves that name for as long as the caller holds it.
-pub fn own_connection() -> (String, Option<UnixListener>) {
-    // SAFETY: getppid has no preconditions.
-    let parent = unsafe { libc::getppid() };
+pub fn own_connection() -> (String, Option<Listener>) {
+    let parent = process::parent();
     // A host sets its variable for its children only. If the host itself has
     // the same value, it came from an outer agent that started this host.
-    let inherited = std::fs::read(format!("/proc/{parent}/environ")).unwrap_or_default();
-    if let Some(name) = conversation(&inherited) {
+    if let Some(name) = conversation(&process::environment(parent)) {
         return (name, None);
     }
-    let stat = std::fs::read_to_string(format!("/proc/{parent}/stat")).unwrap_or_default();
-    let (label, started) = host_process(&stat);
+    let label = host_label(&process::program_name(parent));
+    let started = process::look_up(parent).map_or(0, |host| host.started);
     let base = agent_name(&label, &format!("{parent}.{started}"));
     // One host process can hold several conversations, each with a connection
     // of its own. A bad setting in the scope is reported by the first call.
@@ -143,9 +106,7 @@ pub fn own_connection() -> (String, Option<UnixListener>) {
     let mut name = base.clone();
     let mut n = 1;
     loop {
-        let claim = SocketAddr::from_abstract_name(format!("claim.{scope}{name}"))
-            .and_then(|address| UnixListener::bind_addr(&address));
-        match claim {
+        match Address::new(format!("claim.{scope}{name}")).bind() {
             Ok(listener) => return (name, Some(listener)),
             Err(e) if e.kind() == ErrorKind::AddrInUse => {
                 n += 1;
@@ -156,13 +117,9 @@ pub fn own_connection() -> (String, Option<UnixListener>) {
     }
 }
 
-/// Read a label for the program and its start time from /proc/PID/stat.
-fn host_process(stat: &str) -> (String, &str) {
-    let (command, fields) = stat
-        .split_once('(')
-        .and_then(|(_, rest)| rest.rsplit_once(')'))
-        .unwrap_or_default();
-    let label: String = command
+/// A label for the program that hosts an agent.
+fn host_label(program: &str) -> String {
+    let label: String = program
         .chars()
         .take_while(char::is_ascii_alphanumeric)
         .collect::<String>()
@@ -174,8 +131,7 @@ fn host_process(stat: &str) -> (String, &str) {
             label.as_str(),
             "" | "node" | "bun" | "deno" | "sh" | "bash" | "zsh" | "dash" | "fish" | "env" | "uv"
         );
-    let label = if generic { "agent".into() } else { label };
-    (label, fields.split_whitespace().nth(19).unwrap_or_default())
+    if generic { "agent".into() } else { label }
 }
 
 /// Tells the cells and jobs of a session which one they run in, followed by
@@ -235,46 +191,9 @@ fn a_command_in_a_session_knows_it_from_a_nested_agent() {
     assert_eq!(enclosing(None, None), None);
 }
 
-/// The addresses in a /proc/net/unix table on which this user's sessions
-/// listen. Connections to a session show the same address, also for a moment
-/// after it has stopped, but without the flag of a listener.
-fn listeners(table: &str) -> Vec<String> {
-    let marker = format!("@irippybox.{}.", uid());
-    let mut names: Vec<_> = table
-        .lines()
-        .filter_map(|line| {
-            let mut columns = line.split_whitespace();
-            (columns.nth(3)? == "00010000").then_some(())?;
-            let name = columns.nth(3)?;
-            name.starts_with(&marker).then(|| name[1..].to_owned())
-        })
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
-#[test]
-fn only_listening_sockets_are_sessions() {
-    let uid = uid();
-    let row = |flags: &str, name: &str| {
-        format!("0000000000000000: 00000002 00000000 {flags} 0001 01 12345 {name}\n")
-    };
-    let table = [
-        "Num       RefCount Protocol Flags    Type St Inode Path\n".to_owned(),
-        row("00010000", &format!("@irippybox.{uid}.0123.live")),
-        row("00000000", &format!("@irippybox.{uid}.0123.gone")),
-        row("00010000", "@irippybox.9.0123.other"),
-        row("00010000", ""),
-    ]
-    .concat();
-    assert_eq!(listeners(&table), [format!("irippybox.{uid}.0123.live")]);
-}
-
 fn live() -> Result<Vec<String>> {
     let marker = prefix()?;
-    let table = std::fs::read_to_string("/proc/net/unix")?;
-    Ok(listeners(&table)
+    Ok(ipc::listening()?
         .iter()
         .filter_map(|address| address.strip_prefix(&marker))
         .filter(|name| validate_name(name).is_ok())
@@ -287,34 +206,24 @@ struct Found {
     name: String,
     /// Tells apart sessions of the same name.
     id: String,
-    address: SocketAddr,
+    address: Address,
     folder: PathBuf,
     /// Device and inode of the folder, unless it was removed.
     identity: Option<String>,
 }
 
-fn folder_identity(path: &std::path::Path) -> Option<String> {
-    let data = std::fs::metadata(path).ok()?;
-    Some(format!("{}:{}", data.dev(), data.ino()))
-}
-
 /// Find the running sessions of this user in all folders.
 fn everywhere() -> Result<Vec<Found>> {
-    let table = std::fs::read_to_string("/proc/net/unix")?;
-    let marker = format!("irippybox.{}.", uid());
-    Ok(listeners(&table)
+    let marker = format!("irippybox.{}.", user());
+    Ok(ipc::listening()?
         .iter()
         .filter_map(|full| {
             let (id, name) = full.strip_prefix(&marker)?.split_once('.')?;
             validate_name(name).ok()?;
-            let address = SocketAddr::from_abstract_name(full).ok()?;
-            let pid = check_peer(&UnixStream::connect_addr(&address).ok()?).ok()?;
-            // The daemon stays in its folder, so this follows a rename. A
-            // removed folder keeps its last path with a remark.
-            let link = PathBuf::from(format!("/proc/{pid}/cwd"));
-            let folder = std::fs::read_link(&link).ok()?;
-            let identity = folder_identity(&link)
-                .filter(|_| !folder.as_os_str().as_bytes().ends_with(b" (deleted)"));
+            let address = Address::new(full.clone());
+            let pid = check_peer(&address.connect().ok()?).ok()?;
+            // The daemon stays in its folder, so this follows a rename.
+            let (folder, identity) = process::folder(pid)?;
             Some(Found {
                 name: name.to_owned(),
                 id: id.to_owned(),
@@ -374,11 +283,7 @@ pub fn stop_elsewhere(name: &str, folder: &str) -> Result<Value> {
             "no_session",
             format!("no active session '{name}' in {folder}. List all with sessions --all"),
         )),
-        [session] => exchange(
-            UnixStream::connect_addr(&session.address)?,
-            &json!({"op":"stop"}),
-            None,
-        ),
+        [session] => exchange(session.address.connect()?, &json!({"op":"stop"}), None),
         several => {
             let ids: Vec<_> = several.iter().map(|session| session.id.as_str()).collect();
             Err(refuse(
@@ -395,7 +300,7 @@ pub fn stop_elsewhere(name: &str, folder: &str) -> Result<Value> {
 
 /// Mention sessions that started in this same folder under an earlier path.
 fn earlier_path() -> Option<String> {
-    let here = folder_identity(std::path::Path::new("."))?;
+    let here = identity(Path::new("."))?;
     let known = live().ok()?;
     let marker = prefix().ok()?;
     let id = marker.trim_end_matches('.').rsplit('.').next()?;
@@ -420,7 +325,7 @@ fn earlier_path() -> Option<String> {
 /// the first digits that sha256sum prints for the file.
 pub fn build() -> &'static str {
     static BUILD: LazyLock<String> = LazyLock::new(|| {
-        std::fs::read("/proc/self/exe").map_or_else(
+        std::fs::read(process::image()).map_or_else(
             |_| "unknown".to_owned(),
             |file| format!("{:x}", Sha256::digest(file))[..8].to_owned(),
         )
@@ -455,9 +360,9 @@ fn peek(name: &str) -> std::result::Result<Value, Silence> {
     peek_address(&address(name).map_err(|_| Silence::Absent)?)
 }
 
-fn peek_address(address: &SocketAddr) -> std::result::Result<Value, Silence> {
+fn peek_address(address: &Address) -> std::result::Result<Value, Silence> {
     let ask = || -> Result<Value> {
-        let mut conn = UnixStream::connect_addr(address)?;
+        let mut conn = address.connect()?;
         check_peer(&conn)?;
         let limit = Some(Duration::from_millis(500));
         conn.set_read_timeout(limit)?;
@@ -741,19 +646,17 @@ fn everyone_with_variables_learns_once_that_they_are_gone() {
 
 #[test]
 fn host_labels_come_from_agent_programs_only() {
-    let fields = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 4242 99";
-    for (command, label) in [
+    for (program, label) in [
         ("codex", "codex"),
         ("agy-real", "agy"),
         ("odd) (name", "odd"),
         ("2.1.358", "agent"),
         ("python3.13", "agent"),
         ("node", "agent"),
+        ("", "agent"),
     ] {
-        let stat = format!("77 ({command}) {fields}");
-        assert_eq!(host_process(&stat), (label.to_owned(), "4242"));
+        assert_eq!(host_label(program), label);
     }
-    assert_eq!(host_process(""), ("agent".to_owned(), ""));
 }
 
 /// A stable classification for clients, independent of the human-readable detail.
@@ -789,14 +692,14 @@ pub fn error(err: impl Into<anyhow::Error>) -> Value {
 }
 
 /// An upgrade replaces the file this process runs from, and then its recorded
-/// path no longer exists. The running image stays reachable through /proc, and
-/// a daemon of the same version as its client is the right one to start.
+/// path no longer exists. The running image is still there, and a daemon of the
+/// same version as its client is the right one to start.
 fn executable() -> Result<PathBuf> {
-    let path = std::env::current_exe().context("cannot locate the irippybox executable")?;
+    let path = process::executable().context("cannot locate the irippybox executable")?;
     Ok(if path.exists() {
         path
     } else {
-        "/proc/self/exe".into()
+        process::image().into()
     })
 }
 
@@ -807,25 +710,7 @@ fn launch(name: &str) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // SAFETY: these calls are async-signal-safe and run only in the child.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // The daemon outlives its caller. It must not keep a lock or the
-            // end of a pipe that the caller passed on by accident. The libc
-            // crate has no close_range function for musl.
-            let (first, last, flags) = (3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC);
-            if libc::syscall(libc::SYS_close_range, first as libc::c_uint, last, flags) != 0 {
-                let limit = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 65536);
-                for fd in 3..limit as i32 {
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                }
-            }
-            Ok(())
-        });
-    }
+    process::detach(&mut cmd);
     let mut child = cmd.spawn().with_context(|| {
         format!(
             "cannot start a session daemon from {}",
@@ -848,7 +733,7 @@ fn launch(name: &str) -> Result<()> {
 pub enum Cancellation {
     #[default]
     Pending,
-    Connected(UnixStream),
+    Connected(Stream),
     Cancelled,
 }
 
@@ -872,7 +757,7 @@ pub fn call_cancellable(
 ) -> Result<Value> {
     let addr = address(name)?;
     let mut started = false;
-    let conn = match UnixStream::connect_addr(&addr) {
+    let conn = match addr.connect() {
         Ok(c) => c,
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
             let op = request["op"].as_str();
@@ -905,20 +790,31 @@ pub fn call_cancellable(
             }
             launch(name)?;
             started = true;
-            UnixStream::connect_addr(&addr)?
+            addr.connect()?
         }
         Err(e) => return Err(e.into()),
     };
     // The session compares these with its own, which are fixed at its start.
     let mut request = request.clone();
     if matches!(request["op"].as_str(), Some("execute" | "run" | "verify")) {
-        request["folder"] = json!(folder_identity(std::path::Path::new(".")));
+        request["folder"] = json!(identity(Path::new(".")));
         if let Some(python) = std::env::var_os("IRIPPYBOX_PYTHON") {
             request["python"] = json!(python.to_string_lossy());
         }
     }
     let mut reply = exchange(conn, &request, cancellation)?;
     if started && request["op"] == "execute" {
+        // Python may not have started, for example because it is too old. End
+        // the session, or it would keep this interpreter after a better one
+        // is installed. It refuses if anything was used in it.
+        if reply["ok"] == false
+            && matches!(reply["error_code"].as_str(), None | Some("worker_lost"))
+            && let Ok(conn) = addr.connect()
+            && let Ok(ended) = exchange(conn, &json!({"op":"stop","if_unused":true}), None)
+            && ended["ok"] == true
+        {
+            return Ok(reply);
+        }
         let mut note = format!("Started session '{name}' with a fresh Python");
         if let Some(hint) = earlier_path() {
             note.push_str(&format!(". {hint}"));
@@ -929,7 +825,7 @@ pub fn call_cancellable(
 }
 
 fn exchange(
-    mut conn: UnixStream,
+    mut conn: Stream,
     request: &Value,
     cancellation: Option<&Mutex<Cancellation>>,
 ) -> Result<Value> {
@@ -1007,7 +903,7 @@ struct Service {
     jobs: Jobs,
     workspace: Workspace,
     members: Mutex<Members>,
-    stop_reply: Mutex<Option<UnixStream>>,
+    stop_reply: Mutex<Option<Stream>>,
     name: String,
     /// When this session began. A new session of the same name differs.
     began: u64,
@@ -1065,7 +961,7 @@ impl Service {
     }
 
     /// Run a cell and remember who can lose variables with this Python.
-    fn execute(&self, req: &Value, agent: Option<&str>, client: &UnixStream) -> Result<Value> {
+    fn execute(&self, req: &Value, agent: Option<&str>, client: &Stream) -> Result<Value> {
         let reply = self
             .kernel
             .request(req, &self.jobs, client, &self.workspace);
@@ -1077,7 +973,7 @@ impl Service {
             members
                 .lose("Python ended unexpectedly or was stopped by force, your variables are gone");
             // This reply already tells its reader, if it still has one.
-            if !crate::kernel::disconnected(client).unwrap_or(true) {
+            if !ipc::disconnected(client).unwrap_or(true) {
                 members.loss(agent);
             }
         }
@@ -1100,7 +996,7 @@ impl Service {
             "handoff":self.workspace.handoff_line()})
     }
 
-    fn reset(&self, req: &Value, agent: Option<&str>, client: &UnixStream) -> Result<Value> {
+    fn reset(&self, req: &Value, agent: Option<&str>, client: &Stream) -> Result<Value> {
         // A cell records its agent before it reaches Python. Holding the lock
         // keeps an agent that starts now from losing state it was not asked about.
         let mut members = self.members.lock().unwrap();
@@ -1124,7 +1020,7 @@ impl Service {
         Ok(response)
     }
 
-    fn handle(&self, req: &Value, client: &UnixStream) -> Result<Value> {
+    fn handle(&self, req: &Value, client: &Stream) -> Result<Value> {
         let agent = req["agent"]
             .as_str()
             .filter(|name| validate_name(name).is_ok());
@@ -1170,15 +1066,20 @@ impl Service {
         }
     }
 
-    fn serve(&self, mut socket: UnixStream, addr: &SocketAddr) -> Result<()> {
+    fn serve(&self, mut socket: Stream, addr: &Address) -> Result<()> {
         check_peer(&socket)?;
         socket.set_read_timeout(Some(Duration::from_secs(10)))?;
         socket.set_write_timeout(Some(Duration::from_secs(10)))?;
         let request = read_frame(&mut BufReader::new(&socket))?;
         if request["op"] == "stop" {
+            if request["if_unused"] == true
+                && (self.kernel.started() || !self.jobs.snapshot().is_empty())
+            {
+                return write_frame(&mut socket, &json!({"ok":false,"text":"session in use"}));
+            }
             *self.stop_reply.lock().unwrap() = Some(socket);
             // Wake the listener. It closes the address before acknowledging stop.
-            let _ = UnixStream::connect_addr(addr);
+            let _ = addr.connect();
             return Ok(());
         }
         let mut response = self.handle(&request, &socket).unwrap_or_else(error);
@@ -1186,7 +1087,7 @@ impl Service {
             response["run_id_guard"] = json!(true);
         }
         // Notices are given once. Keep them if the reader of this reply left.
-        if crate::kernel::disconnected(&socket).unwrap_or(true) {
+        if ipc::disconnected(&socket).unwrap_or(true) {
             return write_frame(&mut socket, &response);
         }
         if request["notices"] == true {
@@ -1215,34 +1116,14 @@ impl Service {
     }
 }
 
-/// Undo ignored and blocked signals, which programs inherit from whoever
-/// started them. Otherwise no job or cell could be interrupted.
-fn restore_signals() {
-    // SAFETY: the structures are plain data for which zero is valid, and all
-    // calls get live pointers. No other thread runs yet.
-    unsafe {
-        // Rust itself ignores SIGPIPE and restores it in each child.
-        for signal in (1..=64).filter(|signal| *signal != libc::SIGPIPE) {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(signal, std::ptr::null(), &raw mut action) == 0
-                && action.sa_sigaction == libc::SIG_IGN
-            {
-                libc::signal(signal, libc::SIG_DFL);
-            }
-        }
-        let mut none: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&raw mut none);
-        libc::sigprocmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
-    }
-}
-
 pub fn daemon(name: &str) -> Result<()> {
-    restore_signals();
+    process::restore_signals();
     let starter = conversation(&[]).unwrap_or_default();
     // SAFETY: the daemon has not started any thread that could read the
     // environment at the same time.
     unsafe { std::env::set_var(INSIDE, format!("{name} {starter}")) };
-    let listener = match UnixListener::bind_addr(&address(name)?) {
+    let addr = address(name)?;
+    let listener = match addr.bind() {
         Ok(listener) => listener,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
             return write_frame(std::io::stdout(), &json!({"ok":true}));
@@ -1260,6 +1141,10 @@ pub fn daemon(name: &str) -> Result<()> {
         Ok(value) => value,
         Err(e) => return write_frame(std::io::stdout(), &error(e)),
     };
+    if cfg!(target_os = "macos") {
+        // Read the program file before an upgrade can replace it.
+        thread::spawn(build);
+    }
     let service = Arc::new(Service {
         kernel: Kernel::default(),
         jobs,
@@ -1268,11 +1153,10 @@ pub fn daemon(name: &str) -> Result<()> {
         stop_reply: Mutex::new(None),
         name: name.to_owned(),
         began: crate::events::now(),
-        folder: folder_identity(std::path::Path::new(".")),
+        folder: identity(Path::new(".")),
     });
     write_frame(std::io::stdout(), &json!({"ok":true}))?;
     std::io::stdout().flush()?;
-    let addr = listener.local_addr()?;
     let mut last = Instant::now();
     let outcome: Result<()> = loop {
         if let Some(reply) = service.stop_reply.lock().unwrap().take() {
@@ -1287,50 +1171,17 @@ pub fn daemon(name: &str) -> Result<()> {
             };
             return write_frame(reply, &response);
         }
-        let mut poll = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
+        let client = match listener.accept(Duration::from_millis(500)) {
+            Ok(client) => client,
+            Err(err) => break Err(err.into()),
         };
-        // SAFETY: poll points to a single valid pollfd with a live descriptor.
-        let ready = unsafe { libc::poll(&mut poll, 1, 500) };
-        if ready < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            break Err(err.into());
-        }
-        if ready == 0 {
+        let Some(mut socket) = client else {
             if Arc::strong_count(&service) > 1 || service.jobs.active() {
                 last = Instant::now();
             } else if last.elapsed() >= Duration::from_secs(3600) {
                 break Ok(());
             }
             continue;
-        }
-        let (mut socket, _) = match listener.accept() {
-            Ok(pair) => pair,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::WouldBlock
-                ) =>
-            {
-                continue;
-            }
-            Err(err)
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-                ) =>
-            {
-                // The pending connection keeps the listener readable. Avoid
-                // spinning while existing clients release resources.
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            Err(err) => break Err(err.into()),
         };
         last = Instant::now();
         if Arc::strong_count(&service) > MAX_CLIENTS {

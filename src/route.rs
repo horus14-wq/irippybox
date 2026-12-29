@@ -250,8 +250,7 @@ fn mairc(
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(20)),
             _ => {
-                // SAFETY: the child leads its own process group and is not yet reaped.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                let _ = crate::process::kill_group(pid);
                 let _ = child.wait();
                 break None;
             }

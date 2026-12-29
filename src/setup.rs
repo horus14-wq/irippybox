@@ -8,11 +8,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
-use std::fs::{DirBuilder, File, Metadata, OpenOptions};
+use std::fs::{DirBuilder, File, Metadata};
 use std::io::{self, Read, Write};
 use std::ops::Range;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, fchown};
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, Document, DocumentMut, Item, Table, value};
 
@@ -61,7 +60,13 @@ pub fn target(client: &str, path: Option<&Path>) -> Result<PathBuf> {
         ("grok", None) => dir("GROK_HOME", ".grok")?.join("config.toml"),
         ("claude", None) => dir("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"),
         ("cursor", None) => home()?.join(".cursor/mcp.json"),
-        ("claude-desktop", None) => home()?.join(".config/Claude/claude_desktop_config.json"),
+        ("claude-desktop", None) => home()?
+            .join(if cfg!(target_os = "macos") {
+                "Library/Application Support"
+            } else {
+                ".config"
+            })
+            .join("Claude/claude_desktop_config.json"),
         ("pi", None) => dir("PI_CODING_AGENT_DIR", ".pi/agent")?.join("mcp.json"),
         ("gemini", None) => home()?.join(".gemini/settings.json"),
         ("devin", None) => dir("XDG_CONFIG_HOME", ".config")?.join("devin/mcp_config.json"),
@@ -631,11 +636,7 @@ struct Snapshot {
 }
 
 fn read_config(path: &Path) -> Result<Option<Snapshot>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let file = match crate::files::options().read(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
@@ -685,13 +686,9 @@ fn unchanged(before: Option<&Snapshot>, after: Option<&Snapshot>) -> bool {
 
 fn lock_directory(parent: &Path) -> Result<File> {
     let parent_dir = File::open(parent)?;
-    // SAFETY: flock borrows a live directory descriptor through the change.
-    let locked = unsafe { libc::flock(parent_dir.as_raw_fd(), libc::LOCK_EX) };
-    if locked != 0 {
-        return Err(io::Error::last_os_error())
-            .context("could not lock the configuration directory");
-    }
-
+    parent_dir
+        .lock()
+        .context("could not lock the configuration directory")?;
     Ok(parent_dir)
 }
 
@@ -712,13 +709,8 @@ fn write_config(path: &Path, before: Option<&Snapshot>, text: &str) -> Result<()
         let owner = &before.metadata;
         let created = temp.as_file().metadata()?;
         if created.uid() != owner.uid() || created.gid() != owner.gid() {
-            // SAFETY: fchown borrows the live temporary file descriptor.
-            let status =
-                unsafe { libc::fchown(temp.as_file().as_raw_fd(), owner.uid(), owner.gid()) };
-            if status != 0 {
-                return Err(io::Error::last_os_error())
-                    .context("could not preserve configuration ownership");
-            }
+            fchown(temp.as_file(), Some(owner.uid()), Some(owner.gid()))
+                .context("could not preserve configuration ownership")?;
         }
         temp.as_file().set_permissions(owner.permissions())?;
     }
@@ -760,7 +752,7 @@ pub fn apply(
         );
         Some(python)
     };
-    let command = env::current_exe()?
+    let command = crate::process::executable()?
         .into_os_string()
         .into_string()
         .map_err(|_| anyhow::anyhow!("the irippybox executable path is not UTF-8"))?;
