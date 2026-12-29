@@ -194,7 +194,7 @@ case "$3" in
     exec)
         test "$4" = "-" || exit 2
         test "$#" = 4 || exit 2
-        count=$(wc -c)
+        count=$(($(wc -c)))
         printf '{"ok":true,"text":"%s"}\n' "$count"
         ;;
     bg)

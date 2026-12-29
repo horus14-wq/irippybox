@@ -176,9 +176,11 @@ jobs:
         if: matrix.arch == 'arm64'
         run: |
           export IRIPPYBOX_PYTHON="$(command -v python3)"
-          (cd sdk/go && go test -race -count=1 ./...)
-          (cd sdk/rust && cargo test --locked)
-          (cd sdk/typescript && npm ci --ignore-scripts --no-audit --no-fund && npm test)
+          failed=0
+          (cd sdk/go && go test -race -count=1 ./...) || failed=1
+          (cd sdk/rust && cargo test --locked) || failed=1
+          (cd sdk/typescript && npm ci --ignore-scripts --no-audit --no-fund && npm test) || failed=1
+          exit "$failed"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: dist-darwin-${{ matrix.arch }}

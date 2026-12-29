@@ -207,7 +207,7 @@ func TestMissingBinaryOrDirectoryPointsToConfiguration(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "IRIPPYBOX_BIN") {
 		t.Fatalf("missing executable: %v", err)
 	}
-	s := open(t, irippybox.Options{Binary: "/bin/true", Dir: missing, Name: "named"})
+	s := open(t, irippybox.Options{Binary: "/bin/sh", Dir: missing, Name: "named"})
 	_, err = s.Jobs(context.Background())
 	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "Options.Dir") {
 		t.Fatalf("missing directory: %v", err)
@@ -250,7 +250,8 @@ const (
 // Each CLI invocation consumes exactly one reply. Additional requests fail immediately.
 func sequence(replies ...string) string {
 	var script strings.Builder
-	script.WriteString("printf '%s\\n' \"$*\" >> calls\ncase $(wc -l < calls) in\n")
+	// The arithmetic removes the spaces that wc prints on macOS.
+	script.WriteString("printf '%s\\n' \"$*\" >> calls\ncase $(($(wc -l < calls))) in\n")
 	for i, data := range replies {
 		fmt.Fprintf(&script, "%d) echo '%s' ;;\n", i+1, data)
 	}
