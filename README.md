@@ -10,7 +10,7 @@
 
 </div>
 
-**irippybox gives a coding agent a place to run Python, launch shell commands and keep the results between tool calls.** It runs on your machine. You can open the same session from a terminal or a Python script and see what the agent is working on.
+**irippybox gives a coding agent a place to run Python, launch shell commands and keep the results between tool calls.** It runs on your machine. You can open the same session from a terminal or a script and see what the agent is working on.
 
 ## What an agent can do
 
@@ -35,9 +35,9 @@ You choose which jobs report back. Reviews are optional, and a reply never autho
 
 ## Get started
 
-[Download irippybox for Linux](https://github.com/horus14-wq/irippybox/releases) on x86-64 or ARM64. You’ll need Python 3.11 or newer. The bundle includes the executable, Python SDK and agent skill.
+[Download irippybox for Linux](https://github.com/horus14-wq/irippybox/releases) on x86-64 or ARM64. You’ll need Python 3.11 or newer. The bundle includes the executable, Python SDK and two agent skills. One covers everyday work and the other [explains private handoffs with MAIRC](skills/irippybox-mairc/SKILL.md).
 
-[Install](GUIDE.md#quickstart) · [Connect an agent over MCP](GUIDE.md#connect-a-coding-agent) · [Terminal commands](GUIDE.md#commands-at-a-glance) · [Python SDK](GUIDE.md#python-client) · [Sharing](GUIDE.md#individual-and-shared-sessions)
+[Install](GUIDE.md#quickstart) · [Connect an agent over MCP](GUIDE.md#connect-a-coding-agent) · [Terminal commands](GUIDE.md#commands-at-a-glance) · [Python, TypeScript, Rust and Go SDKs](GUIDE.md#client-sdks) · [Sharing](GUIDE.md#individual-and-shared-sessions)
 
 By default, code runs with your user permissions. Use trusted code and clients. See [execution profiles](GUIDE.md#execution-profiles) for optional restrictions.
 

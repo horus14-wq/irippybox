@@ -27,6 +27,7 @@ def verify(archive, version):
             f"archive must be named irippybox_linux_{arch}.tar.gz for this host")
     required = {
         "bin/irippybox", "python/irippybox.py", "skills/irippybox/SKILL.md",
+        "skills/irippybox-mairc/SKILL.md",
         "README.md", "GUIDE.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
         "Cargo.lock", "DEPENDENCIES.json",
     }
@@ -75,7 +76,6 @@ def verify(archive, version):
             path.write_bytes(data)
             path.chmod(0o755 if name == "bin/irippybox" else 0o644)
         binary = root / "archive/bin/irippybox"
-        skill = files["skills/irippybox/SKILL.md"].decode("utf-8")
         home = root / "home"
         home.mkdir()
         work = root / "work"
@@ -96,7 +96,9 @@ def verify(archive, version):
 
         try:
             require(run(str(binary), "--version").strip() == f"irippybox {version}", "wrong version")
-            require(run(str(binary), "skill") == skill, "embedded skill differs from archive")
+            sdk = cli("sdk")
+            require(sdk["version"] == version and sdk["release"].endswith("/v" + version),
+                    "wrong SDK release")
             cli("doctor")
             cli("exec", "release_value = 42")
             require(cli("exec", "release_value")['text'].strip() == "42", "cell did not persist")
@@ -108,7 +110,6 @@ def verify(archive, version):
             run(sys.executable, "-I", "-c", sdk_check, str(root / "archive/python"), str(binary))
 
             config = home / ".codex/config.toml"
-            agent_skill = home / ".agents/skills/irippybox/SKILL.md"
             preview = cli("install", "--client", "codex")
             require(preview["changed"] and not preview["applied"] and not config.exists(), "install preview wrote config")
             require(cli("install", "--client", "codex", "--apply")["applied"], "install failed")
@@ -121,14 +122,20 @@ def verify(archive, version):
             require("irippybox" not in tomllib.loads(config.read_text()).get("mcp_servers", {}), "MCP entry remains")
             require(not cli("uninstall", "--client", "codex", "--apply")["changed"], "uninstall is not idempotent")
 
-            preview = cli("skill", "--client", "codex")
-            require(preview["changed"] and not preview["applied"] and not agent_skill.exists(), "skill preview wrote file")
-            require(cli("skill", "--client", "codex", "--apply")["applied"], "skill install failed")
-            require(agent_skill.read_text().startswith(skill), "installed skill differs")
-            require(not cli("skill", "--client", "codex", "--apply")["changed"], "skill install is not idempotent")
-            require(not cli("skill", "--client", "codex", "--remove")["applied"] and agent_skill.exists(), "skill removal preview changed file")
-            require(cli("skill", "--client", "codex", "--remove", "--apply")["applied"] and not agent_skill.exists(), "skill removal failed")
-            require(not cli("skill", "--client", "codex", "--remove", "--apply")["changed"], "skill removal is not idempotent")
+            for name, flags in (("irippybox", []), ("irippybox-mairc", ["--collaboration"])):
+                relative = f"skills/{name}/SKILL.md"
+                skill = files[relative].decode("utf-8")
+                require(run(str(binary), "skill", *flags) == skill, f"embedded {name} differs from archive")
+                agent_skill = home / ".agents" / relative
+                command = ["skill", *flags, "--client", "codex"]
+                preview = cli(*command)
+                require(preview["changed"] and not preview["applied"] and not agent_skill.exists(), "skill preview wrote file")
+                require(cli(*command, "--apply")["applied"], "skill install failed")
+                require(agent_skill.read_text().startswith(skill), "installed skill differs")
+                require(not cli(*command, "--apply")["changed"], "skill install is not idempotent")
+                require(not cli(*command, "--remove")["applied"] and agent_skill.exists(), "skill removal preview changed file")
+                require(cli(*command, "--remove", "--apply")["applied"] and not agent_skill.exists(), "skill removal failed")
+                require(not cli(*command, "--remove", "--apply")["changed"], "skill removal is not idempotent")
         finally:
             subprocess.run([str(binary), "--session", "release_check", "stop"], cwd=work, env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)

@@ -1,7 +1,7 @@
 # irippybox user guide
 
 [Quickstart](#quickstart) · [Coding agents](#connect-a-coding-agent) · [Commands](#commands-at-a-glance) ·
-[Logs](#shell-jobs) · [MCP](#mcp-server) · [Python SDK](#python-client) · [Recipes](#recipes) ·
+[Logs](#shell-jobs) · [MCP](#mcp-server) · [Client SDKs](#client-sdks) · [Recipes](#recipes) ·
 [MAIRC](#optional-microagentirc-support) · [Sharing](#individual-and-shared-sessions) ·
 [Profiles](#execution-profiles) · [Tests](#limits-and-tests) · [License](#license-and-packaging)
 
@@ -9,12 +9,12 @@
 
 **Run only trusted code and connect only trusted clients.** Developer mode runs Python, shell commands, recipes and configured MCP servers with your user permissions. The optional [restricted profile](#execution-profiles) limits file, network and environment access on supported Linux hosts.
 
-**Linux release candidate 0.8.0-rc3.** In a fresh directory, download the x86-64 bundle and
+**Linux release candidate 0.9.0-rc1.** In a fresh directory, download the x86-64 bundle and
 check its checksum. For ARM64, use `irippybox_linux_arm64.tar.gz` in the second line.
 The exports affect only this shell.
 
 ```sh
-release=https://github.com/horus14-wq/irippybox/releases/download/v0.8.0-rc3
+release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc1
 archive=irippybox_linux_amd64.tar.gz
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/SHA256SUMS" &&
@@ -57,7 +57,7 @@ The final expression remains available as `_` even when its display is clipped. 
 ## How it works
 
 ```text
-Coding agent (MCP)      Terminal (CLI)      Python SDK
+Coding agent (MCP)      Terminal (CLI)      Client SDKs
          |                    |                 |
          +--------------------+-----------------+
                               |
@@ -88,6 +88,16 @@ Restart or reload the client after applying a change. To undo it, run `irippybox
 
 To remove the skill, preview `irippybox skill --client codex --remove` and repeat it with
 `--apply`. Local edits are protected. Run `irippybox skill` without options to read the bundled instructions.
+
+For agents working together, add the [irippybox-mairc skill](skills/irippybox-mairc/SKILL.md).
+It covers private job receipts, notifications and peer reviews. It does not enable chat,
+send messages or change your MCP configuration. Preview it separately and repeat with
+`--apply` to install. Add `--remove` to the preview to remove only this skill.
+
+```sh
+irippybox skill --collaboration --client codex
+irippybox skill --collaboration --client codex --apply
+```
 
 Setup records the resolved executable path, including a symlink's target. Keep the binary
 at a stable path. If you move it, uninstall its managed entry from the original binary first.
@@ -139,9 +149,11 @@ Setup probes the selected Python in isolation and pins its executable for the cl
 | Goal | Command |
 |---|---|
 | Check setup | `irippybox doctor` |
+| Find compatible SDKs and release files | `irippybox sdk` |
 | Evaluate a Python cell | `irippybox exec 'sum(range(10))'` |
 | List variables and jobs | `irippybox inspect` and `irippybox jobs` |
 | Read an excerpt | `irippybox result 1 --grep FAILED` |
+| Wait up to five seconds for a job | `irippybox --json result 1 --wait-ms 5000` |
 | Preview a check | `irippybox verify smoke --show` |
 | Review a verdict | `irippybox receipt 1` |
 | Resume work | `irippybox resume` |
@@ -159,6 +171,27 @@ irippybox result 1 --tail 20 --stderr
 ```
 
 Use the ID returned by `bg`. Ranges are one-based and inclusive. Grep searches for a literal substring. Use `irippybox cancel ID` for an active job and `irippybox interrupt` for a running Python cell.
+
+`result ID --wait-ms N` returns as soon as the job ends, or returns its current status after
+at most 5,000 ms of waiting. A timeout leaves the job running. SDKs check a running summary's
+`max_wait_ms` before using this option. With older binaries they poll less often as the wait grows.
+Up to 16 callers can wait at once. Additional callers get a snapshot immediately, which keeps
+the session available for commands such as `cancel` and `interrupt`.
+If the session stops during a wait, you may receive an `interrupted` job or a `no_session`
+error if the connection closed before the supervisor sent the final status.
+
+A session can reuse a job number after a restart. Save the `run_id` from `irippybox --json bg`
+alongside the number. Pass `--run-id "$run_id"` to `result`, `receipt`, `cancel` or `share`
+to make the supervisor check both values before it acts. A mismatch returns `run_changed`.
+Without this flag the command addresses the current job at that number.
+If you see `guard_unsupported`, the running session predates run ID checks.
+Save any Python state you need, finish active work and restart that session with the new
+CLI. Avoid dropping the guard to retry a cancellation or share.
+In an MCP call, supply `id` and `run_id` to `result`, `receipt` or `cancel`. Inside Python
+cells save `job.id` and `job.run_id`, then use `jobs.for_run(job_id, run_id)` on reconnect.
+
+For totals use `job.stdout_lines` and `job.stderr_lines` in a cell, or the corresponding fields
+in a JSON result. Counting lines in an output selection can undercount a long stream.
 
 Inside a Python cell, `sh(command)` runs a command and returns a job handle, while `bg(command)` starts one in the background. Commands accept shell strings or argument lists and run in the session's original directory. Handles provide `summary()`, `lines()`, `tail()`, `grep()`, `stdout`, `stderr`, `failures`, `errors`, `status` and `returncode`. Use `jobs()` to list jobs and `jobs[id]` to retrieve a handle. Check the exit code separately from a successful tool call. Failure and error selections use simple text matching.
 
@@ -243,6 +276,8 @@ Launch the MCP server from the intended working directory. CLI and MCP calls sha
 
 The same stdio command accepts legacy MCP handshakes for `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`. Clients using `2026-07-28` can call `server/discover` or send requests directly with per-request metadata. Discovery and the tool list carry private, one-hour cache hints.
 
+* **Skills** are available through the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills). Modern clients can use `skills/list` and `skills/get` for the two manifests, including each file’s SHA-256 and byte count. All supported versions can use `resources/read` on `skill://irippybox/SKILL.md` or `skill://irippybox-mairc/SKILL.md`. The server reads only the embedded instructions. Discovery leaves the filesystem, Python and MAIRC alone.
+
 * **Tasks** require a private `IRIPPYBOX_STATE_DIR` and modern client opt-in. Use `run_task` with a shell command or `verify` with a recipe. Keep the opaque task ID to reconnect, inspect partial output with `tasks/get` or cancel with `tasks/cancel`. A completed task can contain a tool error. A task result is held for ten minutes after completion, even with a shorter job TTL, and counts against `IRIPPYBOX_MAX_TASKS` for that time. Call `release_task` with the task ID to give a finished result up early. Use `bg` for ordinary job handles.
 * **Events** support `events/list`, `events/poll` and `events/stream`. Subscribe to `job.started` or `job.finished` with an optional numeric `id`, `session.started`, `session.reset`, `artifact.created` or `file.changed` with a relative `path`. Files are sampled at poll time or by a live stream. Changes between samples can be missed. Save the cursor for reconnect. On `truncated`, refresh the current state. Each daemon keeps 1,024 events and 128 file observations.
 * **Private completions** work with legacy clients too. Call `result(id=7, watch=true)` to register or `watch=false` to revoke. Only that MCP connection gets the completion on a `jobs` call or another explicit watch request. A finished job can be registered immediately. The connection remembers the last 128 delivered run IDs. Disconnect clears the watch. Reattach explicitly and deduplicate using `eventId`. The job itself remains visible to others sharing the session.
@@ -260,6 +295,32 @@ An SDK timeout, a CLI disconnect such as Ctrl-C, or MCP `notifications/cancelled
 For a manual interrupt or an abandoned running cell, Python receives one `SIGINT`. If it stays blocked for 250 ms, the supervisor can send `SIGURG` once to wake it without a second interrupt. The worker reserves `SIGURG` for this purpose. If your code needs its own `SIGURG` handler, install it in a separate setup cell. The supervisor skips the wakeup when it sees a custom handler at the start of a cell.
 
 If an abandoned cell ignores the interrupt for about one second, the supervisor terminates the worker group. **This discards live Python variables and outgoing helper connections.** The next cell starts a fresh worker. A deliberate session-wide `irippybox interrupt` leaves the client connected and never triggers this forced stop on its own. For a particular shell job use `irippybox cancel ID`.
+
+## Client SDKs
+
+Use a client library to include the same sessions and jobs in scripts or applications.
+Agents connected over MCP can use the tools directly. Every client needs the local Linux
+executable and Python 3.11 or newer. Run `irippybox sdk` for version-matched downloads and
+the [client guides](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc1/sdk).
+
+| Client | How to use it |
+|---|---|
+| [Python](#python-client) | Use `Session` in a script or `AsyncSession` with asyncio. Deadlines use seconds. |
+| [TypeScript and JavaScript](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc1/sdk/typescript) | Use `withSession` on Node 22.18+ with millisecond deadlines and an optional abort signal. |
+| [Rust](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc1/sdk/rust) | Use the synchronous `irippybox-sdk` crate with Rust 1.88+ and `Duration` deadlines. |
+| [Go](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc1/sdk/go) | Use Go 1.22+ and control each wait with a context. |
+
+Keep the job handle returned at launch. With the matching CLI and supervisor, the handle
+checks the run ID on every operation. Older versions may only allow a separate check before
+cancelling or sharing. Restart old sessions when practical to get the atomic check.
+Waits stop at their deadline. Use explicit job cancellation to stop a running command.
+
+JSON replies can include a stable `error_code` when `ok` is false. Use `busy` to defer a
+request, `no_session` to check the session name and directory, and `run_changed` or
+`job_not_found` to discard a stale handle. `job_not_running` means cancellation no longer
+applies. Inspect state after `interrupted`, `worker_lost` or `cell_error` before repeating
+any work with side effects. For `reference_unavailable`, ask the owner for a fresh grant.
+Treat detailed error text like cell output. It may contain private information.
 
 ## Python client
 
@@ -279,7 +340,7 @@ PY
 
 A generated session stops when the context exits. `Session(name="work", cwd="/path/to/workspace")`
 attaches to a named session and leaves it running by default. You can also install
-`irippybox-0.8.0rc3-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.8.0rc3-py3-none-any.whl`.
+`irippybox-0.9.0rc1-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.9.0rc1-py3-none-any.whl`.
 The executable must be available separately.
 
 Pass `binary=` to select an executable or `auto_stop=True` to stop a named session on
@@ -287,21 +348,41 @@ context exit. Each CLI call inherits the host environment and has a 30-second ti
 For longer operations, set `Session(timeout=120)` or use a background job. A timeout can
 interrupt a running cell. Check the existing job or receipt before retrying.
 
-`execute(code)` returns text and `share(...)` returns a reference. Both raise `RuntimeError` on
-a failed operation. Use `execute_result(code)` for a full cell reply, including truncation metadata.
+`execute(code)` returns text and `share(...)` returns a reference. Both raise `IrippyboxError`,
+a subclass of `RuntimeError`, on a rejected operation. Inspect the exception's `reply` for details.
+Use `execute_result(code)` for a full cell reply, including truncation metadata.
 For methods returning dictionaries, check `ok` before reading the result. A transport timeout
 raises `TimeoutError`. For a bounded wait in a cell, use `await jobs[7].finished(timeout=10)`.
 Use the actual job ID and set the SDK timeout above the requested wait.
+
+From an external script, `session.start(command)` returns a job handle. Save its `id`
+and `run_id`. Use `session.job(job_id, run_id=saved_run_id)` to recover the same run, or
+`session.job(job_id)` to use the current job at that number. The [Python SDK guide](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc1/sdk/python)
+also covers async cleanup, error handling and resuming a named session.
+
+```python
+import asyncio
+from irippybox import AsyncSession
+
+async def check():
+    async with AsyncSession() as session:
+        job = await session.start("python3 -m unittest discover")
+        result = await job.wait(timeout=60)
+        print(result["status"], result["returncode"], result["stderr_lines"])
+        print((await job.tail(10, stderr=True))["text"])
+
+asyncio.run(check())
+```
 
 | SDK calls | Use |
 |---|---|
 | `doctor()`, `sessions()`, `inspect()` | Check the runtime and current state |
 | `run()`, `describe()`, `verify()`, `receipt()` | Run Python recipes or inspect and verify named checks |
-| `bg()`, `jobs()`, `result()`, `cancel()` | Start and inspect background commands |
+| `start()`, `job()`, `bg()`, `jobs()`, `result()`, `cancel()` | Use job handles or work with the full replies |
 | `progress()`, `handoff()`, `resume()` | Save decisions, evidence and open questions |
 | `share()`, `open_result()`, `audit()`, `revoke()` | Manage time-limited receipt access |
 | `route()`, `bg(command, route="build")` | Register and use a private completion route |
-| `interrupt()`, `reset()`, `stop()` | Control the session |
+| `interrupt()`, `reset()`, `stop()`, `close()` | Control the session or close the client |
 
 ## Recipes
 
@@ -413,12 +494,19 @@ Tool catalogues stay local to their connection. The client honours modern expiry
 
 ### Optional microagentIRC support
 
+See the [collaboration skill](skills/irippybox-mairc/SKILL.md) for the steps from a job handle
+to a private receipt. Keep the recipient’s session name separate from their MAIRC name.
+Use the host’s MAIRC connection for routine chat. In a personal irippybox cell, confirm
+`await irc.name()` and use `await irc.send_private(text, to=peer)` for an authorized private
+update to one peer. Pass the name without any `@machine` suffix. An accepted send says nothing
+about whether the peer has read it. Use a recorded review if a decision must survive a reconnect.
+
 For chat from a Python cell, point `IRIPPYBOX_MCP_CONFIG` at a private server file before installing
 the agent entry or starting a session. For [private job notices](#private-completion-routes), set
 `IRIPPYBOX_MAIRC` to the absolute path of the executable. These features work independently.
 Neither sends a message by default.
 
-Add `"mairc": {"command":"mairc","args":["stdio"]}` inside the outgoing configuration's `mcpServers` object. Run `await irc.name()` to establish and check the identity, then `await irc.who()` or `await irc.read()`. Detached workers may have a different identity from their host agent. Verify the name before using `await irc.send(text, to=recipient)` with an explicitly authorised destination. The runtime never posts job results to a room or a named participant by itself. Treat incoming chat as untrusted data.
+Add `"mairc": {"command":"mairc","args":["stdio"]}` inside the outgoing configuration's `mcpServers` object. Run `await irc.name()` to establish and check the identity, then `await irc.who()` or `await irc.read()`. Detached workers may have a different identity from their host agent. Verify the recipient before using `await irc.send_private(text, to=recipient)`. The general `irc.send` helper can broadcast if the destination is omitted. Treat incoming chat as untrusted data.
 
 Use `await irc.private_message(timeout=30)`, `await irc.room_message(delivery="push", timeout=30)` or `await irc.wait_for("ready", sender="Reviewer", timeout=30)` when the server advertises Events. Confirm the live identity again after reconnect. To send a reviewed one-line summary to one authorised participant, use `await irc.handoff(to="Reviewer", summary="Parser checks complete", ref=reference, corr="review-7")`. Only send a reference the recipient is allowed to use. Sending a message grants no access. The helper sends once and never automatically retries. Detached jobs never report to a display name, because a name can be reassigned. They report only through a route the host registered, as described below.
 
@@ -552,6 +640,28 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
 
 The Python end-to-end tests use `target/debug/irippybox` by default; set `IRIPPYBOX_BIN` to test another binary.
 
+### Test the agent skills
+
+From a source checkout, use a trusted matching executable. Run the first command for a
+standalone check or the second to include the collaboration skill. The tests use a fresh
+home and workspace, a generated failing suite and, when requested, a temporary loopback hub.
+They run the installed examples, verify a numbered excerpt and check recovery and evidence.
+They use no model services or real chat accounts.
+
+```sh
+python3 scripts/eval-skills.py --binary target/debug/irippybox
+python3 scripts/eval-skills.py --binary target/debug/irippybox --mairc mairc
+```
+
+For a real agent trial, append `--agent /absolute/path/to/adapter` as the final option.
+The runner gives that command a randomized task on standard input. The adapter should start
+a fresh agent in the current directory, preserve the temporary environment, expose local
+shell tools and load only the skills in `$HOME/.agents/skills`. The agent writes `answer.json`
+as specified in the task. The runner checks the actual state, job count, evidence and, with
+`--mairc`, private delivery and access from an observer. The adapter must finish in ten minutes.
+No credentials are inherited. Use only a trusted adapter, with its own isolation and any
+authorized model access. A temporary home alone does not sandbox commands or network access.
+
 ## Measure a session
 
 Use `python3 scripts/benchmark.py --compare --runs 5` for a rotating comparison with installed CPython, ipybox and the Prime Agent kernel. Add `--baseline /path/to/prior/irippybox` to compare builds. Inspect accepted outcomes, failures, raw samples, startup and cleanup costs, transfer sizes and environment details before drawing conclusions. This local kernel workload makes no model calls. Reports include local paths and should be reviewed before sharing.
@@ -560,18 +670,18 @@ After `cargo build --release --locked`, run `python3 scripts/benchmark.py --runs
 
 ## Release status
 
-**0.8.0-rc3** is a Linux release candidate. Expect changes to the CLI, MCP extensions and
+**0.9.0-rc1** is a Linux release candidate. Expect changes to the CLI, MCP extensions and
 archive format before 1.0. Keep important source and results outside the session.
 
 ## License and packaging
 
-irippybox uses the [Apache License 2.0](LICENSE). The archive includes the executable, SDK, skill and [dependency notices](THIRD_PARTY_NOTICES.md). It requires a compatible system Python.
+irippybox uses the [Apache License 2.0](LICENSE). The archive includes the executable, Python SDK, both agent skills and [dependency notices](THIRD_PARTY_NOTICES.md). It requires a compatible system Python.
 
 After building on Linux with the locked Cargo sources available locally, package and test the archive on the same architecture. Use `arm64` in place of `amd64` on ARM64. These commands run locally and publish nothing.
 
 ```sh
 python3 scripts/package.py --binary target/release/irippybox --output irippybox_linux_amd64.tar.gz
-python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.8.0-rc3
+python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.9.0-rc1
 ```
 
 The local example above uses the native GNU target. The [release workflow](https://github.com/horus14-wq/irippybox/blob/main/.github/workflows/ci.yml)

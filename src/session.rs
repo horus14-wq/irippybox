@@ -3,7 +3,7 @@
 use crate::jobs::Jobs;
 use crate::kernel::{Kernel, read_frame, write_frame};
 use crate::workspace::Workspace;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufReader, ErrorKind, Write};
@@ -16,6 +16,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub(crate) const MAX_CLIENTS: usize = 32;
 
 fn uid() -> libc::uid_t {
     // SAFETY: geteuid has no preconditions.
@@ -105,8 +107,36 @@ pub fn list() -> Result<Value> {
     Ok(json!({"ok":true, "text":text, "sessions":names}))
 }
 
-pub fn error(err: impl std::fmt::Display) -> Value {
-    json!({"ok":false,"text":format!("{err:#}")})
+/// A stable classification for clients, independent of the human-readable detail.
+#[derive(Debug)]
+struct Refusal {
+    code: &'static str,
+    detail: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+pub(crate) fn refuse(code: &'static str, detail: impl Into<String>) -> anyhow::Error {
+    Refusal {
+        code,
+        detail: detail.into(),
+    }
+    .into()
+}
+
+pub fn error(err: impl Into<anyhow::Error>) -> Value {
+    let err = err.into();
+    let mut reply = json!({"ok":false,"text":format!("{err:#}")});
+    if let Some(refusal) = err.downcast_ref::<Refusal>() {
+        reply["error_code"] = json!(refusal.code);
+    }
+    reply
 }
 
 fn launch(name: &str) -> Result<()> {
@@ -180,7 +210,10 @@ pub fn call_cancellable(
                     )
                 ))
             {
-                bail!("no active session '{name}' in this directory. Run exec or bg first");
+                return Err(refuse(
+                    "no_session",
+                    format!("no active session '{name}' in this directory. Run exec or bg first"),
+                ));
             }
             launch(name)?;
             UnixStream::connect_addr(&addr)?
@@ -196,8 +229,64 @@ pub fn call_cancellable(
         );
         *state = Cancellation::Connected(conn.try_clone()?);
     }
-    write_frame(&mut conn, request)?;
-    read_frame(&mut BufReader::new(conn))
+    let reply =
+        write_frame(&mut conn, request).and_then(|()| read_frame(&mut BufReader::new(conn)));
+    // Shutdown can close a parked read before its waiter has flushed the
+    // interrupted receipt. Do not retry by number against a new session.
+    if request["op"] == "result"
+        && let Err(err) = &reply
+        && let Some(io) = err.downcast_ref::<std::io::Error>()
+        && matches!(
+            io.kind(),
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+        )
+    {
+        return Err(refuse("no_session", "session closed while reading the job"));
+    }
+    reply.map(|value| explain_legacy_guard(request, value))
+}
+
+fn explain_legacy_guard(request: &Value, reply: Value) -> Value {
+    // A v0.8 supervisor only accepts a numeric job selector. Recognize its
+    // two exact refusals for a compound selector. Never retry without the guard.
+    if request["id"].is_object()
+        && reply["ok"] == false
+        && reply.get("error_code").is_none()
+        && matches!(
+            (request["op"].as_str(), reply["text"].as_str()),
+            (
+                Some("result" | "cancel"),
+                Some("id must be a nonnegative integer")
+            ) | (Some("share"), Some("missing job ID"))
+        )
+    {
+        return error(refuse(
+            "guard_unsupported",
+            "This session uses an older supervisor that cannot check run IDs. Save your work and restart the session with the updated CLI.",
+        ));
+    }
+    reply
+}
+
+#[test]
+fn only_explain_legacy_id_refusals_when_a_run_was_requested() {
+    for (op, text) in [
+        ("result", "id must be a nonnegative integer"),
+        ("cancel", "id must be a nonnegative integer"),
+        ("share", "missing job ID"),
+    ] {
+        let key = crate::jobs::job_key(1, Some("run_test"));
+        let guarded = json!({"op":op,"id":key});
+        let plain = json!({"op":op,"id":1});
+        let old = json!({"ok":false,"text":text});
+        let current = crate::jobs::run_changed();
+        assert_eq!(
+            explain_legacy_guard(&guarded, old.clone())["error_code"],
+            "guard_unsupported"
+        );
+        assert_eq!(explain_legacy_guard(&plain, old.clone()), old);
+        assert_eq!(explain_legacy_guard(&guarded, current.clone()), current);
+    }
 }
 
 struct Service {
@@ -250,6 +339,9 @@ impl Service {
             return Ok(());
         }
         let mut response = self.handle(&request, &socket).unwrap_or_else(error);
+        if request["run_id_guard"] == true && response["run_id"].is_string() {
+            response["run_id_guard"] = json!(true);
+        }
         if request["notices"] == true {
             let notices = self.jobs.take_notices();
             if !notices.is_empty() {
@@ -350,8 +442,11 @@ pub fn daemon(name: &str) -> Result<()> {
             Err(err) => break Err(err.into()),
         };
         last = Instant::now();
-        if Arc::strong_count(&service) > 32 {
-            let _ = write_frame(&mut socket, &error("session connection limit reached"));
+        if Arc::strong_count(&service) > MAX_CLIENTS {
+            let _ = write_frame(
+                &mut socket,
+                &error(refuse("busy", "session connection limit reached")),
+            );
             continue;
         }
         let shared = service.clone();

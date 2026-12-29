@@ -49,6 +49,7 @@ class PackageTests(unittest.TestCase):
         with tarfile.open(first, "r:gz") as tar:
             names = set(tar.getnames())
             for path in ("bin/irippybox", "python/irippybox.py", "skills/irippybox/SKILL.md",
+                         "skills/irippybox-mairc/SKILL.md",
                          "LICENSE", "README.md", "GUIDE.md", "THIRD_PARTY_NOTICES.md", "Cargo.lock", "DEPENDENCIES.json"):
                 self.assertIn("irippybox/" + path, names)
             for document in ("README.md", "GUIDE.md"):

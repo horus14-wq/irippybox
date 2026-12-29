@@ -18,6 +18,11 @@ mod route;
 pub(crate) use archive::storage_root;
 pub(crate) use route::configured as delivery_binary;
 
+/// Keep one waiting client bounded even if it disconnects during a long build.
+pub(crate) const MAX_WAIT_MS: u64 = 5_000;
+// Control calls such as stop, cancel and interrupt need connections too.
+const MAX_RESULT_WAITERS: usize = crate::session::MAX_CLIENTS / 2;
+
 const MAX_JOBS: usize = 128;
 // Running tasks and finished task results that are still promised to their
 // client. They have this allowance of their own beside the job limit.
@@ -377,6 +382,7 @@ impl Job {
 #[derive(Default)]
 struct State {
     jobs: BTreeMap<u64, Job>,
+    result_waiters: usize,
     next: u64,
     foreground: Option<u64>,
     closed: bool,
@@ -416,6 +422,31 @@ impl Default for Jobs {
 
 fn error(message: impl std::fmt::Display) -> Value {
     json!({"ok":false,"text":message.to_string()})
+}
+
+fn missing_job() -> Value {
+    json!({"ok":false,"text":"job not found","error_code":"job_not_found"})
+}
+
+pub fn run_changed() -> Value {
+    json!({"ok":false,"text":"job number now belongs to a different run","error_code":"run_changed"})
+}
+
+// A guarded request must be rejected by older daemons, which only accept
+// integer IDs. An extra top-level field could be silently ignored.
+pub fn job_key(id: u64, run_id: Option<&str>) -> Value {
+    match run_id {
+        None => json!(id),
+        Some(run) => json!({"job":id,"run_id":run}),
+    }
+}
+
+fn parse_key(key: &Value) -> Option<(u64, Option<&str>)> {
+    if let Some(id) = key.as_u64() {
+        return Some((id, None));
+    }
+    let run = key["run_id"].as_str().filter(|run| !run.is_empty())?;
+    Some((key["job"].as_u64()?, Some(run)))
 }
 
 fn count_limit(key: &str, max: usize, default: usize) -> anyhow::Result<usize> {
@@ -941,13 +972,37 @@ impl Jobs {
     }
 
     fn result(&self, req: &Value) -> Value {
-        let Some(id) = req.get("id").and_then(Value::as_u64) else {
-            return error("id must be a nonnegative integer");
+        let Some((id, expected)) = parse_key(&req["id"]) else {
+            return error("id must be a nonnegative integer or a job and run_id");
         };
-        let state = self.shared.state.lock().unwrap();
+        let wait = req.get("wait_ms").and_then(Value::as_u64).unwrap_or(0);
+        if wait > MAX_WAIT_MS {
+            return error(format!("wait_ms must be at most {MAX_WAIT_MS}"));
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        if wait > 0 && state.result_waiters < MAX_RESULT_WAITERS {
+            // Release the mutex while waiting. Other jobs and partial output can
+            // wake this condition, so always recheck the requested job.
+            state.result_waiters += 1;
+            state = self
+                .shared
+                .changed
+                .wait_timeout_while(state, Duration::from_millis(wait), |state| {
+                    !state.closed
+                        && state.jobs.get(&id).is_some_and(|j| {
+                            j.status == "running" && expected.is_none_or(|run| run == j.run_id)
+                        })
+                })
+                .unwrap()
+                .0;
+            state.result_waiters -= 1;
+        }
         let Some(job) = state.jobs.get(&id) else {
-            return error("job not found");
+            return missing_job();
         };
+        if expected.is_some_and(|run| run != job.run_id) {
+            return run_changed();
+        }
         let action = req
             .get("action")
             .and_then(Value::as_str)
@@ -955,6 +1010,9 @@ impl Jobs {
         let mut response = job.metadata();
         response["ok"] = json!(true);
         if action == "summary" {
+            if job.status == "running" && state.result_waiters < MAX_RESULT_WAITERS {
+                response["max_wait_ms"] = json!(MAX_WAIT_MS);
+            }
             let exit = match job.returncode {
                 Some(code) => code.to_string(),
                 None if job.status == "running" => "pending".to_owned(),
@@ -1215,15 +1273,18 @@ impl Jobs {
     }
 
     fn cancel(&self, req: &Value) -> Value {
-        let Some(id) = req.get("id").and_then(Value::as_u64) else {
-            return error("id must be a nonnegative integer");
+        let Some((id, expected)) = parse_key(&req["id"]) else {
+            return error("id must be a nonnegative integer or a job and run_id");
         };
         let mut state = self.shared.state.lock().unwrap();
         let Some(job) = state.jobs.get_mut(&id) else {
-            return error("job not found");
+            return missing_job();
         };
+        if expected.is_some_and(|run| run != job.run_id) {
+            return run_changed();
+        }
         if job.status != "running" {
-            return error("job is not running");
+            return json!({"ok":false,"text":"job is not running","error_code":"job_not_running"});
         }
         if job.pid <= 0 {
             return error("job process is no longer available for cancellation");
@@ -1627,6 +1688,27 @@ fn wait_unreaped(pid: i32) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturated_waiters_fall_back_to_a_running_snapshot() {
+        let jobs = stored(b"");
+        {
+            let mut state = jobs.shared.state.lock().unwrap();
+            state.jobs.get_mut(&1).unwrap().status = "running";
+            state.result_waiters = MAX_RESULT_WAITERS;
+        }
+        let request = json!({"op":"result","id":1,"wait_ms":1});
+        let limited = jobs.handle(&request);
+        assert_eq!(limited["status"], "running");
+        assert!(limited.get("max_wait_ms").is_none());
+        jobs.shared.state.lock().unwrap().result_waiters -= 1;
+        let available = jobs.handle(&request);
+        assert_eq!(available["max_wait_ms"], MAX_WAIT_MS);
+        assert_eq!(
+            jobs.shared.state.lock().unwrap().result_waiters,
+            MAX_RESULT_WAITERS - 1
+        );
+    }
 
     #[test]
     fn captures_and_queries_original_line_numbers() {

@@ -1,5 +1,6 @@
 """Black-box MCP stdio version negotiation and modern metadata checks."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -69,6 +70,32 @@ class ProtocolTests(unittest.TestCase):
                 names = {tool["name"] for tool in replies[2]["result"]["tools"]}
                 self.assertTrue({"execute", "jobs", "interrupt", "result"} <= names)
 
+    def test_mcp_guards_recovered_job_identity_and_private_watches(self):
+        command = [str(self.binary), "--session", self.session, "--json", "bg", "sleep 30"]
+        launch = subprocess.run(command, cwd=self.cwd, env=self.env, text=True,
+                                capture_output=True, timeout=10, check=True)
+        job = json.loads(launch.stdout)
+        saved = {"id": job["id"], "run_id": job["run_id"]}
+        stale = {**saved, "run_id": "older_run"}
+        replies = self.exchange(
+            request(1, "tools/list", modern_params()),
+            *(request(i, "tools/call", modern_params(name=name, arguments=stale))
+              for i, name in enumerate(("result", "receipt", "cancel"), 2)),
+            request(5, "tools/call", modern_params(name="result", arguments={**saved, "watch": True})),
+            request(6, "tools/call", modern_params(name="cancel", arguments={**saved, "run_id": ""})),
+            request(7, "tools/call", modern_params(name="cancel", arguments=saved)),
+        )
+        catalog = {t["name"]: t["inputSchema"] for t in replies[1]["result"]["tools"]}
+        for i, name in enumerate(("result", "receipt", "cancel"), 2):
+            self.assertEqual(catalog[name]["properties"]["run_id"]["minLength"], 1)
+            self.assertTrue(replies[i]["result"]["isError"])
+            self.assertEqual(replies[i]["result"]["structuredContent"]["error_code"], "run_changed")
+        watched = replies[5]["result"]["structuredContent"]
+        self.assertEqual(watched["status"], "running")
+        self.assertTrue(watched["watching"])
+        self.assertEqual(replies[6]["error"]["code"], -32602)
+        self.assertFalse(replies[7]["result"]["isError"])
+
     def test_unknown_legacy_version_selects_latest_supported(self):
         reply = self.exchange(request(1, "initialize", {"protocolVersion": "1900-01-01",
                     "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}))[1]
@@ -89,6 +116,59 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(result["cacheScope"], "private")
         names = {tool["name"] for tool in replies[2]["result"]["tools"]}
         self.assertTrue({"execute", "jobs"} <= names)
+
+    def test_skills_are_static_discoverable_and_match_the_installer(self):
+        self.env["IRIPPYBOX_PYTHON"] = "/missing/python"
+        replies = self.exchange(
+            request(1, "server/discover", modern_params()),
+            request(2, "skills/list", modern_params()),
+            request(3, "resources/list", modern_params()),
+            request(4, "skills/get", modern_params(uri="ui://irippybox/dashboard.html")),
+            request(5, "resources/read", modern_params(uri="skill://irippybox/../SKILL.md")),
+            request(6, "skills/get", modern_params()),
+        )
+        extensions = replies[1]["result"]["capabilities"]["extensions"]
+        self.assertEqual(extensions["io.modelcontextprotocol/skills"], {})
+        for key in (4, 5, 6):
+            self.assertEqual(replies[key]["error"]["code"], -32602)
+        entries = replies[2]["result"]["skills"]
+        self.assertEqual({e["frontmatter"]["name"] for e in entries}, {"irippybox", "irippybox-mairc"})
+        resources = {r["uri"]: r["mimeType"] for r in replies[3]["result"]["resources"]}
+        self.assertIn("ui://irippybox/dashboard.html", resources)
+        for entry in entries:
+            name = entry["frontmatter"]["name"]
+            uri = f"skill://{name}/SKILL.md"
+            self.assertEqual(resources[uri], "text/markdown")
+            detail = self.exchange(
+                request(1, "skills/get", modern_params(uri=uri)),
+                request(2, "resources/read", modern_params(uri=uri)),
+            )
+            self.assertEqual(detail[1]["result"]["skill"], entry)
+            for result in (replies[2]["result"], replies[3]["result"], *(v["result"] for v in detail.values())):
+                self.assertEqual(result["resultType"], "complete")
+                self.assertEqual(result["cacheScope"], "private")
+                self.assertGreater(result["ttlMs"], 0)
+            raw = (ROOT / "skills" / name / "SKILL.md").read_bytes()
+            self.assertEqual(detail[2]["result"]["contents"], [
+                {"uri": uri, "mimeType": "text/markdown", "text": raw.decode()}
+            ])
+            front = dict(line.split(": ", 1) for line in raw.decode().split("---\n", 2)[1].splitlines())
+            self.assertEqual(entry["frontmatter"], front)
+            self.assertEqual(entry["uri"], uri)
+            self.assertEqual(entry["resources"], [
+                {"uri": uri, "digest": "sha256:" + hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+            ])
+        for version in LEGACY:
+            reply = self.exchange(
+                request(1, "initialize", {"protocolVersion": version, "capabilities": {},
+                                          "clientInfo": {"name": "test", "version": "1"}}),
+                request(2, "resources/read", {"uri": "skill://irippybox/SKILL.md"}),
+                request(3, "skills/list"),
+            )
+            self.assertTrue(reply[2]["result"]["contents"][0]["text"].startswith("---\nname: irippybox\n"))
+            self.assertEqual(reply[3]["error"]["code"], -32601)
+        sessions = subprocess.check_output([self.binary, "--json", "sessions"], cwd=self.cwd, env=self.env)
+        self.assertEqual(json.loads(sessions)["sessions"], [])
 
     def test_direct_modern_execute_and_jobs_without_handshake(self):
         execute = self.exchange(request(1, "tools/call", modern_params(name="execute",

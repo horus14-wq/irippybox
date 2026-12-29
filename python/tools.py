@@ -1273,7 +1273,9 @@ class _Chat:
 
     async def name(self, **args):
         async with self._lock:
-            server = mcp._servers()["mairc"]
+            server = mcp._servers().get("mairc")
+            if server is None:
+                raise RuntimeError("No downstream mairc configured. Check mcp.servers() or use the host's MAIRC tools.")
             response, identity = await mcp._exchange(
                 server, "tools/call", {"name": "irc_name", "arguments": args},
             )
@@ -1292,16 +1294,26 @@ class _Chat:
         return await self._call("read", **args)
 
     async def send(self, text, *, to, **args):
-        if not isinstance(to, str) or not to.strip():
+        if not isinstance(to, str) or not str.strip(to.replace(",", "")):
             raise ValueError("Choose an explicit mairc recipient or room")
         return await self._call("send", text=text, to=to, **args)
 
-    async def handoff(self, *, to, summary, ref, corr, message_id=None):
-        """Send one typed handoff to a named recipient from the confirmed connection."""
-        if not isinstance(to, str) or not _CHAT_NAME.fullmatch(to) or to.lower() in (
+    async def send_private(self, text, *, to):
+        """Send a private update from the confirmed connection to exactly one peer."""
+        if not isinstance(to, str) or not _CHAT_NAME.fullmatch(to) or str.lower(to) in (
             "room", "all", "system", "irc",
         ):
             raise ValueError("Choose one explicit private mairc recipient")
+        async with self._lock:
+            server, identity = self._confirmed()
+            response, _ = await mcp._exchange(
+                server, "tools/call", {"name": "irc_send", "arguments": {"text": text, "to": str.__str__(to)}},
+                identity=identity,
+            )
+            return self._text(response)
+
+    async def handoff(self, *, to, summary, ref, corr, message_id=None):
+        """Send one typed handoff to a named recipient from the confirmed connection."""
         if not isinstance(summary, str) or not summary.strip() or not summary.isprintable():
             raise ValueError("Handoff summary must be one printable line")
         message_id = uuid4().hex if message_id is None else message_id
@@ -1311,13 +1323,7 @@ class _Chat:
         text = f"v=1 kind=handoff id={message_id} corr={corr} ref={ref} | {summary.strip()}"
         if len(text) > 512:
             raise ValueError("Handoff exceeds 512 characters")
-        async with self._lock:
-            server, identity = self._confirmed()
-            response, _ = await mcp._exchange(
-                server, "tools/call", {"name": "irc_send", "arguments": {"text": text, "to": to}},
-                identity=identity,
-            )
-            return self._text(response)
+        return await self.send_private(text, to=to)
 
     def reset_events(self):
         """Drop local event cursors, keeping the confirmed identity."""

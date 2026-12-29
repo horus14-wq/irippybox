@@ -138,6 +138,7 @@ class WorkerTests(unittest.TestCase):
             "fail()"
         )
         self.assertFalse(reply["ok"])
+        self.assertEqual(reply["error_code"], "cell_error")
         self.assertTrue(reply["text"].startswith("before failure\nTraceback"))
         self.assertIn("raise ValueError('example')", reply["text"])
         self.assertIn("ValueError: example", reply["text"])
@@ -177,6 +178,7 @@ class WorkerTests(unittest.TestCase):
         reply = self.receive()
         self.assertFalse(reply["ok"])
         self.assertTrue(reply["interrupted"])
+        self.assertEqual(reply["error_code"], "interrupted")
         self.assertIn("KeyboardInterrupt", reply["text"])
         self.assert_text("await asyncio.sleep(0, result=before_interrupt * 2)", "42")
 
@@ -277,6 +279,9 @@ class WorkerTests(unittest.TestCase):
         self.send_frame({"ok": True, "text": "", **response})
 
     def test_jobs_and_output_selectors_call_supervisor(self):
+        invalid = self.execute("jobs.for_run(7, '')")
+        self.assertFalse(invalid["ok"])
+        self.assertIn("run_id must be a nonempty string", invalid["text"])
         self.send({"op": "execute", "code": "build = bg(['printf', 'message']); build.id"})
         self.respond_to_rpc({"op": "run", "command": ["printf", "message"], "background": True}, id=7, status="running")
         self.assertEqual(self.receive()["text"], "7")

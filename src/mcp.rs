@@ -246,6 +246,9 @@ pub fn serve(
                 &output,
                 &protocol.response(id, json!({"tools":tool_catalog(protocol == Protocol::Modern && tasks::available(), ui)}), true),
             )?,
+            "skills/list" | "skills/get" if protocol == Protocol::Modern => {
+                write_value(&output, &interactive::resources(id, method, &params, protocol))?;
+            }
             "resources/list" | "resources/read" => {
                 write_value(&output, &interactive::resources(id, method, &params, protocol))?;
             }
@@ -389,8 +392,8 @@ fn parse_call(params: &Value) -> std::result::Result<Value, String> {
             required_string(&args, "name")?;
         }
         "receipt" => {
-            only_keys(&args, &["id"])?;
-            required_integer(&args, "id")?;
+            only_keys(&args, &["id", "run_id"])?;
+            job_selector(&mut args)?;
             call.insert("op".into(), json!("result"));
             call.insert("action".into(), json!("receipt"));
         }
@@ -404,17 +407,18 @@ fn parse_call(params: &Value) -> std::result::Result<Value, String> {
         }
         "jobs" | "interrupt" | "reset" => only_keys(&args, &[])?,
         "cancel" => {
-            only_keys(&args, &["id"])?;
-            required_integer(&args, "id")?;
+            only_keys(&args, &["id", "run_id"])?;
+            job_selector(&mut args)?;
         }
         "result" => {
             only_keys(
                 &args,
                 &[
-                    "id", "tail", "grep", "start", "end", "stream", "offset", "limit", "watch",
+                    "id", "run_id", "tail", "grep", "start", "end", "stream", "offset", "limit",
+                    "watch",
                 ],
             )?;
-            required_integer(&args, "id")?;
+            job_selector(&mut args)?;
             if args.get("watch").is_some_and(|v| !v.is_boolean()) {
                 return Err("watch must be a boolean".into());
             }
@@ -475,6 +479,19 @@ fn parse_call(params: &Value) -> std::result::Result<Value, String> {
         call.insert(key, value);
     }
     Ok(Value::Object(call))
+}
+
+fn job_selector(args: &mut Map<String, Value>) -> std::result::Result<(), String> {
+    required_integer(args, "id")?;
+    if let Some(value) = args.remove("run_id") {
+        let run = value
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("run_id must be a nonempty string")?;
+        let id = args["id"].as_u64().expect("validated job number");
+        args.insert("id".into(), crate::jobs::job_key(id, Some(run)));
+    }
+    Ok(())
 }
 
 fn only_keys(args: &Map<String, Value>, allowed: &[&str]) -> std::result::Result<(), String> {
@@ -557,6 +574,13 @@ fn tool_response(id: Value, value: Value, protocol: Protocol) -> Value {
     protocol.response(id, result, false)
 }
 
+fn job_schema(mut properties: Value) -> Value {
+    properties["id"] = json!({"type":"integer","minimum":1});
+    properties["run_id"] = json!({"type":"string","minLength":1,
+        "description":"Pass the original run_id to reject a job number reused after a session restart."});
+    json!({"type":"object","properties":properties,"required":["id"],"additionalProperties":false})
+}
+
 fn tool_catalog(tasks: bool, ui: bool) -> Value {
     let mut tools = vec![
         (
@@ -582,7 +606,7 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
         (
             "receipt",
             "Read the verification receipt for a completed job.",
-            json!({"type":"object","properties":{"id":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":false}),
+            job_schema(json!({})),
         ),
         (
             "inspect",
@@ -597,13 +621,11 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
         (
             "result",
             "Read bytes or numbered lines. Set watch=true for one private completion on this MCP connection, false to revoke.",
-            json!({"type":"object","properties":{"id":{"type":"integer","minimum":1},"watch":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"tail":{"type":"integer","minimum":0},"grep":{"type":"string"},"start":{"type":"integer","minimum":1},"end":{"type":"integer","minimum":1},"stream":{"type":"string","enum":["stdout","stderr"]}},"required":["id"],"additionalProperties":false}),
+            job_schema(
+                json!({"watch":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"tail":{"type":"integer","minimum":0},"grep":{"type":"string"},"start":{"type":"integer","minimum":1},"end":{"type":"integer","minimum":1},"stream":{"type":"string","enum":["stdout","stderr"]}}),
+            ),
         ),
-        (
-            "cancel",
-            "Cancel a background job.",
-            json!({"type":"object","properties":{"id":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":false}),
-        ),
+        ("cancel", "Cancel a background job.", job_schema(json!({}))),
         (
             "interrupt",
             "Interrupt current execution.",

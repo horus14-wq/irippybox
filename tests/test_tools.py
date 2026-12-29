@@ -675,6 +675,12 @@ class MCPTests(unittest.TestCase):
             self.assertEqual(methods.count("events/stream"), 1)
             self.assertEqual(methods.count("notifications/cancelled"), 1)
 
+    def test_mairc_missing_configuration_explains_host_fallback(self):
+        with self.configured() as (helpers, _, journal):
+            with self.assertRaisesRegex(RuntimeError, "No downstream mairc configured"):
+                asyncio.run(helpers.irc.name())
+            self.assertFalse(journal.exists())
+
     def test_handoff_requires_confirmed_identity_and_one_private_recipient(self):
         with self.configured(name="mairc", TEST_MCP_MODE="modern", TEST_MCP_EVENTS="yes") as (
             helpers, _, journal,
@@ -685,8 +691,17 @@ class MCPTests(unittest.TestCase):
             async def run():
                 with self.assertRaisesRegex(RuntimeError, "Confirm your mairc identity"):
                     await helpers.irc.handoff(**valid)
+                with self.assertRaisesRegex(RuntimeError, "Confirm your mairc identity"):
+                    await helpers.irc.send_private("hello", to="helper")
                 self.assertFalse(journal.exists())
                 await helpers.irc.name()
+                for name in (None, "", " ", "#all", "one,two", "Room", "a", "agent@host", "Dana\n"):
+                    with self.assertRaises(ValueError):
+                        await helpers.irc.send_private("hello", to=name)
+                with self.assertRaises(ValueError):
+                    await helpers.irc.send("hello", to=" , , ")
+                self.assertEqual(json.loads(await helpers.irc.send_private("hello", to="Dana_1")),
+                                 {"text": "hello", "to": "Dana_1"})
                 for override in ({"to": "#all"}, {"to": "one,two"}, {"ref": "x | y"},
                                  {"summary": "new\nline"}, {"corr": "a b"}):
                     with self.assertRaises(ValueError):
@@ -705,7 +720,7 @@ class MCPTests(unittest.TestCase):
             asyncio.run(run())
             sends = [item for item in self.requests(journal)
                      if item["params"].get("name") == "irc_send"]
-            self.assertEqual(len(sends), 1)
+            self.assertEqual(len(sends), 2)
 
     def test_racing_ready_subscriptions_preserves_the_other_event(self):
         with self.configured(TEST_MCP_MODE="modern") as (helpers, _, _):

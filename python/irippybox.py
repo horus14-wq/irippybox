@@ -1,22 +1,267 @@
-"""Small synchronous Python client for the local irippybox CLI."""
+"""Synchronous and asyncio clients for the local irippybox CLI."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from abc import ABC, abstractmethod
+import asyncio
+from collections.abc import AsyncIterator, Coroutine, Sequence
+from contextlib import asynccontextmanager, suppress
 import json
+import math
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
-from typing import Any
+import time
+from typing import Any, Generic, Literal, Self, TypedDict, TypeVar, cast
 
 
-def _find_binary() -> str:
-    configured = os.environ.get("IRIPPYBOX_BIN")
-    if configured:
-        return Session._resolve_binary(configured)
-    return shutil.which("irippybox") or "irippybox"
+JobStatus = Literal["running", "completed", "failed", "cancelled", "interrupted"]
+
+
+class _JobDetails(TypedDict, total=False):
+    max_wait_ms: int
+    run_id_guard: bool
+    started_at: int
+    updated_at: int
+    finished_at: int | None
+    duration_ms: int | None
+    stdout_lines: int
+    stderr_lines: int
+    stdout_truncated: bool
+    stderr_truncated: bool
+    notice: dict[str, Any]
+
+
+class JobInfo(_JobDetails):
+    """A job in a snapshot returned by jobs() or resume()."""
+
+    id: int
+    run_id: str
+    status: JobStatus
+    returncode: int | None
+
+
+class _Outcome(TypedDict):
+    ok: bool
+    text: str
+
+
+class JobReply(_Outcome, JobInfo):
+    """The final job snapshot from a successful wait, even for a nonzero exit."""
+
+
+class JobLine(TypedDict):
+    line: int
+    text: str
+
+
+class Checks(TypedDict, total=False):
+    expected: list[str] | None
+    run: int | None
+    passed: int | None
+    failed: int | None
+    skipped: int | None
+    missing: int
+    verdict: Literal["passed", "failed", "incomplete"] | None
+    observations: dict[str, str]
+    source: str
+
+
+class Receipt(TypedDict, total=False):
+    """Local receipt or the smaller subset available via open_result()."""
+
+    version: int
+    run_id: str
+    job_id: int
+    inputs: dict[str, Any]
+    execution: dict[str, Any]
+    checks: Checks
+    evidence: dict[str, Any]
+    integrity: str
+    status: JobStatus
+    returncode: int | None
+    duration_ms: int | None
+    verdict: str | None
+    capture_complete: bool
+    stdout_sha256: str | None
+    stderr_sha256: str | None
+
+
+class Reply(_Outcome, _JobDetails, total=False):
+    """CLI JSON, unchanged. Check ok before using command-specific fields."""
+
+    id: int
+    error_code: str
+    run_id: str
+    status: JobStatus
+    returncode: int | None
+    truncated: bool
+    interrupted: bool
+    jobs: list[JobInfo]
+    lines: list[JobLine]
+    selection_truncated: bool
+    data_base64: str
+    offset: int
+    next_offset: int
+    total_bytes: int
+    gap: bool
+    eof: bool
+    partial_line: bool
+    receipt: Receipt
+    recipe: dict[str, Any]
+    command: str | list[str]
+    inputs: list[str]
+    builtin: str | None
+    reusable: bool
+    eligible: bool
+    joinable: bool
+    reused: bool
+    joined: bool
+    retry_after_ms: int
+    output_shortfall_bytes: int
+    output_limit_bytes: int
+    output_reserved_bytes: int
+    storage_error: str
+    session: str
+    sessions: list[str]
+    symbols: list[dict[str, Any]]
+    table: dict[str, Any]
+    persistent: bool
+    progress: list[dict[str, Any]]
+    handoff: dict[str, Any] | None
+    warnings: list[str]
+    reference: str
+    expires_at: int
+    audit: list[dict[str, Any]]
+    route: str
+    deadline_ms: int
+    durable: bool
+    python: str
+    interpreter: str
+    profile: str
+    state_dir: str | None
+    max_active: int
+    max_jobs: int
+    max_tasks: int
+    max_output_mb: int | None
+    job_ttl_secs: int | None
+
+
+_SAFE_ERROR_CODES = frozenset({
+    "job_not_found", "job_not_running", "busy", "no_session",
+    "reference_unavailable", "cell_error", "interrupted", "worker_lost", "run_changed", "guard_unsupported",
+})
+
+
+class IrippyboxError(RuntimeError):
+    """A checked CLI operation failed. The original JSON keeps retry hints."""
+
+    def __init__(self, message: str, reply: Reply) -> None:
+        code = reply.get("error_code")
+        self.error_code = code if isinstance(code, str) else None
+        if self.error_code in _SAFE_ERROR_CODES:
+            message = f"{message} ({self.error_code})"
+        super().__init__(message)
+        self.reply = reply
+
+
+_Response = TypeVar("_Response")
+_AsyncReply = Coroutine[Any, Any, Reply]
+
+
+def _resolve_binary(binary: str | os.PathLike[str] | None) -> str:
+    value = os.fspath(binary) if binary is not None else os.environ.get("IRIPPYBOX_BIN") or "irippybox"
+    candidate = Path(value).expanduser()
+    if candidate.is_absolute() or "/" in value or "\\" in value:
+        return str(candidate.resolve())
+    return shutil.which(value) or value
+
+
+def _decode(command: str, stdout: str, stderr: str, returncode: int = 0) -> Reply:
+    try:
+        response = json.loads(stdout)
+    except json.JSONDecodeError:
+        if command == "route":
+            raise RuntimeError("irippybox returned no JSON reply for route registration") from None
+        raise RuntimeError("irippybox returned no JSON reply") from None
+    if not isinstance(response, dict):
+        raise RuntimeError("irippybox JSON reply must be an object")
+    if command != "config" and (
+        type(response.get("ok")) is not bool or not isinstance(response.get("text"), str)
+    ):
+        raise RuntimeError("irippybox reply requires a boolean ok and string text")
+    if returncode != 0 and (returncode != 1 or response.get("ok") is not False):
+        raise RuntimeError("irippybox command failed without a valid error reply")
+    # Re-encode after parsing to catch a JSON-escaped grant in any field.
+    if command == "route" and re.search(r"[a-fA-F0-9]{64}", json.dumps(response)):
+        raise RuntimeError("irippybox returned sensitive route data")
+    return cast(Reply, response)
+
+
+def _require_ok(reply: Reply, failure: str) -> None:
+    if reply.get("ok") is not True:
+        raise IrippyboxError(failure, reply)
+
+
+def _check_close(reply: Reply) -> None:
+    # A client can close before the first call that starts its session.
+    if reply.get("error_code") == "no_session" or (
+        "error_code" not in reply and reply.get("text", "").startswith("no active session ")
+    ):
+        return
+    _require_ok(reply, "Could not stop session")
+
+
+def _cell_text(reply: Reply) -> str:
+    _require_ok(reply, "Python execution failed")
+    return reply.get("text", "")
+
+
+def _reference(reply: Reply) -> str:
+    _require_ok(reply, "Could not share job receipt")
+    reference = reply.get("reference")
+    if not isinstance(reference, str) or not reference:
+        raise RuntimeError("irippybox share reply has no reference")
+    return reference
+
+
+def _started_id(reply: Reply) -> int:
+    _require_ok(reply, "Could not start job")
+    job_id = reply.get("id")
+    if type(job_id) is not int or not 1 <= job_id < 2**64:
+        raise RuntimeError("irippybox bg reply has no valid job ID")
+    return job_id
+
+
+def _job_id(job_id: int) -> int:
+    if type(job_id) is not int or not 1 <= job_id < 2**64:
+        raise ValueError("job ID must be a positive integer fitting in 64 bits")
+    return job_id
+
+
+def _valid_run_id(value: str | None) -> bool:
+    # The supervisor's opaque ID may later be placed on the command line.
+    return (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value) is not None
+            and re.fullmatch(r"[a-fA-F0-9]{64}", value) is None)
+
+
+def _result_options(tail: int | None, grep: str | None, start: int | None,
+                    end: int | None, offset: int | None, limit: int | None,
+                    stderr: bool) -> list[str]:
+    arguments: list[str] = []
+    for option, value in (("--offset", offset), ("--limit", limit), ("--tail", tail),
+                          ("--start", start), ("--end", end)):
+        if value is not None:
+            arguments.extend((option, str(value)))
+    if grep is not None:
+        # One token, so a pattern such as "--- FAIL" is never read as an option.
+        arguments.append(f"--grep={grep}")
+    if stderr:
+        arguments.append("--stderr")
+    return arguments
 
 
 def _check_route_label(label: str) -> None:
@@ -44,17 +289,8 @@ def _handoff_items(value: str | Sequence[str], field: str) -> Sequence[str]:
     return value
 
 
-class Session:
-    """A named session backed by the ``irippybox --json`` command line.
-
-    Automatically generated names are private to this object and are stopped
-    when it exits a ``with`` block. Explicitly named sessions attach to shared
-    state and are left running unless ``auto_stop=True`` is requested.
-
-    ``timeout`` defaults to 30 seconds per CLI invocation. A timeout closes the
-    CLI connection and can interrupt an in-flight Python cell. Check a
-    background job's status with :meth:`result` after a timeout.
-    """
+class _Commands(ABC, Generic[_Response]):
+    """Build the same commands for both transports. Only request() performs I/O."""
 
     def __init__(
         self,
@@ -63,7 +299,7 @@ class Session:
         *,
         auto_stop: bool | None = None,
         binary: str | os.PathLike[str] | None = None,
-        timeout: float = 30.0,
+        timeout: float | None = 30.0,
     ) -> None:
         generated = name is None
         self.name = name if name is not None else f"sdk_{secrets.token_hex(8)}"
@@ -73,109 +309,62 @@ class Session:
         ):
             raise ValueError("session name must be 1-48 ASCII letters, digits, '.', '_' or '-'")
         self.cwd = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd()
-        self.binary = self._resolve_binary(binary)
+        self.binary = _resolve_binary(binary)
         self.auto_stop = generated if auto_stop is None else auto_stop
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("CLI timeout must be positive and finite or None")
         self.timeout = timeout
         self._stopped = False
+        self._closed = False
 
-    @staticmethod
-    def _resolve_binary(binary: str | os.PathLike[str] | None) -> str:
-        if binary is None:
-            return _find_binary()
-        value = os.fspath(binary)
-        candidate = Path(value).expanduser()
-        if candidate.is_absolute() or "/" in value or "\\" in value:
-            return str(candidate.resolve())
-        return shutil.which(value) or value
-
-    def __enter__(self) -> Session:
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        if self.auto_stop and not self._stopped:
-            self.stop()
-
-    def request(self, command: str, *arguments: str, stdin: str | None = None) -> dict[str, Any]:
-        """Return the raw JSON reply for a CLI command.
-
-        Application failures are dictionaries with ``ok=False`` and ``text``.
-        A missing or invalid JSON reply raises ``RuntimeError``. A CLI timeout
-        raises ``TimeoutError``, and launch failures propagate as ``OSError``.
-
-        ``stdin`` is passed through a pipe; with no input, child stdin is
-        disconnected. Python source and producer grants use the pipe.
-        """
+    def _argv(self, command: str, *arguments: str) -> list[str]:
         if self._stopped:
             raise RuntimeError("session has been stopped")
-        argv = [self.binary, "--session", self.name, "--json", command, *arguments]
-        try:
-            completed = subprocess.run(
-                argv,
-                cwd=self.cwd,
-                input=stdin,
-                stdin=None if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=self.timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise TimeoutError(f"irippybox command timed out: {command}") from (
-                None if command == "route" else error
-            )
-        try:
-            response = json.loads(completed.stdout)
-        except json.JSONDecodeError as error:
-            if command == "route":
-                raise RuntimeError("irippybox returned no JSON reply for route registration") from None
-            detail = completed.stderr.strip() or completed.stdout.strip()
-            raise RuntimeError(f"irippybox returned no JSON reply: {detail}") from error
-        if not isinstance(response, dict):
-            raise RuntimeError("irippybox JSON reply must be an object")
-        return response
+        if self._closed:
+            raise RuntimeError("session has been closed")
+        name = [f"--session={self.name}"] if self.name.startswith("-") else ["--session", self.name]
+        return [self.binary, *name, "--json", command, *arguments]
 
-    def execute(self, code: str) -> str:
-        """Return the cell's text output or raise ``RuntimeError`` on a cell failure."""
-        response = self.execute_result(code)
-        if not response.get("ok"):
-            raise RuntimeError(response.get("text", "Python execution failed"))
-        return str(response.get("text", ""))
+    @abstractmethod
+    def request(self, command: str, *arguments: str, stdin: str | None = None,
+                timeout: float | None = None) -> _Response:
+        """Issue one CLI request with an optional per-call timeout override."""
 
-    def execute_result(self, code: str) -> dict[str, Any]:
+    def execute_result(self, code: str) -> _Response:
         """Return the full reply for a cell, including status and truncation metadata."""
         if not isinstance(code, str):
             raise TypeError("code must be a string")
+        if len(code.encode("utf-8")) >= 8 * 1024 * 1024:
+            raise ValueError("Python source must be smaller than 8 MiB")
         return self.request("exec", "-", stdin=code)
 
-    def inspect(self, name: str | None = None) -> dict[str, Any]:
-        return self.request("inspect", *((name,) if name is not None else ()))
+    def inspect(self, name: str | None = None) -> _Response:
+        return self.request("inspect", *(("--", name) if name is not None else ()))
 
-    def doctor(self) -> dict[str, Any]:
+    def doctor(self) -> _Response:
         return self.request("doctor")
 
-    def sessions(self) -> dict[str, Any]:
+    def sessions(self) -> _Response:
         return self.request("sessions")
 
-    def run(self, recipe: str, *args: str) -> dict[str, Any]:
+    def run(self, recipe: str, *args: str) -> _Response:
         """Run a trusted Python recipe in the current workspace."""
         return self.request("run", "--", recipe, *args)
 
-    def jobs(self) -> dict[str, Any]:
+    def jobs(self) -> _Response:
         return self.request("jobs")
 
-    def route(self, label: str, grant: str) -> dict[str, Any]:
+    def route(self, label: str, grant: str) -> _Response:
         """Register a producer grant using standard input."""
         if not isinstance(grant, str):
             raise TypeError("grant must be a string")
         _check_route_label(label)
         return self.request("route", "--", label, stdin=grant)
 
-    def bg(self, command: str, *, route: str | None = None) -> dict[str, Any]:
+    def bg(self, command: str, *, route: str | None = None) -> _Response:
         """Start a shell job and return its metadata, including the job ID.
 
-        Use :meth:`result` to check completion. In a Python cell,
-        ``await jobs[id].finished(timeout=seconds)`` waits with a deadline.
+        Use result() to check completion or start() to get a job handle.
         """
         # The separator keeps a command that starts with a hyphen from being read as an option.
         args = []
@@ -185,7 +374,7 @@ class Session:
         return self.request("bg", *args, "--", command)
 
     def verify(self, recipe: str, *, wait: bool = False, fresh: bool = False,
-               show: bool = False) -> dict[str, Any]:
+               show: bool = False) -> _Response:
         """Run or preview a verification recipe. ``wait`` uses the CLI's built-in wait."""
         if show and (wait or fresh):
             raise ValueError("show=True is incompatible with wait=True or fresh=True")
@@ -194,22 +383,22 @@ class Session:
             flags.append("--show")
         return self.request("verify", *flags, "--", recipe)
 
-    def describe(self, recipe: str) -> dict[str, Any]:
+    def describe(self, recipe: str) -> _Response:
         """Preview a verification recipe's command and inputs."""
         return self.verify(recipe, show=True)
 
-    def receipt(self, job_id: int) -> dict[str, Any]:
-        return self.request("receipt", str(job_id))
+    def receipt(self, job_id: int) -> _Response:
+        return self.request("receipt", str(_job_id(job_id)))
 
-    def resume(self) -> dict[str, Any]:
+    def resume(self) -> _Response:
         return self.request("resume")
 
-    def progress(self, message: str) -> dict[str, Any]:
+    def progress(self, message: str) -> _Response:
         return self.request("progress", "--", message)
 
     def handoff(self, summary: str, *, next_action: str | None = None,
                 evidence: str | Sequence[str] = (), decisions: str | Sequence[str] = (),
-                open_questions: str | Sequence[str] = ()) -> dict[str, Any]:
+                open_questions: str | Sequence[str] = ()) -> _Response:
         """Record a handoff. Each list field accepts one string or several strings."""
         if not isinstance(summary, str):
             raise TypeError("summary must be a string")
@@ -221,19 +410,16 @@ class Session:
         args.extend(f"--question={text}" for text in _handoff_items(open_questions, "open_questions"))
         return self.request("handoff", *args, "--", summary)
 
-    def share(self, job_id: int, to: str, *, ttl: int = 600) -> str:
-        result = self.request("share", str(job_id), f"--to={to}", "--ttl", str(ttl))
-        if not result["ok"]:
-            raise RuntimeError(result["text"])
-        return result["reference"]
+    def _share(self, job_id: int, to: str, ttl: int) -> _Response:
+        return self.request("share", str(_job_id(job_id)), f"--to={to}", "--ttl", str(ttl))
 
-    def open_result(self, reference: str) -> dict[str, Any]:
+    def open_result(self, reference: str) -> _Response:
         return self.request("open", "--", reference)
 
-    def revoke(self, reference: str) -> dict[str, Any]:
+    def revoke(self, reference: str) -> _Response:
         return self.request("revoke", "--", reference)
 
-    def audit(self) -> dict[str, Any]:
+    def audit(self) -> _Response:
         return self.request("audit")
 
     def result(
@@ -247,38 +433,488 @@ class Session:
         offset: int | None = None,
         limit: int | None = None,
         stderr: bool = False,
-    ) -> dict[str, Any]:
-        arguments = [str(job_id)]
-        if offset is not None:
-            arguments.extend(("--offset", str(offset)))
-        if limit is not None:
-            arguments.extend(("--limit", str(limit)))
-        if tail is not None:
-            arguments.extend(("--tail", str(tail)))
-        if grep is not None:
-            # One token, so a pattern such as "--- FAIL" is never read as an option.
-            arguments.append(f"--grep={grep}")
-        if start is not None:
-            arguments.extend(("--start", str(start)))
-        if end is not None:
-            arguments.extend(("--end", str(end)))
-        if stderr:
-            arguments.append("--stderr")
-        return self.request("result", *arguments)
+    ) -> _Response:
+        args = _result_options(tail, grep, start, end, offset, limit, stderr)
+        return self.request("result", str(_job_id(job_id)), *args)
 
-    def cancel(self, job_id: int) -> dict[str, Any]:
-        return self.request("cancel", str(job_id))
+    def cancel(self, job_id: int) -> _Response:
+        return self.request("cancel", str(_job_id(job_id)))
 
-    def interrupt(self) -> dict[str, Any]:
+    def interrupt(self) -> _Response:
         return self.request("interrupt")
 
-    def reset(self) -> dict[str, Any]:
+    def reset(self) -> _Response:
         return self.request("reset")
 
-    def stop(self) -> dict[str, Any]:
+
+class Session(_Commands[Reply]):
+    """A synchronous client for a local irippybox workspace.
+
+    Use a with block or call close() when finished. A generated session stops
+    on close. An explicit name attaches to shared state and leaves it running
+    unless auto_stop=True is requested. To end a shared session use stop().
+
+    Pass cwd for the workspace and binary for the executable. Each CLI call
+    has a separate 30-second timeout by default. A timeout can interrupt the
+    running Python cell. Use job(id).wait(timeout=...) to bound a local wait
+    without cancelling a background command.
+    """
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        try:
+            self.close()
+        except (OSError, RuntimeError) as error:
+            if exc is None:
+                raise
+            exc.add_note(f"Session cleanup also failed ({type(error).__name__})")
+
+    def close(self) -> None:
+        """Close this client, stopping the session only when auto_stop is enabled."""
+        if self._closed:
+            return
+        if self.auto_stop and not self._stopped:
+            _check_close(self.stop())
+        self._closed = True
+
+    def request(self, command: str, *arguments: str, stdin: str | None = None,
+                timeout: float | None = None) -> Reply:
+        """Return the raw JSON reply, including application failures with ok=False.
+
+        An invalid reply raises RuntimeError. A timeout raises TimeoutError and
+        can interrupt a running cell. Launch failures propagate as OSError.
+        """
+        try:
+            completed = subprocess.run(
+                self._argv(command, *arguments),
+                cwd=self.cwd,
+                input=stdin,
+                stdin=None if stdin is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout if timeout is None else timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            # TimeoutExpired renders the entire argv, including shell commands.
+            raise TimeoutError(f"irippybox command timed out: {command}") from None
+        except FileNotFoundError as error:
+            error.add_note("Check the irippybox executable, IRIPPYBOX_BIN, PATH and cwd.")
+            raise
+        return _decode(command, completed.stdout, completed.stderr, completed.returncode)
+
+    def execute(self, code: str) -> str:
+        """Return the cell's text output or raise RuntimeError on a cell failure."""
+        return _cell_text(self.execute_result(code))
+
+    def share(self, job_id: int, to: str, *, ttl: int = 600) -> str:
+        return _reference(self._share(job_id, to, ttl))
+
+    def start(self, command: str, *, route: str | None = None) -> Job:
+        """Launch a background command and return its handle."""
+        reply = self.bg(command, route=route)
+        return Job(self, _started_id(reply), launch=reply)
+
+    def job(self, job_id: int, *, run_id: str | None = None) -> Job:
+        """Attach by number, optionally checking a previously saved execution ID."""
+        return Job(self, job_id, run_id=run_id)
+
+    def stop(self) -> Reply:
         if self._stopped:
             return {"ok": True, "text": "Session already stopped"}
         response = self.request("stop")
         if response.get("ok"):
             self._stopped = True
         return response
+
+
+class _CliProcess(asyncio.SubprocessProtocol):
+    """Keep the CLI's pipes closeable even if a descendant inherits them."""
+
+    def __init__(self) -> None:
+        self.stdout = bytearray()
+        self.stderr = bytearray()
+        self.closed = asyncio.Event()
+        self.returncode = 0
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        (self.stdout if fd == 1 else self.stderr).extend(data)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        # asyncio calls this after the child is reaped and its pipes are closed.
+        self.closed.set()
+
+
+async def _invoke(argv: list[str], cwd: Path, stdin: str | None) -> _CliProcess:
+    loop = asyncio.get_running_loop()
+    data = stdin.encode("utf-8") if stdin is not None else None
+    start = asyncio.create_task(loop.subprocess_exec(
+        _CliProcess, *argv, cwd=cwd,
+        stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ))
+    # Cancellation can arrive after spawn but before asyncio has connected
+    # all pipes. Collect the transport before disconnecting, even in that gap.
+    cancelled = None
+    while True:
+        try:
+            transport, process = await asyncio.shield(start)
+            break
+        except asyncio.CancelledError as error:
+            if start.cancelled():
+                raise
+            cancelled = error
+        except OSError:
+            if cancelled is not None:
+                raise cancelled from None
+            raise
+    pipe = cast(asyncio.WriteTransport | None, transport.get_pipe_transport(0))
+    try:
+        if cancelled is not None:
+            raise cancelled
+        if pipe is not None and data is not None:
+            pipe.write(data)
+            pipe.close()
+        await process.closed.wait()
+        process.returncode = transport.get_returncode() or 0
+        return process
+    finally:
+        if not process.closed.is_set():
+            # Disconnect just this request. A session-wide interrupt could
+            # reach another client's cell. Closing the pipes also bounds
+            # cleanup if a wrapped CLI left a descendant holding stdout.
+            with suppress(ProcessLookupError):
+                transport.kill()
+            if pipe is not None:
+                if pipe.get_write_buffer_size():
+                    pipe.abort()
+                else:
+                    pipe.close()
+            for fd in (1, 2):
+                channel = transport.get_pipe_transport(fd)
+                if channel is not None:
+                    channel.close()
+            # More than one caller can cancel this task. Finish the original
+            # cleanup before propagating the first exception.
+            while not process.closed.is_set():
+                with suppress(asyncio.CancelledError):
+                    await process.closed.wait()
+        transport.close()
+
+
+class AsyncSession(_Commands[_AsyncReply]):
+    """The Session API for asyncio. Use async with and await every call except job().
+
+    Outside an async with block, await close() to release this client. The
+    same private and named session defaults apply as for Session.
+    Cancelling a request disconnects only that CLI process. The supervisor can
+    interrupt its running cell. Background jobs continue until explicitly
+    cancelled or the session stops.
+    """
+
+    def __init__(
+        self,
+        name: str | None = None,
+        cwd: str | os.PathLike[str] | None = None,
+        *,
+        auto_stop: bool | None = None,
+        binary: str | os.PathLike[str] | None = None,
+        timeout: float | None = 30.0,
+    ) -> None:
+        super().__init__(name, cwd, auto_stop=auto_stop, binary=binary, timeout=timeout)
+        self._active: set[asyncio.Future[None]] = set()
+        self._closing = False
+        self._close_lock = asyncio.Lock()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        try:
+            await self.close()
+        except (OSError, RuntimeError) as error:
+            if exc is None:
+                raise
+            exc.add_note(f"Session cleanup also failed ({type(error).__name__})")
+
+    @asynccontextmanager
+    async def _drain(self) -> AsyncIterator[None]:
+        # Give calls scheduled by create_task just before close a chance to
+        # register. Otherwise a late exec could start a session after stop.
+        await asyncio.sleep(0)
+        async with self._close_lock:
+            self._closing = True
+            try:
+                if self._active:
+                    await asyncio.wait(self._active)
+                yield
+            finally:
+                self._closing = False
+
+    async def close(self) -> None:
+        """Drain pending CLI calls, then stop only if auto_stop is enabled."""
+        async with self._drain():
+            if self._closed:
+                return
+            if self.auto_stop and not self._stopped:
+                _check_close(await self._stop())
+            self._closed = True
+
+    async def request(self, command: str, *arguments: str, stdin: str | None = None,
+                      timeout: float | None = None) -> Reply:
+        """Return one CLI reply with the same error semantics as Session.request()."""
+        if self._closing:
+            raise RuntimeError("session is closing")
+        done = asyncio.get_running_loop().create_future()
+        self._active.add(done)
+        try:
+            return await self._send(command, *arguments, stdin=stdin, timeout=timeout)
+        finally:
+            self._active.remove(done)
+            done.set_result(None)
+
+    async def _send(self, command: str, *arguments: str, stdin: str | None = None,
+                    timeout: float | None = None) -> Reply:
+        argv = self._argv(command, *arguments)
+        try:
+            async with asyncio.timeout(self.timeout if timeout is None else timeout):
+                process = await _invoke(argv, self.cwd, stdin)
+        except TimeoutError:
+            raise TimeoutError(f"irippybox command timed out: {command}") from None
+        except FileNotFoundError as error:
+            error.add_note("Check the irippybox executable, IRIPPYBOX_BIN, PATH and cwd.")
+            raise
+        return _decode(command, process.stdout.decode(errors="replace"),
+                       process.stderr.decode(errors="replace"), process.returncode)
+
+    async def execute(self, code: str) -> str:
+        """Return cell output or raise RuntimeError on a cell failure."""
+        return _cell_text(await self.execute_result(code))
+
+    async def share(self, job_id: int, to: str, *, ttl: int = 600) -> str:
+        return _reference(await self._share(job_id, to, ttl))
+
+    async def start(self, command: str, *, route: str | None = None) -> AsyncJob:
+        """Launch a background command and return its handle."""
+        reply = await self.bg(command, route=route)
+        return AsyncJob(self, _started_id(reply), launch=reply)
+
+    def job(self, job_id: int, *, run_id: str | None = None) -> AsyncJob:
+        """Attach locally by number and optional saved execution ID, without await."""
+        return AsyncJob(self, job_id, run_id=run_id)
+
+    async def stop(self) -> Reply:
+        """Drain pending CLI calls and stop the session for all participants."""
+        async with self._drain():
+            return await self._stop()
+
+    async def _stop(self) -> Reply:
+        if self._stopped:
+            return {"ok": True, "text": "Session already stopped"}
+        response = await self._send("stop")
+        if response.get("ok"):
+            self._stopped = True
+        return response
+
+
+class _Job(ABC, Generic[_Response]):
+    def __init__(self, session: _Commands[_Response], job_id: int, *,
+                 run_id: str | None = None, launch: Reply | None = None) -> None:
+        self._session = session
+        self.id = _job_id(job_id)
+        if run_id is not None and not _valid_run_id(run_id):
+            raise ValueError("invalid job run_id")
+        self._run_id = run_id
+        self._guard = False
+        if launch is not None:
+            self._check("bg", launch)
+
+    @property
+    def run_id(self) -> str | None:
+        """Execution identity from launch or the first snapshot."""
+        return self._run_id
+
+    def _check(self, command: str, reply: Reply) -> Reply:
+        if reply.get("error_code") == "run_changed":
+            raise IrippyboxError(f"run_id changed for job {self.id}", reply)
+        if not reply.get("ok") or command not in ("bg", "receipt", "result"):
+            return reply
+        if type(reply.get("id")) is not int or reply.get("id") != self.id:
+            raise RuntimeError(f"irippybox returned an invalid ID for job {self.id}")
+        run_id = reply.get("run_id")
+        if not _valid_run_id(run_id):
+            raise RuntimeError(f"irippybox returned invalid run_id metadata for job {self.id}")
+        receipt = reply.get("receipt")
+        if (command == "receipt" or receipt is not None) and not isinstance(receipt, dict):
+            raise RuntimeError(f"irippybox returned an invalid receipt for job {self.id}")
+        wrong_receipt = receipt is not None and (
+            type(receipt.get("job_id")) is not int or receipt.get("job_id") != self.id
+            or receipt.get("run_id") != run_id
+        )
+        if wrong_receipt or (self._run_id is not None and self._run_id != run_id):
+            # Do not expose another execution's output through an old handle.
+            raise IrippyboxError(f"run_id changed for job {self.id}", {
+                "ok": False, "text": "job run changed", "error_code": "run_changed",
+            })
+        self._run_id = run_id
+        self._guard |= reply.get("run_id_guard") is True
+        return reply
+
+    def _issue(self, command: str, *options: str, timeout: float | None) -> _Response:
+        guard = (f"--run-id={self._run_id}",) if self._guard else ()
+        return self._session.request(command, str(self.id), *options, *guard, timeout=timeout)
+
+    def _needs_preflight(self, command: str) -> bool:
+        # Older CLIs cannot check the run atomically with a mutation.
+        return command in ("cancel", "share") and self._run_id is not None and not self._guard
+
+    @abstractmethod
+    def _call(self, command: str, *options: str, timeout: float | None = None) -> _Response:
+        """Query using the strongest identity checks available for this handle."""
+
+    def result(
+        self,
+        *,
+        tail: int | None = None,
+        grep: str | None = None,
+        start: int | None = None,
+        end: int | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+        stderr: bool = False,
+    ) -> _Response:
+        """Get a status snapshot or a selection with full truncation metadata."""
+        args = _result_options(tail, grep, start, end, offset, limit, stderr)
+        return self._call("result", *args)
+
+    def tail(self, n: int = 20, *, stderr: bool = False) -> _Response:
+        return self.result(tail=n, stderr=stderr)
+
+    def grep(self, pattern: str, *, stderr: bool = False) -> _Response:
+        """Select lines containing a literal substring."""
+        return self.result(grep=pattern, stderr=stderr)
+
+    def lines(self, start: int = 1, end: int | None = None, *, stderr: bool = False) -> _Response:
+        """Select one-based line numbers, including both endpoints."""
+        return self.result(start=start, end=end, stderr=stderr)
+
+    def read(self, offset: int = 0, *, limit: int = 65536, stderr: bool = False) -> _Response:
+        """Read live bytes. Check gap and use data_base64 for exact boundaries."""
+        return self.result(offset=offset, limit=limit, stderr=stderr)
+
+    def cancel(self) -> _Response:
+        return self._call("cancel")
+
+    def receipt(self) -> _Response:
+        return self._call("receipt")
+
+
+class _Wait(Generic[_Response]):
+    """Per-wait state. Other calls on this session keep their own deadlines."""
+
+    def __init__(self, job: _Job[_Response], timeout: float | None) -> None:
+        if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+            raise ValueError("timeout must be finite and nonnegative")
+        self.job = job
+        self.id = job.id
+        self.deadline = None if timeout is None else time.monotonic() + timeout
+        self.max_wait_ms = 0
+        self.backoff = 0.1
+
+    def _remaining(self, maximum: float | None) -> float | None:
+        if self.deadline is None:
+            return maximum
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out waiting for job {self.id}")
+        return remaining if maximum is None else min(maximum, remaining)
+
+    def poll(self) -> _Response:
+        timeout = self._remaining(self.job._session.timeout)
+        # Reserve at least half of a short budget for CLI startup and transport.
+        wait_ms = self.max_wait_ms
+        if timeout is not None and timeout < 10:
+            wait_ms = min(wait_ms, int(timeout * 500))
+        options = ("--wait-ms", str(wait_ms)) if wait_ms else ()
+        self.started = time.monotonic()
+        return self.job._call("result", *options, timeout=timeout)
+
+    def delay(self, reply: Reply) -> float | None:
+        """Return None on completion or the delay before the next request."""
+        _require_ok(reply, f"Could not query job {self.id}")
+        status = reply.get("status")
+        if status not in ("running", "completed", "failed", "cancelled", "interrupted"):
+            raise RuntimeError(f"irippybox returned an invalid status for job {self.id}")
+        if ("returncode" not in reply
+                or (reply["returncode"] is not None and type(reply["returncode"]) is not int)):
+            raise RuntimeError(f"irippybox returned invalid metadata for job {self.id}")
+        if status != "running":
+            return None
+
+        advertised = reply.get("max_wait_ms")
+        if type(advertised) is int and advertised > 0:
+            # An early wakeup must not turn into a tight loop of CLI launches.
+            pause = max(0.0, 0.1 - (time.monotonic() - self.started)) if self.max_wait_ms else 0.0
+            self.max_wait_ms = min(advertised, 5000)
+            self.backoff = 0.1
+        else:
+            self.max_wait_ms = 0
+            pause = self.backoff
+            self.backoff = min(1.0, 2 * self.backoff)
+        return self._remaining(pause)
+
+
+class Job(_Job[Reply]):
+    """A synchronous handle to a background job in a Session."""
+
+    def _call(self, command: str, *options: str, timeout: float | None = None) -> Reply:
+        if self._needs_preflight(command):
+            current = self.result()
+            if not current["ok"]:
+                return current
+        return self._check(command, self._issue(command, *options, timeout=timeout))
+
+    def share(self, to: str, *, ttl: int = 600) -> str:
+        """Grant a live session temporary access to this execution's receipt."""
+        return _reference(self._call("share", f"--to={to}", "--ttl", str(ttl)))
+
+    def wait(self, timeout: float | None = None) -> JobReply:
+        """Return terminal status. TimeoutError leaves the job running."""
+        wait = _Wait(self, timeout)
+        while True:
+            reply = wait.poll()
+            delay = wait.delay(reply)
+            if delay is None:
+                return cast(JobReply, reply)
+            if delay:
+                time.sleep(delay)
+
+
+class AsyncJob(_Job[_AsyncReply]):
+    """An awaitable API for a background job in an AsyncSession."""
+
+    async def _call(self, command: str, *options: str, timeout: float | None = None) -> Reply:
+        if self._needs_preflight(command):
+            current = await self.result()
+            if not current["ok"]:
+                return current
+        return self._check(command, await self._issue(command, *options, timeout=timeout))
+
+    async def share(self, to: str, *, ttl: int = 600) -> str:
+        """Grant a live session temporary access to this execution's receipt."""
+        return _reference(await self._call("share", f"--to={to}", "--ttl", str(ttl)))
+
+    async def wait(self, timeout: float | None = None) -> JobReply:
+        """Return terminal status. Cancelling this wait leaves the job running."""
+        wait = _Wait(self, timeout)
+        while True:
+            reply = await wait.poll()
+            delay = wait.delay(reply)
+            if delay is None:
+                return cast(JobReply, reply)
+            if delay:
+                await asyncio.sleep(delay)

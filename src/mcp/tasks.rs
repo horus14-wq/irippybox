@@ -9,7 +9,10 @@ pub(super) fn available() -> bool {
 }
 
 pub(super) fn extensions() -> Value {
-    let mut extensions = json!({"io.modelcontextprotocol/events":{}});
+    let mut extensions = json!({
+        "io.modelcontextprotocol/events":{},
+        "io.modelcontextprotocol/skills":{}
+    });
     if available() {
         extensions[TASKS] = json!({});
     }

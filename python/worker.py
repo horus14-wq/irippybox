@@ -291,6 +291,11 @@ class Job:
     def summary(self):
         return self._query()["text"]
 
+    @property
+    def run_id(self):
+        """A stable identifier to save with the job number before reconnecting."""
+        return self._snapshot["run_id"]
+
     def cancel(self):
         if self.joined:
             raise RuntimeError("Cancel the local wait or ask the original job owner to cancel")
@@ -337,6 +342,16 @@ class Job:
     @property
     def duration_ms(self):
         return self._query()["duration_ms"]
+
+    @property
+    def stdout_lines(self):
+        """Total observed stdout lines, including lines omitted from the preview."""
+        return self._query()["stdout_lines"]
+
+    @property
+    def stderr_lines(self):
+        """Total observed stderr lines, including lines omitted from the preview."""
+        return self._query()["stderr_lines"]
 
     def _selection(self, action, stream, **arguments):
         return OutputText(self._query(action, stream=stream, **arguments), stream)
@@ -395,6 +410,12 @@ class Jobs:
 
     def __getitem__(self, job_id):
         return Job(self._channel, self._channel.rpc("result", id=job_id, action="summary"))
+
+    def for_run(self, job_id, run_id):
+        """Recover a handle only if the saved number still names this exact run."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a nonempty string")
+        return self[{"job": job_id, "run_id": run_id}]
 
 
 def type_name(value):
@@ -529,6 +550,8 @@ def find(pattern, path=".", limit=100):
 def reply(ok, text, **fields):
     # Rust's JSON parser requires Unicode scalar values.
     clean_text = text.encode("utf-8", errors="replace").decode("utf-8")
+    if not ok:
+        fields["error_code"] = "interrupted" if fields.get("interrupted") else "cell_error"
     return {"ok": ok, "text": clean_text, **fields}
 
 
@@ -757,10 +780,9 @@ class Worker:
         text = capture + display
         if truncated:
             text += "\n[Python output truncated]"
-        response = reply(ok, text, truncated=truncated)
         if interrupted:
-            response["interrupted"] = True
-        return response
+            return reply(False, text, truncated=truncated, interrupted=True)
+        return reply(ok, text, truncated=truncated)
 
     def dispatch(self, request):
         op = request.get("op")

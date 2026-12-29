@@ -137,6 +137,7 @@ def package(binary, output, target, meta=None, *, rust_docs=None):
         ("bin/irippybox", binary_bytes, 0o755),
         ("python/irippybox.py", (ROOT / "python/irippybox.py").read_bytes(), 0o644),
         ("skills/irippybox/SKILL.md", (ROOT / "skills/irippybox/SKILL.md").read_bytes(), 0o644),
+        ("skills/irippybox-mairc/SKILL.md", (ROOT / "skills/irippybox-mairc/SKILL.md").read_bytes(), 0o644),
         ("README.md", (ROOT / "README.md").read_bytes(), 0o644),
         ("GUIDE.md", (ROOT / "GUIDE.md").read_bytes(), 0o644),
         ("LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644),

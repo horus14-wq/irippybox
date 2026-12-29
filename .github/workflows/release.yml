@@ -29,12 +29,22 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]
+          # Go resolves a nested module through its own version tag.
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/sdk/go/$GITHUB_REF_NAME" --jq '.object')
+          sha=$(jq -r '.sha' <<<"$ref")
+          if [[ $(jq -r '.type' <<<"$ref") == tag ]]; then
+            sha=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq '.object.sha')
+          fi
+          if [[ "$sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::The sdk/go/$GITHUB_REF_NAME tag must point to $GITHUB_SHA"
+            exit 1
+          fi
           cd dist
           cat SHA256SUMS.* | sort -k2 > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" = 3
+          test "$(wc -l < SHA256SUMS)" = 4
           sha256sum --check --strict SHA256SUMS
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
-            irippybox_linux_amd64.tar.gz irippybox_linux_arm64.tar.gz *.whl SHA256SUMS \
-            --notes 'Download the Linux archive for your processor and SHA256SUMS. Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. Both bundles include the executable, Python SDK, agent skill and guide. Python 3.11 or newer is required. The wheel is an optional way to install just the SDK.'
+            irippybox_linux_amd64.tar.gz irippybox_linux_arm64.tar.gz *.whl *.tgz SHA256SUMS \
+            --notes 'Run `irippybox sdk` for Python, TypeScript, Rust and Go clients. Linux bundles include the executable, Python SDK, both skills and guide. Python 3.11 or newer is required. A wheel and npm tarball are available separately. Download SHA256SUMS and run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. For private handoffs, preview the optional skill with `irippybox skill --collaboration`.'

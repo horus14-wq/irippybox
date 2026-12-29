@@ -1,7 +1,9 @@
 //! Optional human-facing features. Approval is a confirmation for MCP verify
 //! only. The trusted Python and shell interfaces still have user permissions.
 use super::{CLIENT_CAPS, Dispatch, Protocol, error_response, tool_response};
+use crate::setup::skill::BUNDLED;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -204,16 +206,58 @@ pub(super) fn dashboard(ui: bool) -> Value {
     tool
 }
 
+fn skill_uri(name: &str) -> String {
+    format!("skill://{name}/SKILL.md")
+}
+
+fn skill_entry((name, body): (&str, &str)) -> Value {
+    // Both bundled documents have two plain, single-line frontmatter fields.
+    let description = body
+        .lines()
+        .nth(2)
+        .and_then(|line| line.strip_prefix("description: "))
+        .expect("bundled skill must have a description");
+    let uri = skill_uri(name);
+    json!({
+        "uri":uri,
+        "frontmatter":{"name":name,"description":description},
+        "resources":[{"uri":uri,"size":body.len(),"digest":format!("sha256:{:x}", Sha256::digest(body))}]
+    })
+}
+
 pub(super) fn resources(id: Value, method: &str, params: &Value, protocol: Protocol) -> Value {
-    let value = if method == "resources/list" {
-        json!({"resources":[{"name":"Session dashboard","uri":URI,"mimeType":MIME}]})
-    } else if params["uri"] == URI {
-        json!({"contents":[{
+    // URIs select embedded bytes only. No filesystem, Python or outgoing server access.
+    let value = match method {
+        "skills/list" => json!({"skills":BUNDLED.map(skill_entry)}),
+        "resources/list" => {
+            let mut resources = vec![json!({"name":"Session dashboard","uri":URI,"mimeType":MIME})];
+            resources.extend(BUNDLED.map(
+                |(name, _)| json!({"name":name,"uri":skill_uri(name),"mimeType":"text/markdown"}),
+            ));
+            json!({"resources":resources})
+        }
+        "resources/read" if params["uri"] == URI => json!({"contents":[{
             "uri":URI,"mimeType":MIME,"text":include_str!("dashboard.html"),
             "_meta":{"ui":{"csp":{"connectDomains":[],"resourceDomains":[]}}}
-        }]})
-    } else {
-        return error_response(id, -32002, "Resource not found", None);
+        }]}),
+        _ => {
+            let Some((name, body)) = BUNDLED
+                .into_iter()
+                .find(|(name, _)| params["uri"] == skill_uri(name))
+            else {
+                let code = if protocol == Protocol::Modern {
+                    -32602
+                } else {
+                    -32002
+                };
+                return error_response(id, code, "Resource not found", None);
+            };
+            if method == "skills/get" {
+                json!({"skill":skill_entry((name, body))})
+            } else {
+                json!({"contents":[{"uri":params["uri"],"mimeType":"text/markdown","text":body}]})
+            }
+        }
     };
-    protocol.response(id, value, false)
+    protocol.response(id, value, true)
 }

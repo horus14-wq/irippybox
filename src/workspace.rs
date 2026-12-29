@@ -18,6 +18,10 @@ struct Notes {
     progress: VecDeque<Value>,
 }
 
+fn unavailable() -> anyhow::Error {
+    session::refuse("reference_unavailable", "reference unavailable")
+}
+
 struct Grant {
     reader: String,
     pid: i32,
@@ -41,7 +45,7 @@ impl Watches {
             && let Some(watch) = req["watch"].as_bool()
             && let Some(run) = reply["run_id"].as_str().map(str::to_owned)
         {
-            let id = req["id"].as_u64().unwrap_or_default();
+            let id = reply["id"].as_u64().unwrap_or_default();
             if !watch {
                 self.pending.remove(&run);
             } else if !self.delivered.contains(&run) {
@@ -352,14 +356,14 @@ impl Workspace {
         let ttl = req
             .get("ttl")
             .map_or(Some(600), Value::as_u64)
-            .context("invalid expiry")?;
+            .context("ttl must be 1 to 86400 seconds")?;
         ensure!((1..=86400).contains(&ttl), "ttl must be 1 to 86400 seconds");
-        let job = req["id"].as_u64().context("missing job ID")?;
-        let status = jobs.handle(&json!({"op":"result","id":job}));
-        ensure!(
-            status["ok"] == true && status["status"] != "running",
-            "choose a completed job"
-        );
+        let status = jobs.handle(&json!({"op":"result","id":req["id"]}));
+        if status["ok"] != true {
+            return Ok(status);
+        }
+        let job = status["id"].as_u64().context("missing job ID")?;
+        ensure!(status["status"] != "running", "choose a completed job");
         let reference = format!("{}/{}", self.name, nonce()?);
         let expires = now() + ttl * 1000;
         let mut state = self.sharing.lock().unwrap();
@@ -385,17 +389,17 @@ impl Workspace {
         let grant = state
             .grants
             .get(text(req, "reference")?)
-            .context("reference unavailable")?;
+            .ok_or_else(unavailable)?;
         ensure!(
             grant.pid == pid && grant.expires > now() && req["instance"] == grant.instance,
-            "reference unavailable"
+            unavailable()
         );
         let id = grant.job;
         let reader = grant.reader.clone();
         let row = jobs.handle(&json!({"op":"result","id":id,"action":"receipt"}));
         ensure!(
             row["ok"] == true && row["receipt"]["run_id"] == grant.run,
-            "reference unavailable"
+            unavailable()
         );
         // Only allow explicitly selected fields. Never export argv, environment or log text.
         let r = &row["receipt"];
@@ -490,7 +494,7 @@ impl Workspace {
                 let grant = state
                     .grants
                     .remove(text(req, "reference")?)
-                    .context("reference unavailable")?;
+                    .ok_or_else(unavailable)?;
                 state.record("revoked", &grant.reader, grant.job);
                 Ok(json!({"ok":true,"text":"Revoked"}))
             }

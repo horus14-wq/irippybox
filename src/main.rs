@@ -71,6 +71,7 @@ struct Cli {
         short,
         env = "IRIPPYBOX_SESSION",
         default_value = "default",
+        allow_hyphen_values = true,
         global = true
     )]
     session: String,
@@ -79,6 +80,20 @@ struct Cli {
     json: bool,
     #[command(subcommand)]
     command: Option<Action>,
+}
+
+#[derive(clap::Args)]
+struct JobTarget {
+    id: u64,
+    /// Refuse if this job number now refers to a different run.
+    #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    run_id: Option<String>,
+}
+
+impl JobTarget {
+    fn key(&self) -> Value {
+        jobs::job_key(self.id, self.run_id.as_deref())
+    }
 }
 
 #[derive(Subcommand)]
@@ -121,7 +136,7 @@ enum Action {
         show: bool,
     },
     /// Read a supervisor-generated job receipt.
-    Receipt { id: u64 },
+    Receipt(JobTarget),
     /// Record an investigation summary and next step.
     Handoff {
         summary: String,
@@ -140,7 +155,8 @@ enum Action {
     Progress { message: String },
     /// Grant a live local session temporary access to a compact receipt.
     Share {
-        id: u64,
+        #[command(flatten)]
+        job: JobTarget,
         #[arg(long)]
         to: String,
         #[arg(long, default_value_t = 600)]
@@ -156,7 +172,11 @@ enum Action {
     Jobs,
     /// Show a summary or request a slice of the completed job's output.
     Result {
-        id: u64,
+        #[command(flatten)]
+        job: JobTarget,
+        /// Wait up to 5000 ms for completion. Returns current status on timeout.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(..=jobs::MAX_WAIT_MS))]
+        wait_ms: u64,
         #[arg(long)]
         stderr: bool,
         #[arg(long,conflicts_with_all=["grep","start","end"])]
@@ -175,7 +195,7 @@ enum Action {
         limit: Option<u64>,
     },
     /// Cancel a running shell job and its process group.
-    Cancel { id: u64 },
+    Cancel(JobTarget),
     /// Interrupt the current Python cell.
     Interrupt,
     /// Clear Python state but retain shell jobs and results.
@@ -200,10 +220,15 @@ enum Action {
     Skill {
         #[command(flatten)]
         target: ClientTarget,
+        /// Select the optional irippybox-mairc skill for cross-agent handoffs.
+        #[arg(long)]
+        collaboration: bool,
         /// Remove an unmodified skill installed by irippybox.
         #[arg(long, requires = "client")]
         remove: bool,
     },
+    /// Find SDKs for scripts and applications that control local sessions.
+    Sdk,
     /// Check Python availability, selected profile and session configuration.
     Doctor,
     #[command(hide = true)]
@@ -263,9 +288,27 @@ fn run() -> Result<ExitCode> {
                 cli.json,
             );
         }
-        Action::Skill { target, remove } => {
+        Action::Sdk => {
+            let base = "https://github.com/horus14-wq/irippybox";
+            let version = env!("CARGO_PKG_VERSION");
+            let guide = format!("{base}/tree/v{version}/sdk");
+            let release = format!("{base}/releases/tag/v{version}");
             return display(
-                setup::skill::configure(target, remove).unwrap_or_else(session::error),
+                json!({
+                    "ok": true, "version": version, "guide": guide, "release": release,
+                    "text": format!("Use a local irippybox binary with the matching SDK.\nPython, TypeScript, Rust and Go guides: {guide}\nLinux bundles, Python wheel and npm tarball: {release}")
+                }),
+                cli.json,
+            );
+        }
+        Action::Skill {
+            target,
+            collaboration,
+            remove,
+        } => {
+            return display(
+                setup::skill::configure(target, collaboration, remove)
+                    .unwrap_or_else(session::error),
                 cli.json,
             );
         }
@@ -311,7 +354,8 @@ fn run() -> Result<ExitCode> {
         Action::Inspect { name: Some(key) } => json!({"op":"inspect","name":key}),
         Action::Inspect { name: None } => json!({"op":"workspace"}),
         Action::Bg { command, route } => {
-            let mut request = json!({"op":"run","command":command,"background":true});
+            let mut request =
+                json!({"op":"run","command":command,"background":true,"run_id_guard":true});
             if let Some(route) = route {
                 request["route"] = json!(route);
             }
@@ -329,20 +373,31 @@ fn run() -> Result<ExitCode> {
             fresh,
             show,
         } => {
-            let request = json!({"op":"verify","name":recipe,"describe":show,"fresh":fresh});
+            let request = json!({"op":"verify","name":recipe,"describe":show,"fresh":fresh,"run_id_guard":true});
             if wait {
                 let mut response = session::call(&name, &request)?;
                 let reuse = (response["reused"].clone(), response["joined"].clone());
                 if let Some(id) = response["id"].as_u64().filter(|_| response["ok"] == true) {
+                    let Some(run) = response["run_id"].as_str().map(str::to_owned) else {
+                        return display(jobs::run_changed(), cli.json);
+                    };
+                    let guarded = response["run_id_guard"] == true;
+                    let key = jobs::job_key(id, guarded.then_some(run.as_str()));
+                    let receipt = json!({"op":"result","id":key,"action":"receipt",
+                        "wait_ms":jobs::MAX_WAIT_MS,"run_id_guard":true});
                     loop {
-                        response = session::call(
-                            &name,
-                            &json!({"op":"result","id":id,"action":"receipt"}),
-                        )?;
+                        let start = std::time::Instant::now();
+                        response = session::call(&name, &receipt).unwrap_or_else(session::error);
+                        // Older daemons accept only an integer ID. Check the
+                        // actual receipt as well before reporting a verdict.
+                        if response["ok"] == true && response["receipt"]["run_id"] != run {
+                            return display(jobs::run_changed(), cli.json);
+                        }
                         if response["status"] != "running" || response["ok"] != true {
                             break;
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        let min_interval = std::time::Duration::from_millis(100);
+                        std::thread::sleep(min_interval.saturating_sub(start.elapsed()));
                     }
                     if reuse.0.is_boolean() {
                         response["reused"] = reuse.0;
@@ -361,7 +416,9 @@ fn run() -> Result<ExitCode> {
             }
             request
         }
-        Action::Receipt { id } => json!({"op":"result","id":id,"action":"receipt"}),
+        Action::Receipt(job) => {
+            json!({"op":"result","id":job.key(),"action":"receipt","run_id_guard":true})
+        }
         Action::Handoff {
             summary,
             next,
@@ -373,7 +430,7 @@ fn run() -> Result<ExitCode> {
         }
         Action::Resume => json!({"op":"resume"}),
         Action::Progress { message } => json!({"op":"progress","message":message}),
-        Action::Share { id, to, ttl } => json!({"op":"share","id":id,"to":to,"ttl":ttl}),
+        Action::Share { job, to, ttl } => json!({"op":"share","id":job.key(),"to":to,"ttl":ttl}),
         Action::Open { reference } => json!({"op":"open","reference":reference}),
         Action::Revoke { reference } => json!({"op":"revoke","reference":reference}),
         Action::Audit => json!({"op":"audit"}),
@@ -385,12 +442,13 @@ fn run() -> Result<ExitCode> {
             }
             return display(response, cli.json);
         }
-        Action::Cancel { id } => json!({"op":"cancel","id":id}),
+        Action::Cancel(job) => json!({"op":"cancel","id":job.key()}),
         Action::Interrupt => json!({"op":"interrupt"}),
         Action::Reset => json!({"op":"reset"}),
         Action::Stop => json!({"op":"stop"}),
         Action::Result {
-            id,
+            job,
+            wait_ms,
             stderr,
             tail,
             grep,
@@ -410,7 +468,7 @@ fn run() -> Result<ExitCode> {
             } else {
                 "summary"
             };
-            json!({"op":"result","id":id,"stream":if stderr {"stderr"} else {"stdout"},"action":action,
+            json!({"op":"result","id":job.key(),"run_id_guard":true,"wait_ms":wait_ms,"stream":if stderr {"stderr"} else {"stdout"},"action":action,
                 "n":tail,"pattern":grep,"start":start,"end":end,"offset":offset,"limit":limit.unwrap_or(65536)})
         }
     };

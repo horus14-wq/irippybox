@@ -30,6 +30,12 @@ class WorkflowTests(unittest.TestCase):
     def execute(self, code):
         return self.session.execute(code)
 
+    def check_cell_error(self, code, detail):
+        with self.assertRaises(sdk.IrippyboxError) as failure:
+            self.execute(code)
+        self.assertIn(detail, failure.exception.reply["text"])
+        self.assertNotIn(detail, str(failure.exception))
+
     def test_recipe_promotion_and_rollback_preserve_reviewed_bytes(self):
         first_source = 'print("first")\n'
         second_source = 'print("second")\n'
@@ -39,16 +45,15 @@ class WorkflowTests(unittest.TestCase):
             f'assert recipes.review("example", first["digest"])["source"] == {first_source!r}'
         )
         self.assertFalse((self.cwd / ".irippybox/recipes/example.py").exists())
-        with self.assertRaisesRegex(RuntimeError, "explicit approval"):
-            self.execute('recipes.promote("example", first["digest"])')
+        self.check_cell_error('recipes.promote("example", first["digest"])', "explicit approval")
         self.execute('recipes.promote("example", first["digest"], approve=True)')
         clean = sdk.Session(name="recipe-check", cwd=self.cwd, binary=self.session.binary)
         self.addCleanup(clean.stop)
         self.assertEqual(clean.request("run", "example")["text"].strip(), "first")
 
         self.execute(f'second = recipes.export("example", {second_source!r})')
-        with self.assertRaisesRegex(RuntimeError, "changed since review"):
-            self.execute('recipes.promote("example", second["digest"], approve=True)')
+        self.check_cell_error('recipes.promote("example", second["digest"], approve=True)',
+                              "changed since review")
         self.execute(
             'review = recipes.review("example", second["digest"])\n'
             'recipes.promote("example", second["digest"], '
@@ -63,11 +68,10 @@ class WorkflowTests(unittest.TestCase):
 
         active = self.cwd / ".irippybox/recipes/example.py"
         active.write_text("print('edited by someone else')\n")
-        with self.assertRaisesRegex(RuntimeError, "changed since review"):
-            self.execute(
-                'recipes.promote("example", second["digest"], '
-                'current_digest=first["digest"], approve=True)'
-            )
+        self.check_cell_error(
+            'recipes.promote("example", second["digest"], current_digest=first["digest"], approve=True)',
+            "changed since review",
+        )
         self.assertEqual(active.read_text(), "print('edited by someone else')\n")
 
     def test_recipe_rejects_tampered_drafts_and_symlink_targets(self):
@@ -76,8 +80,8 @@ class WorkflowTests(unittest.TestCase):
         draft = json.loads(self.execute(code))
         draft_path = self.cwd / draft["path"]
         draft_path.write_text("print(100)\n")
-        with self.assertRaisesRegex(RuntimeError, "bytes changed since review"):
-            self.execute(f'recipes.promote("check", {draft["digest"]!r}, approve=True)')
+        self.check_cell_error(f'recipes.promote("check", {draft["digest"]!r}, approve=True)',
+                              "bytes changed since review")
         outside = self.cwd / "outside"
         outside.mkdir()
         drafts = self.cwd / ".irippybox/recipe-drafts"
@@ -169,8 +173,7 @@ class WorkflowTests(unittest.TestCase):
         self.execute('evicted = "older than the cap"')
         retained = 'secret = "raw-source-fixture"'
         self.execute(retained)
-        with self.assertRaisesRegex(RuntimeError, "failed deliberately"):
-            self.execute('raise ValueError("failed deliberately")')
+        self.check_cell_error('raise ValueError("failed deliberately")', "failed deliberately")
         result = json.loads(self.execute(
             'import json\n'
             'recent = history.recent()\n'

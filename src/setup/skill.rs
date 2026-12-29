@@ -7,10 +7,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const SKILL: &str = include_str!("../../skills/irippybox/SKILL.md");
+pub(crate) const BUNDLED: [(&str, &str); 2] = [
+    ("irippybox", include_str!("../../skills/irippybox/SKILL.md")),
+    (
+        "irippybox-mairc",
+        include_str!("../../skills/irippybox-mairc/SKILL.md"),
+    ),
+];
 const MARKER: &str = "\n<!-- irippybox managed skill sha256=";
 
-fn skill_path(client: &str, path: Option<&Path>) -> Result<PathBuf> {
+fn skill_path(client: &str, path: Option<&Path>, name: &str) -> Result<PathBuf> {
     if let Some(path) = path {
         ensure!(
             path.file_name().is_some_and(|name| name == "SKILL.md"),
@@ -31,7 +37,7 @@ fn skill_path(client: &str, path: Option<&Path>) -> Result<PathBuf> {
             .context("missing agent directory")?
             .to_owned(),
     };
-    Ok(directory.join("skills/irippybox/SKILL.md"))
+    Ok(directory.join("skills").join(name).join("SKILL.md"))
 }
 
 // Put the receipt last so the YAML front matter stays at the start. It lets a
@@ -40,24 +46,28 @@ fn managed(body: &str) -> String {
     format!("{body}{MARKER}{:x} -->\n", Sha256::digest(body.as_bytes()))
 }
 
-fn is_managed(text: &str) -> bool {
-    text.rsplit_once(MARKER)
-        .is_some_and(|(body, _)| managed(body) == text)
+fn is_managed(text: &str, name: &str) -> bool {
+    // An explicit --path may point at the other bundled skill.
+    text.starts_with(&format!("---\nname: {name}\n"))
+        && text
+            .rsplit_once(MARKER)
+            .is_some_and(|(body, _)| managed(body) == text)
 }
 
-pub(crate) fn configure(target: ClientTarget, remove: bool) -> Result<Value> {
+pub(crate) fn configure(target: ClientTarget, collaboration: bool, remove: bool) -> Result<Value> {
+    let (name, skill) = BUNDLED[usize::from(collaboration)];
     let Some(client) = target.client.as_deref() else {
-        return Ok(json!({"ok":true, "text":SKILL, "changed":false, "applied":false}));
+        return Ok(json!({"ok":true, "text":skill, "changed":false, "applied":false}));
     };
-    let path = skill_path(client, target.path.as_deref())?;
+    let path = skill_path(client, target.path.as_deref(), name)?;
     let before = read_config(&path).context("cannot read the agent skill")?;
     if let Some(file) = &before {
         ensure!(
-            is_managed(&file.text),
-            "the existing skill was edited or installed separately, leaving it unchanged"
+            is_managed(&file.text, name),
+            "the existing skill was edited, installed separately or has a different name, leaving it unchanged"
         );
     }
-    let desired = (!remove).then(|| managed(SKILL));
+    let desired = (!remove).then(|| managed(skill));
     let changed = before.as_ref().map(|file| &file.text) != desired.as_ref();
     let applied = changed && target.apply;
     if applied {

@@ -32,10 +32,14 @@ const STDERR_TAIL: usize = 2048;
 pub fn read_frame(reader: &mut impl BufRead) -> Result<Value> {
     let mut bytes = Vec::new();
     reader.take(MAX_FRAME).read_until(b'\n', &mut bytes)?;
-    ensure!(
-        bytes.last() == Some(&b'\n'),
-        "connection closed or message exceeded 8 MiB"
-    );
+    if bytes.last() != Some(&b'\n') {
+        ensure!(bytes.len() < MAX_FRAME as usize, "message exceeded 8 MiB");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "connection closed before the reply was complete",
+        )
+        .into());
+    }
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -293,8 +297,9 @@ impl Kernel {
         workspace: &Workspace,
     ) -> Result<Value> {
         let mut slot = self.worker.try_lock().map_err(|_| {
-            anyhow::anyhow!(
-                "Python is busy in another client. Interrupt it or choose another session"
+            crate::session::refuse(
+                "busy",
+                "Python is busy in another client. Interrupt it or choose another session",
             )
         })?;
         ensure!(!disconnected(client)?, "client disconnected");
@@ -343,7 +348,7 @@ impl Kernel {
                 message.push_str("\nPython stderr:\n");
                 message.push_str(&stderr);
             }
-            anyhow::anyhow!(message)
+            crate::session::refuse("worker_lost", message)
         })
     }
 

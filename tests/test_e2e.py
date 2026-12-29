@@ -158,6 +158,7 @@ class IrippyboxE2E(unittest.TestCase):
             self.assertIn("absolute path", error.stderr)
 
     def test_named_sessions_have_independent_namespaces(self):
+        self.session = "-" + self.session  # Valid names must survive daemon and CLI argument parsing.
         self.cli("exec", "value = 1")
         other = self.session + "_two"
         args = [str(self.binary), "--session", other]
@@ -280,6 +281,73 @@ class IrippyboxE2E(unittest.TestCase):
         listed = next(job for job in jobs["jobs"] if job["id"] == job_id)
         self.assertEqual(listed["status"], "completed")
 
+    def test_bounded_result_wait_preserves_active_job_and_wakes_on_exit(self):
+        os.mkfifo(self.cwd / "gate")
+        job = self.cli_json("bg", "cat gate")
+        job_id = str(job["id"])
+        waiting = self.cli_json("result", job_id, "--wait-ms", "10")
+        self.assertEqual(waiting["status"], "running")
+        self.assertEqual(waiting["max_wait_ms"], 5000)
+        self.assertNotEqual(self.cli("result", job_id, "--wait-ms", "5001", check=False).returncode, 0)
+        with subprocess.Popen(
+            [self.binary, "--session", self.session, "--json", "result", job_id,
+             "--wait-ms", "5000", "--tail", "1"],
+            cwd=self.cwd, stdout=subprocess.PIPE, text=True,
+        ) as waiter:
+            # The supervisor must remain available to other requests during this wait.
+            self.assertEqual(self.cli_json("jobs")["jobs"][0]["status"], "running")
+            self.cli("exec", "sh('printf done > gate')")
+            stdout, _ = waiter.communicate(timeout=10)
+            self.assertEqual(waiter.returncode, 0)
+        finished = json.loads(stdout)
+        self.assertEqual(finished["run_id"], waiting["run_id"])
+        self.assertEqual((finished["status"], finished["text"]), ("completed", "done"))
+
+    @unittest.mock.patch.dict(os.environ)
+    def test_run_guard_rejects_recycled_job_numbers_after_restart(self):
+        os.environ.pop("IRIPPYBOX_STATE_DIR", None)
+        original = self.cli_json("bg", "true")
+        self.assertTrue(original["run_id_guard"])
+        self.wait_for_job(original["id"])
+        self.cli("stop")
+        os.mkfifo(self.cwd / "gate")
+        current = self.cli_json("bg", "cat gate")
+        self.assertEqual(current["id"], original["id"])
+        self.assertNotEqual(current["run_id"], original["run_id"])
+        number = str(current["id"])
+        guard = "--run-id=" + current["run_id"]
+        stale = "--run-id=" + original["run_id"]
+        self.assertEqual(self.cli("result", number, "--run-id=", check=False).returncode, 2)
+        self.assertEqual(self.cli_json("exec", f"print(jobs.for_run({number}, {current['run_id']!r}).run_id)")["text"].strip(),
+                         current["run_id"])
+        failed = self.cli("--json", "exec", f"jobs.for_run({number}, {original['run_id']!r})", check=False)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("different run", json.loads(failed.stdout)["text"])
+        reader = self.session + "_reader"
+        with unittest.mock.patch.object(self, "session", reader):
+            self.cli("exec", "1")
+        try:
+            for action in [
+                ("result", number, "--wait-ms", "5000"),
+                ("receipt", number),
+                ("cancel", number),
+                ("share", number, "--to", reader),
+            ]:
+                with self.subTest(action=action[0]):
+                    failed = self.cli("--json", *action, stale, check=False)
+                    self.assertEqual(failed.returncode, 1)
+                    self.assertEqual(json.loads(failed.stdout)["error_code"], "run_changed")
+                    self.assertNotIn(current["run_id"], failed.stdout)
+            self.assertEqual(self.cli_json("result", number, guard)["status"], "running")
+            self.cli_json("cancel", number, guard)
+            self.assertEqual(self.wait_for_job(current["id"])["status"], "cancelled")
+            receipt = self.cli_json("receipt", number, guard)["receipt"]
+            self.assertEqual(receipt["run_id"], current["run_id"])
+            self.assertTrue(self.cli_json("share", number, guard, "--to", reader)["ok"])
+        finally:
+            with unittest.mock.patch.object(self, "session", reader):
+                self.cli("stop", check=False)
+
     def test_interrupt_running_shell_and_reuse_interpreter(self):
         self.cli("exec", "answer = 42")
         with subprocess.Popen(
@@ -293,21 +361,35 @@ class IrippyboxE2E(unittest.TestCase):
                     if time.monotonic() >= deadline or cell.poll() is not None:
                         self.fail("shell did not reach its ready marker")
                     time.sleep(0.01)
+                busy = self.cli("--json", "exec", "1", check=False)
+                self.assertEqual(json.loads(busy.stdout)["error_code"], "busy")
                 self.cli("interrupt")
                 stdout, stderr = cell.communicate(timeout=5)
                 self.assertTrue(json.loads(stdout)["interrupted"], stderr)
+                self.assertEqual(json.loads(stdout)["error_code"], "interrupted")
             finally:
                 if cell.poll() is None:
                     self.cli("stop", check=False)
         self.assertEqual(self.cli("exec", "answer").stdout.strip(), "42")
 
     def test_background_cancellation_and_worker_crash_recovery(self):
+        def failure(*args):
+            result = self.cli("--json", *args, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            reply = json.loads(result.stdout)
+            self.assertFalse(reply["ok"])
+            return reply
+
+        self.assertEqual(failure("stop")["error_code"], "no_session")
         job = self.cli_json("bg", "exec sleep 30")
+        self.assertEqual(failure("result", "999")["error_code"], "job_not_found")
         self.cli("cancel", str(job["id"]))
         self.assertEqual(self.wait_for_job(job["id"])["status"], "cancelled")
-        crash = self.cli("exec", "import os; os._exit(7)", check=False)
-        self.assertNotEqual(crash.returncode, 0)
-        self.assertIn("No code was replayed", crash.stderr)
+        self.assertEqual(failure("cancel", str(job["id"]))["error_code"], "job_not_running")
+        self.assertEqual(failure("exec", "1 / 0")["error_code"], "cell_error")
+        crash = failure("exec", "import os; os._exit(7)")
+        self.assertEqual(crash["error_code"], "worker_lost")
+        self.assertIn("No code was replayed", crash["text"])
         self.assertEqual(self.cli("exec", "40 + 2").stdout.strip(), "42")
         self.assertEqual(self.cli_json("result", str(job["id"]))["status"], "cancelled")
 
