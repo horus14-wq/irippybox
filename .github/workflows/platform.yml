@@ -1,0 +1,46 @@
+name: Platform
+
+# Build and test one system and add its archive to a release that already exists.
+# Each system has its own call, so one that fails or waits for a machine holds up no other.
+on:
+  workflow_call:
+    inputs:
+      system:
+        type: string
+        required: true
+      arch:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+    with:
+      system: ${{ inputs.system }}
+      arch: ${{ inputs.arch }}
+
+  add:
+    name: Add to the release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: dist-${{ inputs.system }}-${{ inputs.arch }}
+          path: dist
+      - name: Verify the checksum and upload the archive
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check --strict *.sha256
+          # A repeated run may find part of an earlier upload.
+          gh release upload "$GITHUB_REF_NAME" --clobber *

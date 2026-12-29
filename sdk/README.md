@@ -18,9 +18,8 @@ path. Run `irippybox doctor` to check the interpreter. Set `IRIPPYBOX_PYTHON` to
 | [Rust 1.88+](rust/README.md) | Synchronous applications that need typed status and errors | `cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc4` |
 | [Go 1.22+](go/README.md) | Command-line tools with context cancellation | `go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc4` |
 
-Download the wheel or npm tarball and `SHA256SUMS` from the release before running the local
-install command. Check the files with `sha256sum --check --ignore-missing SHA256SUMS` in that
-directory. The Rust and Go clients use the source tags. Python, Node and Go have no external
+Download the wheel or npm tarball and its `.sha256` file from the release before running the local
+install command. Check it with `sha256sum --check *.sha256` in that directory. The Rust and Go clients use the source tags. Python, Node and Go have no external
 runtime library dependencies. Rust uses Serde and serde_json.
 
 ## How a session works
@@ -73,4 +72,5 @@ For skill replay and an optional fresh-agent trial, see the [evaluation instruct
 
 For releases, tag the same commit with both `v0.9.0-rc4` and `sdk/go/v0.9.0-rc4`,
 substituting the new version on both tags. Push them together. The release workflow
-checks the nested Go module tag before publishing the archives.
+checks the nested Go module tag and publishes once x86-64 Linux and the packages pass. Every other
+system adds its archive when its own tests pass. If one fails, run its failed job again to add it later.

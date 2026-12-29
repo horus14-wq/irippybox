@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    # Without these, all systems are checked.
+    inputs:
+      system:
+        description: linux or darwin
+        type: string
+      arch:
+        description: amd64 or arm64
+        type: string
 
 permissions:
   contents: read
@@ -12,18 +20,17 @@ permissions:
 jobs:
   linux:
     name: Linux ${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
+    if: inputs.system != 'darwin'
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-24.04, arch: amd64, target: x86_64-unknown-linux-musl}
-          - {os: ubuntu-24.04-arm, arch: arm64, target: aarch64-unknown-linux-musl}
+        arch: ${{ fromJSON(inputs.arch && format('["{0}"]', inputs.arch) || '["amd64", "arm64"]') }}
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
-      IRIPPYBOX_BUILD_TARGET: ${{ matrix.target }}
-      IRIPPYBOX_BIN: ${{ github.workspace }}/target/${{ matrix.target }}/release/irippybox
+      IRIPPYBOX_BUILD_TARGET: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-unknown-linux-musl
+      IRIPPYBOX_BIN: ${{ github.workspace }}/target/${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-unknown-linux-musl/release/irippybox
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
         with:
@@ -58,7 +65,7 @@ jobs:
             --target "$IRIPPYBOX_BUILD_TARGET" --rust-docs "$docs"
           python3 scripts/verify_release.py "dist/$archive" "$VERSION"
           cd dist
-          sha256sum "$archive" > "SHA256SUMS.$ARCH"
+          sha256sum "$archive" > "$archive.sha256"
       - name: Check out MAIRC for the integration tests
         if: matrix.arch == 'amd64'
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
@@ -102,7 +109,7 @@ jobs:
           done
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dist-${{ matrix.arch }}
+          name: dist-linux-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
           retention-days: 7
@@ -110,19 +117,17 @@ jobs:
   mac:
     name: Mac ${{ matrix.arch }}
     # Mac machines cost money in a private repository.
-    if: ${{ !github.event.repository.private }}
-    runs-on: ${{ matrix.os }}
+    if: ${{ inputs.system != 'linux' && !github.event.repository.private }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: macos-15, arch: arm64, target: aarch64-apple-darwin}
-          - {os: macos-15-intel, arch: amd64, target: x86_64-apple-darwin}
+        arch: ${{ fromJSON(inputs.arch && format('["{0}"]', inputs.arch) || '["amd64", "arm64"]') }}
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
-      IRIPPYBOX_BUILD_TARGET: ${{ matrix.target }}
-      IRIPPYBOX_BIN: ${{ github.workspace }}/target/${{ matrix.target }}/release/irippybox
+      IRIPPYBOX_BUILD_TARGET: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-apple-darwin
+      IRIPPYBOX_BIN: ${{ github.workspace }}/target/${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-apple-darwin/release/irippybox
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
         with:
@@ -162,7 +167,7 @@ jobs:
             --target "$IRIPPYBOX_BUILD_TARGET" --rust-docs "$docs"
           python3 scripts/verify_release.py "dist/$archive" "$VERSION"
           cd dist
-          shasum -a 256 "$archive" > "SHA256SUMS.darwin_$ARCH"
+          shasum -a 256 "$archive" > "$archive.sha256"
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         if: matrix.arch == 'arm64'
         with:
@@ -191,6 +196,7 @@ jobs:
   sdk:
     name: Python and TypeScript packages
     needs: linux
+    if: inputs.arch != 'arm64'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -205,12 +211,12 @@ jobs:
           node-version: '22.18.0'
       - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
         with:
-          name: dist-amd64
+          name: dist-linux-amd64
           path: native
       - name: Verify the executable used by both clients
         working-directory: native
         run: |
-          sha256sum --strict -c SHA256SUMS.amd64
+          sha256sum --strict -c irippybox_linux_amd64.tar.gz.sha256
           tar -xzf irippybox_linux_amd64.tar.gz
           echo "IRIPPYBOX_BIN=$PWD/irippybox/bin/irippybox" >> "$GITHUB_ENV"
           echo "IRIPPYBOX_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
@@ -250,7 +256,7 @@ jobs:
       - name: Test TypeScript and install the packed module in a clean directory
         run: |
           (cd sdk/typescript && npm ci --ignore-scripts --no-audit --no-fund && npm run typecheck && npm test && npm pack --pack-destination ../../dist)
-          (cd dist && sha256sum *.whl *.tgz > SHA256SUMS.sdk)
+          (cd dist && for file in *.whl *.tgz; do sha256sum "$file" > "$file.sha256"; done)
           mkdir "$RUNNER_TEMP/consumer"
           npm install --prefix "$RUNNER_TEMP/consumer" --offline --ignore-scripts --no-audit --no-fund "$PWD"/dist/*.tgz
           cd "$RUNNER_TEMP/consumer"

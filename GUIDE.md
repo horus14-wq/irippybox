@@ -19,14 +19,15 @@ check its checksum. The exports affect only this shell. For another computer, ch
 | Mac with Apple silicon | `irippybox_darwin_arm64.tar.gz` |
 | Mac with an Intel processor | `irippybox_darwin_amd64.tar.gz` |
 
-On a Mac, also replace `sha256sum` with `shasum -a 256`.
+On a Mac, also replace `sha256sum` with `shasum -a 256`. Each archive is added to a release once its tests
+have passed on that system, so one can appear later than the others.
 
 ```sh
 release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc4
 archive=irippybox_linux_amd64.tar.gz
 curl -fLO "$release/$archive" &&
-curl -fLO "$release/SHA256SUMS" &&
-grep -F "  $archive" SHA256SUMS | sha256sum --check - &&
+curl -fLO "$release/$archive.sha256" &&
+sha256sum --check "$archive.sha256" &&
 tar -xzf "$archive" --keep-old-files &&
 cd irippybox &&
 export PATH="$PWD/bin:$PATH" &&

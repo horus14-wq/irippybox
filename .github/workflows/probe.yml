@@ -8,11 +8,32 @@ permissions:
   contents: read
 
 jobs:
-  ci:
+  # The same calls as in release.yml, but without a tag nothing is published.
+  verify:
     uses: ./.github/workflows/ci.yml
+    with:
+      system: linux
+      arch: amd64
+
+  platform:
+    name: ${{ matrix.system }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {system: linux, arch: arm64}
+          - {system: darwin, arch: arm64}
+          - {system: darwin, arch: amd64}
+    uses: ./.github/workflows/platform.yml
+    with:
+      system: ${{ matrix.system }}
+      arch: ${{ matrix.arch }}
 
   quickstart:
-    needs: ci
+    needs: platform
+    if: '!cancelled()'
     name: Quickstart ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
@@ -28,9 +49,8 @@ jobs:
           name: dist-darwin-${{ matrix.arch }}
       - name: Follow the guide with the old Python of the system
         run: |
-          mv "SHA256SUMS.darwin_${{ matrix.arch }}" SHA256SUMS
           archive=irippybox_darwin_${{ matrix.arch }}.tar.gz
-          grep -F "  $archive" SHA256SUMS | shasum -a 256 --check - &&
+          shasum -a 256 --check "$archive.sha256" &&
           tar -xzf "$archive" --keep-old-files &&
           cd irippybox &&
           export PATH="$PWD/bin:$PATH" &&

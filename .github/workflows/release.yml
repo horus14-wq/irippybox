@@ -8,8 +8,29 @@ permissions:
   contents: read
 
 jobs:
+  # The release needs only this part. Every other system adds its archive when it passes.
   verify:
     uses: ./.github/workflows/ci.yml
+    with:
+      system: linux
+      arch: amd64
+
+  platform:
+    name: ${{ matrix.system }}
+    needs: publish
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {system: linux, arch: arm64}
+          - {system: darwin, arch: arm64}
+          - {system: darwin, arch: amd64}
+    uses: ./.github/workflows/platform.yml
+    with:
+      system: ${{ matrix.system }}
+      arch: ${{ matrix.arch }}
 
   publish:
     needs: verify
@@ -40,14 +61,15 @@ jobs:
             exit 1
           fi
           cd dist
-          cat SHA256SUMS.* | sort -k2 > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" = 6
-          sha256sum --check --strict SHA256SUMS
+          test "$(cat *.sha256 | wc -l)" = 3
+          sha256sum --check --strict *.sha256
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
-            irippybox_*.tar.gz *.whl *.tgz SHA256SUMS \
-            --notes 'irippybox now also runs on macOS, on Apple silicon (`darwin_arm64`) and Intel (`darwin_amd64`). The macOS version has only been tested on the macOS 15 machines of GitHub, so please report what does not work.
+            * \
+            --notes 'The download for each system appears here once its tests have passed. If yours is missing, look again later.
+
+          irippybox now also runs on macOS, on Apple silicon (`darwin_arm64`) and Intel (`darwin_amd64`). The macOS version has only been tested on the macOS 15 machines of GitHub, so please report what does not work.
 
           Differences on macOS:
 
@@ -58,4 +80,4 @@ jobs:
 
           On every system, irippybox now names the Python version it found when that is too old.
 
-          After updating, reconnect or restart your MCP clients. Running sessions keep the old build until they stop. Python 3.11 or newer is required. Download SHA256SUMS and check the archive before extracting it, as shown in the guide. Run `irippybox sdk` for the Python, TypeScript, Rust and Go clients. Report security problems privately as described in SECURITY.md.'
+          After updating, reconnect or restart your MCP clients. Running sessions keep the old build until they stop. Python 3.11 or newer is required. Each download has a `.sha256` file. Check the archive with it before extracting, as shown in the guide. Run `irippybox sdk` for the Python, TypeScript, Rust and Go clients. Report security problems privately as described in SECURITY.md.'

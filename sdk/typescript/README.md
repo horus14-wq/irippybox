@@ -20,9 +20,9 @@ archive=irippybox_linux_amd64.tar.gz
 sdk=irippybox-0.9.0-rc.4.tgz
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/$sdk" &&
-curl -fLO "$release/SHA256SUMS" &&
-grep -F "  $archive" SHA256SUMS | sha256sum --check - &&
-grep -F "  $sdk" SHA256SUMS | sha256sum --check - &&
+curl -fLO "$release/$archive.sha256" &&
+curl -fLO "$release/$sdk.sha256" &&
+sha256sum --check "$archive.sha256" "$sdk.sha256" &&
 tar -xzf "$archive" --keep-old-files &&
 export IRIPPYBOX_BIN="$PWD/irippybox/bin/irippybox" &&
 npm install "./$sdk"
