@@ -147,7 +147,8 @@ jobs:
         run: |
           mkdir dist
           archive="irippybox_darwin_${ARCH}.tar.gz"
-          codesign --verify --verbose "$IRIPPYBOX_BIN"
+          # Apple silicon runs only signed programs. The linker adds an ad hoc signature there.
+          if [ "$ARCH" = arm64 ]; then codesign --verify --verbose "$IRIPPYBOX_BIN"; fi
           if otool -L "$IRIPPYBOX_BIN" | tail -n +2 | grep -v '^[[:space:]]*/usr/lib/'; then
             echo 'Unexpected library that a Mac may not have' >&2
             exit 1
