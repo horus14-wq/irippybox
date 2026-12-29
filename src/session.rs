@@ -814,8 +814,10 @@ fn launch(name: &str) -> Result<()> {
                 return Err(std::io::Error::last_os_error());
             }
             // The daemon outlives its caller. It must not keep a lock or the
-            // end of a pipe that the caller passed on by accident.
-            if libc::close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) != 0 {
+            // end of a pipe that the caller passed on by accident. The libc
+            // crate has no close_range function for musl.
+            let (first, last, flags) = (3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC);
+            if libc::syscall(libc::SYS_close_range, first as libc::c_uint, last, flags) != 0 {
                 let limit = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 65536);
                 for fd in 3..limit as i32 {
                     libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
