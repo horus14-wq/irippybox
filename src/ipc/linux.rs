@@ -1,5 +1,5 @@
 //! Abstract Linux sockets, which need no file.
-use super::{Closed, Stream, poll, readable};
+use super::{Closed, Stream, poll, readable, unix};
 use crate::process::{Handle, Pid};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
@@ -33,7 +33,7 @@ impl Listener {
     /// Wait for a client, but return without one after the limit and when the
     /// connection failed in a way that says nothing about the next one.
     pub fn accept(&self, limit: Duration) -> io::Result<Option<Stream>> {
-        super::accept(&self.0, limit)
+        unix::accept(&self.0, limit)
     }
 }
 

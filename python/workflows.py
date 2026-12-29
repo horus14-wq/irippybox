@@ -4,14 +4,17 @@ import asyncio
 import base64
 from collections import defaultdict, deque
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import itertools
 import json
 import os
 import re
 import stat
+import sys
 from uuid import uuid4
+
+if sys.platform != "win32":
+    import fcntl
 
 _RECIPE_LIMIT = 256 * 1024
 _GIT_STATUS_LIMIT = 256 * 1024
@@ -19,6 +22,8 @@ _RECIPE_KINDS = {"python": "py", "verification": "json"}
 
 @contextmanager
 def _recipe_dir(name, *, create=False):
+    if sys.platform == "win32":
+        raise NotImplementedError("Recipes do not work on Windows yet")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(".", flags)
     try:

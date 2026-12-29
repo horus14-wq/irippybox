@@ -710,8 +710,7 @@ fn launch(name: &str) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    process::detach(&mut cmd);
-    let mut child = cmd.spawn().with_context(|| {
+    let mut child = process::start_detached(cmd).with_context(|| {
         format!(
             "cannot start a session daemon from {}",
             executable.display()

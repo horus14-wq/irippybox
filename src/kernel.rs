@@ -1,5 +1,12 @@
 //! One ordered Python interpreter per session. The control socket is separate
 //! from all three standard streams, including output from native extensions.
+#[cfg(unix)]
+#[path = "kernel/unix.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "kernel/windows.rs"]
+mod system;
+
 use crate::ipc::{self, Stream};
 use crate::jobs::Jobs;
 use crate::process::{self, Handle, Moment, Pid};
@@ -9,9 +16,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStderr, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::time::{Duration, Instant};
@@ -74,7 +79,12 @@ pub fn write_frame(mut writer: impl Write, value: &Value) -> Result<()> {
 
 pub fn python() -> Result<Command> {
     let Some(configured) = std::env::var_os("IRIPPYBOX_PYTHON") else {
-        return Ok(Command::new("python3"));
+        // Python for Windows installs no other name.
+        return Ok(Command::new(if cfg!(windows) {
+            "python"
+        } else {
+            "python3"
+        }));
     };
     // Preserve venv symlinks. Never resolve an override relative to the
     // project directory or split it into a command and arbitrary flags.
@@ -90,7 +100,7 @@ pub fn python() -> Result<Command> {
 /// stderr. Python's print does not pass through here. The end of it is also
 /// the only explanation available when the interpreter cannot start or dies.
 struct NativeOutput {
-    pipe: ChildStderr,
+    pipe: Arc<system::Pipe>,
     closed: bool,
     /// Output since the last cell reply: its start, its end and its length.
     head: Vec<u8>,
@@ -106,20 +116,15 @@ fn keep_end(buffer: &mut VecDeque<u8>, bytes: &[u8], limit: usize) {
 }
 
 impl NativeOutput {
-    /// The pipe must not block, since this reads whatever it holds now.
-    fn new(pipe: ChildStderr) -> std::io::Result<Self> {
-        // SAFETY: the pipe is open, and only its status flags change.
-        if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self {
-            pipe,
+    fn new(pipe: system::Pipe) -> Self {
+        Self {
+            pipe: Arc::new(pipe),
             closed: false,
             head: Vec::new(),
             tail: VecDeque::new(),
             bytes: 0,
             last: VecDeque::new(),
-        })
+        }
     }
 
     fn drain(&mut self) {
@@ -167,18 +172,8 @@ impl NativeOutput {
 
 /// Empty the pipe as it fills, so that no writer has to wait for a cell.
 fn collect_output(output: &Mutex<NativeOutput>) {
-    let mut poll = libc::pollfd {
-        fd: output.lock().unwrap().pipe.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: poll is valid, and `output` keeps the descriptor open.
-        if unsafe { libc::poll(&raw mut poll, 1, -1) } < 0
-            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-        {
-            return;
-        }
+    let pipe = Arc::clone(&output.lock().unwrap().pipe);
+    while pipe.wait() {
         let mut output = output.lock().unwrap();
         output.drain();
         if output.closed {
@@ -201,50 +196,27 @@ struct Worker {
 /// The interpreter itself, which also leads the process group of its cells.
 struct Python {
     pid: Pid,
+    #[cfg_attr(windows, expect(dead_code))]
     handle: Handle,
+    alarm: system::Alarm,
 }
 
 impl Worker {
     fn spawn() -> Result<Self> {
-        let (server, guest) = Stream::pair()?;
-        let fd = guest.as_raw_fd();
+        let (server, guest) = ipc::pair()?;
         let info = if crate::profile::name() == "restricted" {
-            Some(Stream::pair()?)
+            Some(ipc::pair()?)
         } else {
             None
         };
-        let info_fd = info.as_ref().map(|(_, guest)| guest.as_raw_fd());
+        let info_guest = info.as_ref().map(|(_, guest)| guest);
         let source = crate::files::unnamed(WORKER.as_bytes())
             .context("cannot write the worker for Python to a temporary file")?;
-        let mut cmd = crate::profile::worker(python()?, info_fd)?;
+        let mut cmd = crate::profile::worker(python()?, info_guest)?;
         cmd.args(["-u", "-X", "faulthandler", "-c", START])
-            .env("IRIPPYBOX_FD", fd.to_string())
-            .stdin(source)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        // SAFETY: guest lives through spawn. Only the forked child changes
-        // its descriptors, using async-signal-safe kernel operations.
-        unsafe {
-            cmd.pre_exec(move || {
-                // MCP servers get process groups of their own. The session
-                // still tells that they belong to this worker. One pipe for
-                // both streams keeps the order of what programs write.
-                if libc::setsid() < 0 || libc::dup2(2, 1) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if let Some(fd) = info_fd
-                    && libc::fcntl(fd, libc::F_SETFD, 0) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child =
-            crate::spawn_child(cmd).context("cannot start Python, check IRIPPYBOX_PYTHON")?;
+            .stdin(source);
+        let (mut child, output, alarm) = system::start(cmd, &guest, info_guest)
+            .context("cannot start Python, check IRIPPYBOX_PYTHON")?;
         let started = child.id() as Pid;
         let identity = (|| -> Result<Pid> {
             if let Some((reader, writer)) = info {
@@ -270,11 +242,11 @@ impl Worker {
             let python = Python {
                 pid,
                 handle: open(pid)?,
+                alarm,
             };
-            let output = NativeOutput::new(child.stderr.take().unwrap())?;
-            Ok((python, open(started)?, output))
+            Ok((python, open(started)?))
         });
-        let (python, exit, output) = match parts {
+        let (python, exit) = match parts {
             Ok(parts) => parts,
             Err(error) => {
                 let _ = child.kill();
@@ -282,7 +254,7 @@ impl Worker {
                 return Err(error);
             }
         };
-        let output = Arc::new(Mutex::new(output));
+        let output = Arc::new(Mutex::new(NativeOutput::new(output)));
         let (closed, output_closed) = mpsc::channel();
         let shared = Arc::clone(&output);
         // The reader ends when every holder of the pipe has exited.
@@ -307,20 +279,7 @@ impl Worker {
         if self.reaped {
             return;
         }
-        let session = self.child.id() as Pid;
-        let _ = process::kill_group(session);
-        // Groups of their own, such as MCP servers, can fork until they end.
-        for _ in 0..10 {
-            let mut left = process::in_session(session);
-            left.retain(|process| process.pid != session);
-            if left.is_empty() {
-                break;
-            }
-            for handle in left.into_iter().filter_map(Handle::open) {
-                handle.signal(libc::SIGKILL);
-                handle.wait(Some(Duration::from_millis(50)));
-            }
-        }
+        process::kill_session(self.child.id() as Pid);
         let _ = self.child.wait();
         self.reaped = true;
     }
@@ -335,20 +294,7 @@ impl Worker {
             129.. if crate::profile::name() == "restricted" => 128 - status,
             status => status,
         };
-        Some(match -status {
-            libc::SIGKILL => {
-                "Python was killed (SIGKILL), possibly because memory ran out".to_owned()
-            }
-            libc::SIGSEGV => "Python crashed (SIGSEGV)".to_owned(),
-            libc::SIGBUS => "Python crashed (SIGBUS)".to_owned(),
-            libc::SIGILL => "Python crashed (SIGILL)".to_owned(),
-            libc::SIGFPE => "Python crashed (SIGFPE)".to_owned(),
-            libc::SIGABRT => "Python aborted (SIGABRT)".to_owned(),
-            libc::SIGTERM => "Python was ended (SIGTERM)".to_owned(),
-            libc::SIGXCPU => "Python used up its CPU time (SIGXCPU)".to_owned(),
-            signal @ 1.. => format!("Python was ended by signal {signal}"),
-            _ => format!("Python exited with code {status}"),
-        })
+        Some(system::ending(status))
     }
 
     /// Stop a worker whose exchange failed and return the end of its output.
@@ -515,7 +461,7 @@ impl Kernel {
             *slot = Some(Worker::spawn()?);
         }
         let worker = slot.as_mut().unwrap();
-        let (done, wake) = Stream::pair()?;
+        let (done, wake) = ipc::pair()?;
         let wake = Arc::new(wake);
         let control = worker.io.get_ref().try_clone()?;
         self.interrupted.store(false, Ordering::Release);
@@ -683,14 +629,7 @@ impl Kernel {
         if force {
             let _ = process::kill_group(cell.pid);
         } else if cell.armed {
-            // While os.system waits, Python ignores SIGINT and would go on
-            // with the cell. The worker answers this other signal afterwards.
-            let signal = if cell.can_wake && process::ignores_interrupts(cell.python.pid) {
-                process::DEFERRED_INTERRUPT
-            } else {
-                libc::SIGINT
-            };
-            cell.python.handle.signal(signal);
+            cell.python.alarm.interrupt(&cell.python, cell.can_wake);
             // Supervised shell jobs are cancelled separately, and MCP servers
             // have process groups of their own.
             end_children(cell.python.pid, cell.since);
@@ -714,44 +653,32 @@ impl Kernel {
             if let Some(cell) = active.as_ref()
                 && Arc::ptr_eq(&completion, &cell.completion)
             {
-                cell.python.handle.signal(libc::SIGURG);
+                cell.python.alarm.nudge(&cell.python);
             }
         }
         true
     }
 }
 
-/// End the processes that a cell started, as Ctrl-C does in a terminal, and
-/// insist if they do not follow. Those of earlier cells and those that left
-/// the process group keep running. The caller holds the executing lock, which
-/// keeps the group ID from being reused.
+/// End the processes that a cell started. Those of earlier cells and those
+/// that left the process group keep running. The caller holds the executing
+/// lock, which keeps the group ID from being reused.
 fn end_children(python: Pid, since: Moment) {
-    let mut children: Vec<_> = process::in_group(python)
+    let children: Vec<_> = process::in_group(python)
         .into_iter()
         .filter(|process| process.pid != python && since.is_before(process))
         .filter_map(Handle::open)
         .collect();
-    for child in &children {
-        child.signal(libc::SIGINT);
+    if !children.is_empty() {
+        system::end(children);
     }
-    if children.is_empty() {
-        return;
-    }
-    std::thread::spawn(move || {
-        for (signal, delay) in [(libc::SIGTERM, 250), (libc::SIGKILL, 500)] {
-            let end = Instant::now() + Duration::from_millis(delay);
-            children
-                .retain(|child| !child.wait(Some(end.saturating_duration_since(Instant::now()))));
-            for child in &children {
-                child.signal(signal);
-            }
-        }
-    });
 }
 
+#[cfg(unix)]
 #[test]
 fn native_output_keeps_its_start_and_end() {
     use std::io::Write;
+    use std::process::Stdio;
     let mut child = Command::new("sh")
         .args(["-c", "printf 'one\\n'; cat >&2"])
         .stdin(Stdio::piped())
@@ -759,7 +686,8 @@ fn native_output_keeps_its_start_and_end() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut output = NativeOutput::new(child.stderr.take().unwrap()).unwrap();
+    let pipe = system::Pipe::new(child.stderr.take().unwrap()).unwrap();
+    let mut output = NativeOutput::new(pipe);
     output.drain();
     assert!(!output.closed);
     assert_eq!(output.take(), None);

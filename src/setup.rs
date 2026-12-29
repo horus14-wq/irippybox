@@ -2,16 +2,16 @@
 
 pub mod skill;
 
+use crate::files;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
-use std::fs::{DirBuilder, File, Metadata};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, fchown};
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, Document, DocumentMut, Item, Table, value};
 
@@ -632,25 +632,25 @@ fn update_toml_entry(
 
 struct Snapshot {
     text: String,
-    metadata: Metadata,
+    access: files::Access,
 }
 
 fn read_config(path: &Path) -> Result<Option<Snapshot>> {
-    let file = match crate::files::options().read(true).open(path) {
+    let file = match files::open_with(OpenOptions::new().read(true), path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+        Err(error) if files::is_link(&error) => {
             bail!("refusing a symbolic link as the MCP configuration file");
         }
         Err(error) => return Err(error).context("could not open MCP configuration"),
     };
-    let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file(),
+        file.metadata()?.is_file(),
         "MCP configuration must be a regular file"
     );
+    let access = files::Access::of(&file)?;
     ensure!(
-        metadata.nlink() == 1,
+        access.links() == 1,
         "refusing a hard-linked file because an atomic update would break the link"
     );
     let mut text = String::new();
@@ -665,19 +665,13 @@ fn read_config(path: &Path) -> Result<Option<Snapshot>> {
     if text.starts_with('\u{feff}') {
         text.remove(0);
     }
-    Ok(Some(Snapshot { text, metadata }))
+    Ok(Some(Snapshot { text, access }))
 }
 
 fn unchanged(before: Option<&Snapshot>, after: Option<&Snapshot>) -> bool {
     match (before, after) {
         (Some(before), Some(after)) => {
-            let (a, b) = (&before.metadata, &after.metadata);
-            a.dev() == b.dev()
-                && a.ino() == b.ino()
-                && a.mode() == b.mode()
-                && a.uid() == b.uid()
-                && a.gid() == b.gid()
-                && before.text == after.text
+            before.access.is_same(&after.access) && before.text == after.text
         }
         (None, None) => true,
         _ => false,
@@ -685,34 +679,24 @@ fn unchanged(before: Option<&Snapshot>, after: Option<&Snapshot>) -> bool {
 }
 
 fn lock_directory(parent: &Path) -> Result<File> {
-    let parent_dir = File::open(parent)?;
-    parent_dir
-        .lock()
-        .context("could not lock the configuration directory")?;
-    Ok(parent_dir)
+    files::lock_folder(parent).context("could not lock the configuration directory")
 }
 
 fn write_config(path: &Path, before: Option<&Snapshot>, text: &str) -> Result<()> {
     let parent = path
         .parent()
         .context("MCP configuration needs a parent directory")?;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)?;
-    let parent_dir = lock_directory(parent)?;
+    files::create_private_folder(parent, true)?;
+    let _locked = lock_directory(parent)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".irippybox-")
         .tempfile_in(parent)?;
     temp.write_all(text.as_bytes())?;
     if let Some(before) = before {
-        let owner = &before.metadata;
-        let created = temp.as_file().metadata()?;
-        if created.uid() != owner.uid() || created.gid() != owner.gid() {
-            fchown(temp.as_file(), Some(owner.uid()), Some(owner.gid()))
-                .context("could not preserve configuration ownership")?;
-        }
-        temp.as_file().set_permissions(owner.permissions())?;
+        before
+            .access
+            .apply(temp.as_file())
+            .context("could not preserve configuration ownership")?;
     }
     temp.as_file().sync_all()?;
     ensure!(
@@ -724,8 +708,7 @@ fn write_config(path: &Path, before: Option<&Snapshot>, text: &str) -> Result<()
     } else {
         temp.persist_noclobber(path).map_err(|error| error.error)?;
     }
-    parent_dir
-        .sync_all()
+    files::sync_folder(parent)
         .context("configuration changed, but syncing its directory failed")?;
     Ok(())
 }

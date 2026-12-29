@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -223,9 +222,17 @@ fn mairc(
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
-    for key in ["HOME", "MAIRC_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+        .stderr(Stdio::null());
+    crate::process::lead_group(&mut command);
+    let system: &[&str] = if cfg!(windows) {
+        &["SYSTEMROOT", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]
+    } else {
+        &["HOME"]
+    };
+    for key in ["MAIRC_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"]
+        .iter()
+        .chain(system)
+    {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }

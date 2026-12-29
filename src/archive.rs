@@ -6,10 +6,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -129,12 +127,10 @@ impl Drop for Archive {
 }
 
 fn private_dir(path: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
+    match files::create_private_folder(path, false) {
         Ok(()) => {
             if let Some(parent) = path.parent() {
-                File::open(parent)?
-                    .sync_all()
-                    .context("sync archive parent directory")?;
+                files::sync_folder(parent).context("sync archive parent directory")?;
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -147,14 +143,15 @@ fn private_dir(path: &Path) -> Result<()> {
             });
         }
     }
-    check_dir(path, fs::symlink_metadata(path)?)
+    check_dir(path, files::is_private_folder(path)?)
 }
 
-fn check_dir(path: &Path, meta: fs::Metadata) -> Result<()> {
+fn check_dir(path: &Path, private: bool) -> Result<()> {
     ensure!(
-        meta.is_dir() && files::is_own(&meta) && meta.mode() & 0o777 == 0o700,
-        "{} must be a non-symlink directory owned by this user with mode 0700",
-        path.display()
+        private,
+        "{} must be a non-symlink directory owned by this user with {}",
+        path.display(),
+        files::PRIVATE_FOLDER
     );
     Ok(())
 }
@@ -169,8 +166,8 @@ pub(crate) fn storage_root() -> Result<Option<PathBuf>> {
         root.is_absolute(),
         "IRIPPYBOX_STATE_DIR must be an absolute path"
     );
-    match fs::symlink_metadata(&root) {
-        Ok(meta) => check_dir(&root, meta)?,
+    match files::is_private_folder(&root) {
+        Ok(private) => check_dir(&root, private)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             ensure!(
                 root.parent().is_some_and(Path::is_dir),
@@ -182,17 +179,11 @@ pub(crate) fn storage_root() -> Result<Option<PathBuf>> {
     Ok(Some(root))
 }
 
-fn file_options() -> OpenOptions {
-    let mut options = files::options();
-    options.mode(0o600);
-    options
-}
-
 fn check_file(file: &File) -> Result<()> {
-    let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && meta.nlink() == 1 && files::is_own(&meta) && meta.mode() & 0o777 == 0o600,
-        "archive file must be owned by this user, regular, and mode 0600"
+        files::is_private(file)?,
+        "archive file must be owned by this user, regular, and {}",
+        files::PRIVATE_FILE
     );
     Ok(())
 }
@@ -228,7 +219,7 @@ pub(crate) fn has_archive(session: &str) -> bool {
 }
 
 fn folder() -> Result<String> {
-    Ok(STANDARD.encode(std::env::current_dir()?.as_os_str().as_bytes()))
+    Ok(STANDARD.encode(files::bytes(std::env::current_dir()?.as_os_str())))
 }
 
 /// Stable FNV-1a bucket. The stored full identity is checked on restore.
@@ -245,11 +236,10 @@ impl Archive {
         private_dir(root)?;
         let dir = bucket(root, name, &cwd);
         private_dir(&dir)?;
-        let lock = file_options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(dir.join("lock"))?;
+        let lock = files::open_with(
+            files::private_options().read(true).write(true).create(true),
+            &dir.join("lock"),
+        )?;
         check_file(&lock)?;
         ensure!(
             lock.try_lock().is_ok(),
@@ -262,10 +252,8 @@ impl Archive {
             slots: RefCell::default(),
             lock,
         };
-        let file = match file_options()
-            .read(true)
-            .open(archive.dir.join("snapshot.json"))
-        {
+        let path = archive.dir.join("snapshot.json");
+        let file = match files::open_with(files::private_options().read(true), &path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok((archive, BTreeMap::new(), 0, false, BTreeMap::new()));
@@ -313,9 +301,8 @@ impl Archive {
                     slot <= MAX_RETAINED && used.insert(slot),
                     "invalid or duplicate job output slot"
                 );
-                let file = file_options()
-                    .read(true)
-                    .open(archive.dir.join(format!("output-{slot}.json")))
+                let path = archive.dir.join(format!("output-{slot}.json"));
+                let file = files::open_with(files::private_options().read(true), &path)
                     .context("open archived job output")?;
                 check_file(&file)?;
                 ensure!(
@@ -494,10 +481,10 @@ impl Archive {
     }
 
     fn write_atomic(&self, name: &str, value: &impl Serialize, limit: u64) -> Result<()> {
-        let mut file = file_options()
-            .write(true)
-            .create(true)
-            .open(self.dir.join("snapshot.tmp"))?;
+        let mut file = files::open_with(
+            files::private_options().write(true).create(true),
+            &self.dir.join("snapshot.tmp"),
+        )?;
         check_file(&file)?;
         file.set_len(0)?;
         {
@@ -511,9 +498,7 @@ impl Archive {
         file.sync_all().context("sync job archive")?;
         fs::rename(self.dir.join("snapshot.tmp"), self.dir.join(name))
             .context("replace job archive")?;
-        File::open(&self.dir)?
-            .sync_all()
-            .context("sync job archive directory")?;
+        files::sync_folder(&self.dir).context("sync job archive directory")?;
         Ok(())
     }
 }
@@ -521,18 +506,18 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
-    fn private_root() -> tempfile::TempDir {
+    /// A folder and the path in it where the archive creates its own.
+    fn root() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        dir
+        let root = dir.path().join("state");
+        (dir, root)
     }
 
     #[test]
     fn oversized_write_does_not_replace_previous_snapshot() {
-        let dir = private_root();
-        let (archive, _, _, _, _) = Archive::open_at(dir.path(), "test", "cwd".into()).unwrap();
+        let (_dir, root) = root();
+        let (archive, _, _, _, _) = Archive::open_at(&root, "test", "cwd".into()).unwrap();
         archive.write_atomic("snapshot.json", &"ok", 8).unwrap();
         assert!(
             archive
@@ -547,9 +532,9 @@ mod tests {
 
     #[test]
     fn restores_capture_and_marks_incomplete_once() {
-        let dir = private_root();
+        let (_dir, root) = root();
         let cwd = "test-workspace".to_owned();
-        let (archive, _, _, _, _) = Archive::open_at(dir.path(), "test", cwd.clone()).unwrap();
+        let (archive, _, _, _, _) = Archive::open_at(&root, "test", cwd.clone()).unwrap();
         let mut capture = Capture::default();
         let bytes = b"first\nlast\n";
         capture.bytes = bytes.to_vec();
@@ -617,16 +602,16 @@ mod tests {
         );
         archive.save(&state).unwrap();
         let output = archive.dir.join("output-0.json");
-        let before = fs::metadata(&output).unwrap();
+        let before = files::identity(&output).unwrap();
         archive.save(&state).unwrap();
         assert_eq!(
-            before.ino(),
-            fs::metadata(output).unwrap().ino(),
+            before,
+            files::identity(&output).unwrap(),
             "unchanged output should never be replaced"
         );
         drop(archive);
         let (archive, jobs, next, recovered, _) =
-            Archive::open_at(dir.path(), "test", cwd.clone()).unwrap();
+            Archive::open_at(&root, "test", cwd.clone()).unwrap();
         assert!(recovered);
         assert_eq!(next, 6);
         assert_eq!(jobs[&6].status, "interrupted");
@@ -636,22 +621,22 @@ mod tests {
         state.jobs = jobs;
         archive.save(&state).unwrap();
         drop(archive);
-        let (_, jobs, _, recovered, _) = Archive::open_at(dir.path(), "test", cwd).unwrap();
+        let (_, jobs, _, recovered, _) = Archive::open_at(&root, "test", cwd).unwrap();
         assert!(!recovered);
         assert_eq!(jobs[&6].status, "interrupted");
     }
 
     #[test]
     fn lock_and_storage_failure_are_reported() {
-        let dir = private_root();
+        let (_dir, root) = root();
         let cwd = "test-workspace".to_owned();
-        let (archive, _, _, _, _) = Archive::open_at(dir.path(), "test", cwd.clone()).unwrap();
-        assert!(Archive::open_at(dir.path(), "test", cwd.clone()).is_err());
+        let (archive, _, _, _, _) = Archive::open_at(&root, "test", cwd.clone()).unwrap();
+        assert!(Archive::open_at(&root, "test", cwd.clone()).is_err());
         fs::create_dir(archive.dir.join("snapshot.tmp")).unwrap();
         assert!(archive.save(&State::default()).is_err());
         // Model a concurrently spawned child between fork and exec.
         let _inherited = archive.lock.try_clone().unwrap();
         drop(archive);
-        Archive::open_at(dir.path(), "test", cwd).unwrap();
+        Archive::open_at(&root, "test", cwd).unwrap();
     }
 }
