@@ -57,19 +57,39 @@ pub fn in_session(session: Pid) -> Vec<Process> {
     matching(|pid| unsafe { libc::getsid(pid) } == session)
 }
 
-/// The present moment on the clock of `Process::started`.
-pub fn now() -> u64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: time is writable, and sysconf has no preconditions.
-    let ticks = unsafe {
-        libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut time);
-        libc::sysconf(libc::_SC_CLK_TCK)
-    };
-    let ticks = u64::try_from(ticks).unwrap_or(100);
-    time.tv_sec as u64 * ticks + time.tv_nsec as u64 * ticks / 1_000_000_000
+/// Tells the processes from before and after it apart. The clock of
+/// `Process::started` is too coarse for that alone: a tick takes 10 ms.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    tick: u64,
+    /// The newest process ID. Linux hands them out in ascending order.
+    newest: Pid,
+}
+
+impl Moment {
+    pub fn now() -> Self {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time is writable, and sysconf has no preconditions.
+        let ticks = unsafe {
+            libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut time);
+            libc::sysconf(libc::_SC_CLK_TCK)
+        };
+        let ticks = u64::try_from(ticks).unwrap_or(100);
+        Self {
+            tick: time.tv_sec as u64 * ticks + time.tv_nsec as u64 * ticks / 1_000_000_000,
+            newest: fs::read_to_string("/proc/loadavg")
+                .ok()
+                .and_then(|text| text.split_whitespace().last()?.parse().ok())
+                .unwrap_or(0),
+        }
+    }
+
+    pub fn is_before(&self, process: &Process) -> bool {
+        process.started > self.tick || process.started == self.tick && process.pid > self.newest
+    }
 }
 
 /// A lasting reference to one process. A later process that gets the same ID
@@ -192,6 +212,28 @@ fn stat_fields_survive_odd_names_and_skip_the_dead() {
 }
 
 #[test]
+fn a_moment_separates_processes_of_the_same_tick() {
+    let start = || {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    };
+    for _ in 0..20 {
+        let mut earlier = start();
+        let moment = Moment::now();
+        let mut later = start();
+        let seen = [&earlier, &later].map(|child| look_up(child.id() as Pid).unwrap());
+        for child in [&mut earlier, &mut later] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(!moment.is_before(&seen[0]));
+        assert!(moment.is_before(&seen[1]));
+    }
+}
+
+#[test]
 fn a_handle_refers_to_one_process() {
     use std::os::unix::process::CommandExt;
     let mut child = std::process::Command::new("sleep")
@@ -202,7 +244,7 @@ fn a_handle_refers_to_one_process() {
     let pid = child.id() as Pid;
     let found = in_group(pid);
     assert_eq!(found.len(), 1);
-    assert!(found[0].started <= now());
+    assert!(!Moment::now().is_before(&found[0]));
     assert_eq!(exit_status(pid, false).unwrap(), None);
     let stale = Process {
         started: found[0].started + 1,

@@ -1,7 +1,7 @@
 //! One ordered Python interpreter per session. The control socket is separate
 //! from all three standard streams, including output from native extensions.
 use crate::jobs::Jobs;
-use crate::process::{self, Handle, Pid};
+use crate::process::{self, Handle, Moment, Pid};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -397,8 +397,8 @@ impl Drop for Worker {
 struct Execution {
     pid: u32,
     python: Arc<Python>,
-    /// Start of the cell on the clock of `Process::started`.
-    since: u64,
+    /// The start of the cell, before any process of its own.
+    since: Moment,
     completion: Arc<UnixStream>,
     agent: Option<String>,
     armed: bool,
@@ -510,7 +510,7 @@ impl Kernel {
             *self.executing.lock().unwrap() = Some(Execution {
                 pid: worker.child.id(),
                 python: Arc::clone(&worker.python),
-                since: process::now(),
+                since: Moment::now(),
                 completion: Arc::clone(&wake),
                 agent: req["agent"].as_str().map(str::to_owned),
                 armed: false,
@@ -714,10 +714,10 @@ fn ignores_interrupts(pid: Pid) -> bool {
 /// insist if they do not follow. Those of earlier cells and those that left
 /// the process group keep running. The caller holds the executing lock, which
 /// keeps the group ID from being reused.
-fn end_children(python: Pid, since: u64) {
+fn end_children(python: Pid, since: Moment) {
     let mut children: Vec<_> = process::in_group(python)
         .into_iter()
-        .filter(|process| process.pid != python && process.started >= since)
+        .filter(|process| process.pid != python && since.is_before(process))
         .filter_map(Handle::open)
         .collect();
     for child in &children {
