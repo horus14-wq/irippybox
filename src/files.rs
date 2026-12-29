@@ -1,7 +1,7 @@
 //! Open files without following links, and tell whose they are.
 use std::ffi::CString;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -52,22 +52,23 @@ pub fn look_at(parent: &File, name: &str, directory: bool) -> io::Result<File> {
     component(parent, name, directory, libc::O_EVTONLY | libc::O_NONBLOCK)
 }
 
-/// A file without a name that never reaches a disk.
-#[cfg(target_os = "linux")]
-pub fn in_memory() -> io::Result<File> {
+/// Text for a child to read, in a file without a name. Linux keeps it in
+/// memory. Other systems write it to a disk, so pass no secrets there.
+pub fn unnamed(content: &[u8]) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
     // SAFETY: the name is a C string. The new descriptor has no other owner.
-    unsafe {
+    let mut file = unsafe {
         let fd = libc::memfd_create(c"irippybox".as_ptr(), libc::MFD_CLOEXEC);
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(File::from_raw_fd(fd))
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub fn in_memory() -> io::Result<File> {
-    Err(io::ErrorKind::Unsupported.into())
+        File::from_raw_fd(fd)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut file = tempfile::tempfile()?;
+    file.write_all(content)?;
+    file.rewind()?;
+    Ok(file)
 }
 
 fn component(parent: &File, name: &str, directory: bool, access: i32) -> io::Result<File> {

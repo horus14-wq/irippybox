@@ -1120,8 +1120,8 @@ def main():
     if signal.getsignal(signal.SIGURG) == signal.SIG_DFL:
         signal.signal(signal.SIGURG, _wake_for_interrupt)
     signal.signal(DEFERRED_INTERRUPT, _interrupt_later)
-    if sys.flags.safe_path and not os.environ.get("PYTHONSAFEPATH"):
-        # The supervisor starts the worker with -P so that a project file such
+    if "" not in sys.path and not os.environ.get("PYTHONSAFEPATH"):
+        # The supervisor leaves this out at first, so that a project file such
         # as token.py cannot replace a standard-library module imported above.
         # Cells still import from the working directory, as with python -c.
         sys.path.insert(0, "")

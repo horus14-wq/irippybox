@@ -752,7 +752,7 @@ pub fn apply(
         );
         Some(python)
     };
-    let command = env::current_exe()?
+    let command = crate::process::executable()?
         .into_os_string()
         .into_string()
         .map_err(|_| anyhow::anyhow!("the irippybox executable path is not UTF-8"))?;

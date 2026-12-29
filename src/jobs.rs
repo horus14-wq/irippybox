@@ -2253,7 +2253,7 @@ mod tests {
     fn a_cancelled_job_ends_while_an_escaped_process_holds_its_pipes() {
         let jobs = Jobs::new();
         let run = jobs.handle(
-            &json!({"op":"run","command":"setsid sh -c 'echo $$; exec sleep 20' & sleep 20","background":true}),
+            &json!({"op":"run","command":"python3 -c 'import os, time; os.setsid(); print(os.getpid(), flush=True); time.sleep(20)' & sleep 20","background":true}),
         );
         let result = || jobs.handle(&json!({"op":"result","id":run["id"],"action":"lines"}));
         until(|| result()["text"] != "");

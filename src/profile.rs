@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Seek, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -202,12 +201,9 @@ fn sandbox_options(surroundings: &Surroundings) -> Result<Option<File>> {
     if options.is_empty() {
         return Ok(None);
     }
-    let mut file = crate::files::in_memory().context("cannot pass sandbox options")?;
-    for option in options {
-        file.write_all(option)?;
-        file.write_all(&[0])?;
-    }
-    file.rewind()?;
+    let mut content = options.join(&0);
+    content.push(0);
+    let file = crate::files::unnamed(&content).context("cannot pass sandbox options")?;
     Ok(Some(file))
 }
 

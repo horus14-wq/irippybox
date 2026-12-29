@@ -9,8 +9,8 @@ mod system;
 #[cfg(target_os = "macos")]
 pub use system::guard;
 pub use system::{
-    DEFERRED_INTERRUPT, Handle, Moment, Process, detach, environment, folder, ignores_interrupts,
-    image, look_up, program_name, tie,
+    DEFERRED_INTERRUPT, Handle, Moment, Process, detach, environment, executable, folder,
+    ignores_interrupts, image, look_up, program_name, tie,
 };
 
 use std::ffi::OsStr;

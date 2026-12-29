@@ -26,6 +26,25 @@ const WORKER: &str = concat!(
     "\n",
     include_str!("../python/worker.py")
 );
+/// The worker is too long for an argument. It arrives as standard input, which
+/// is empty for the cells. An old Python has to understand the first lines. The
+/// working directory stays off sys.path while the worker imports its own
+/// standard-library modules, and the worker adds it back afterwards.
+const START: &str = "\
+import sys
+if sys.version_info < (3, 11):
+    sys.exit('irippybox needs Python 3.11 or newer. %s is Python %s. Set IRIPPYBOX_PYTHON to the full path of a newer one.'
+             % (sys.executable, sys.version.split()[0]))
+if sys.path[:1] == ['']:
+    del sys.path[0]
+import os
+with open(0, encoding='utf-8', closefd=False) as source:
+    source = source.read()
+empty = os.open(os.devnull, os.O_RDONLY)
+os.dup2(empty, 0)
+os.close(empty)
+exec(compile(source, '<string>', 'exec'))
+";
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
 const STDERR_TAIL: usize = 2048;
 const NATIVE_HEAD: usize = 16 * 1024;
@@ -195,12 +214,12 @@ impl Worker {
             None
         };
         let info_fd = info.as_ref().map(|(_, guest)| guest.as_raw_fd());
+        let source = crate::files::unnamed(WORKER.as_bytes())
+            .context("cannot write the worker for Python to a temporary file")?;
         let mut cmd = crate::profile::worker(python()?, info_fd)?;
-        // -P keeps the working directory off sys.path while the worker imports
-        // its own standard-library modules. The worker adds it back afterwards.
-        cmd.args(["-u", "-P", "-X", "faulthandler", "-c", WORKER])
+        cmd.args(["-u", "-X", "faulthandler", "-c", START])
             .env("IRIPPYBOX_FD", fd.to_string())
-            .stdin(Stdio::null())
+            .stdin(source)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: guest lives through spawn. Only the forked child changes

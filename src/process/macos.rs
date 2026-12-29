@@ -146,6 +146,11 @@ pub fn folder(pid: Pid) -> Option<(PathBuf, Option<String>)> {
     Some((PathBuf::from(OsStr::from_bytes(&path)), identity))
 }
 
+/// Where the program file of this process is, with all links followed.
+pub fn executable() -> io::Result<PathBuf> {
+    std::env::current_exe()?.canonicalize()
+}
+
 /// The program file of this process. An upgrade can have replaced it, and
 /// macOS has no way to reach the running image then.
 pub fn image() -> &'static Path {

@@ -30,11 +30,11 @@ class ProfileTests(unittest.TestCase):
         self.name = "profile_" + uuid.uuid4().hex[:12]
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("IRIPPYBOX_")}
         self.restricted = {**self.env, "IRIPPYBOX_PROFILE": "restricted", "IRIPPYBOX_TEST_SECRET": uuid.uuid4().hex}
+        self.limited = {**self.env, "IRIPPYBOX_CPU_SECS": "1", **({"IRIPPYBOX_MEMORY_MB": "64"} if LINUX else {})}
 
     def tearDown(self):
         try:
-            for env in (self.env, self.restricted, {**self.env, "IRIPPYBOX_MAX_ACTIVE": "1"},
-                        {**self.env, "IRIPPYBOX_CPU_SECS": "1", "IRIPPYBOX_MEMORY_MB": "64"}):
+            for env in (self.env, self.restricted, {**self.env, "IRIPPYBOX_MAX_ACTIVE": "1"}, self.limited):
                 self.cli("stop", env=env, check=False)
         finally:
             self.temp.cleanup()
@@ -233,16 +233,14 @@ print([path for path in {linked!r} if not os.path.exists(path)])
         self.assertFalse(self.cli("exec", "1", env=limited, check=False)["ok"])
 
     def test_cpu_and_memory_limits_apply_to_jobs(self):
-        limits = {**self.env, "IRIPPYBOX_CPU_SECS": "1"}
         commands = ["exec python3 -c 'while True: pass'"]
         if LINUX:
-            limits["IRIPPYBOX_MEMORY_MB"] = "64"
             commands.append("exec python3 -c 'bytearray(256 * 1024 * 1024)'")
         for command in commands:
-            job = self.cli("bg", command, env=limits)
+            job = self.cli("bg", command, env=self.limited)
             deadline = time.monotonic() + 8
             while True:
-                result = self.cli("result", str(job["id"]), env=limits)
+                result = self.cli("result", str(job["id"]), env=self.limited)
                 if result["status"] != "running":
                     break
                 if time.monotonic() >= deadline:

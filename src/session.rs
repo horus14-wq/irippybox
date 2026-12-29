@@ -695,7 +695,7 @@ pub fn error(err: impl Into<anyhow::Error>) -> Value {
 /// path no longer exists. The running image is still there, and a daemon of the
 /// same version as its client is the right one to start.
 fn executable() -> Result<PathBuf> {
-    let path = std::env::current_exe().context("cannot locate the irippybox executable")?;
+    let path = process::executable().context("cannot locate the irippybox executable")?;
     Ok(if path.exists() {
         path
     } else {

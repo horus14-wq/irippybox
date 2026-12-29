@@ -1,6 +1,6 @@
 //! Client setup probes an isolated interpreter so a project's modules cannot
 //! influence the interpreter we pin in a client configuration.
-use crate::{ClientTarget, jobs, kernel, session, setup};
+use crate::{ClientTarget, jobs, kernel, process, session, setup};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::env;
@@ -21,17 +21,18 @@ fn probe(mut command: Command) -> Result<Interpreter> {
         .stdin(Stdio::null())
         .output()
         .context("Python 3.11+ unavailable. Set IRIPPYBOX_PYTHON to an absolute interpreter path")?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        ensure!(
-            detail.trim().is_empty(),
-            "Python probe failed: {}",
-            detail.trim()
-        );
-        anyhow::bail!("Python 3.11+ required");
-    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success() || detail.trim().is_empty(),
+        "Python probe failed: {}",
+        detail.trim()
+    );
     let [path, version]: [String; 2] =
         serde_json::from_slice(&output.stdout).context("unexpected Python probe response")?;
+    ensure!(
+        output.status.success(),
+        "irippybox needs Python 3.11 or newer. {path} is Python {version}"
+    );
     ensure!(
         Path::new(&path).is_absolute() && Path::new(&path).is_file(),
         "Python did not report a usable executable"
@@ -229,7 +230,7 @@ fn install(
     let mut result = setup::apply(client, path, session, Some(python), false, apply)?;
     result["interpreter"] = json!(python);
     if !apply && result["changed"] == true && result["previous_interpreter"].is_null() {
-        let exe = env::current_exe()?;
+        let exe = process::executable()?;
         let args = setup::server_args(session);
         let sharing = match session {
             Some(name) => format!("every agent starts in the shared session {name}"),

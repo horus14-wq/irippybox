@@ -26,7 +26,7 @@ class SetupTests(unittest.TestCase):
     def setUp(self):
         workspace = tempfile.TemporaryDirectory(prefix="irippybox-setup-")
         self.addCleanup(workspace.cleanup)
-        self.root = Path(workspace.name)
+        self.root = Path(workspace.name).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
         self.codex = self.root / "codex"

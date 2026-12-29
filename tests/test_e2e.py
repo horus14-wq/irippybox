@@ -508,7 +508,7 @@ class SessionCase(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="irippybox-sessions-")
         self.addCleanup(directory.cleanup)
-        self.cwd = Path(directory.name)
+        self.cwd = Path(directory.name).resolve()
         self.binary = executable()
         hosts = ("CLAUDE_CODE_SESSION_ID", "GEMINI_SESSION_ID", "GROK_SESSION_ID")
         self.env = {key: value for key, value in os.environ.items()
@@ -650,6 +650,17 @@ class LifetimeTests(SessionCase):
         self.assertIn(str(other), refused["text"])
         del self.env["IRIPPYBOX_PYTHON"]
         self.assertEqual(self.cli("--session=python", "exec", "kept")["text"], "1")
+
+    def test_an_old_python_is_named_with_what_is_needed(self):
+        old = self.cwd / "old-python"
+        old.write_text(f"#!{sys.executable}\nimport sys\nsys.version_info, sys.version = (3, 9, 6), '3.9.6 (old)'\n"
+                       "exec(sys.argv[sys.argv.index('-c') + 1])\n")
+        old.chmod(0o755)
+        self.env["IRIPPYBOX_PYTHON"] = str(old)
+        for command in (["exec", "1"], ["doctor"]):
+            text = self.cli("--session=old", *command, check=False)["text"]
+            self.assertIn("irippybox needs Python 3.11 or newer.", text)
+            self.assertIn("is Python 3.9.6", text)
 
     def test_a_command_inside_a_shared_session_uses_that_session(self):
         first, second = self.agent("chat-one"), self.agent("chat-two")

@@ -72,6 +72,11 @@ pub fn folder(pid: Pid) -> Option<(PathBuf, Option<String>)> {
     Some((folder, identity))
 }
 
+/// Where the program file of this process is, with all links followed.
+pub fn executable() -> io::Result<PathBuf> {
+    std::env::current_exe()
+}
+
 /// The running image of this program, also after an upgrade replaced its file.
 pub fn image() -> &'static Path {
     Path::new("/proc/self/exe")

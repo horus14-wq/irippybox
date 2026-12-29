@@ -253,6 +253,7 @@ def trial(kind: str, executable: Path, source: Path | None = None) -> dict:
             env["KERNEL_ENV_TMPDIR"] = temp
             command = [executable, "--workspace", temp, "--log-level", "ERROR"]
         else:
+            env["IRIPPYBOX_PYTHON"] = sys.executable
             command = [executable, "--session", session, "mcp"]
         child = None
         start = time.perf_counter()

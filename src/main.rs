@@ -418,7 +418,7 @@ fn run() -> Result<ExitCode> {
         }
         Action::Config => {
             let mut config = json!({"mcpServers":{"irippybox":{
-                "command":std::env::current_exe()?,
+                "command":process::executable()?,
                 "args":setup::server_args(fixed.as_deref())
             }}});
             let env = profile::client_env()?;
