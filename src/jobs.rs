@@ -1884,6 +1884,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::until;
 
     #[test]
     fn saturated_waiters_fall_back_to_a_running_snapshot() {
@@ -2227,26 +2228,11 @@ mod tests {
         );
         let id = started["id"].as_u64().unwrap();
         let pid = jobs.shared.state.lock().unwrap().jobs[&id].pid;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if process::program_name(pid) == "sleep" {
-                break;
-            }
-            assert!(Instant::now() < deadline, "job did not reach sleep");
-            thread::yield_now();
-        }
+        until(|| process::program_name(pid) == "sleep");
         jobs.shutdown(true).unwrap();
         let result = jobs.handle(&json!({"op":"result", "id":id, "action":"lines"}));
         assert_eq!(result["status"], "interrupted");
         assert_eq!(result["text"], "ready");
-    }
-
-    fn until(mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !done() {
-            assert!(Instant::now() < deadline, "this did not happen in time");
-            thread::sleep(Duration::from_millis(5));
-        }
     }
 
     #[test]

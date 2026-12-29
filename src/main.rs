@@ -367,7 +367,7 @@ fn run() -> Result<ExitCode> {
             return display(
                 json!({
                     "ok": true, "version": version, "guide": guide, "release": release,
-                    "text": format!("Use a local irippybox binary with the matching SDK.\nPython, TypeScript, Rust and Go guides: {guide}\nLinux bundles, Python wheel and npm tarball: {release}")
+                    "text": format!("Use a local irippybox binary with the matching SDK.\nPython, TypeScript, Rust and Go guides: {guide}\nLinux and macOS bundles, Python wheel and npm tarball: {release}")
                 }),
                 cli.json,
             );

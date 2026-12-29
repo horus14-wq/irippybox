@@ -154,6 +154,7 @@ fn an_address_has_one_listener_and_goes_away_with_it() {
     let short = std::time::Duration::from_millis(1);
     assert!(listener.accept(short).unwrap().is_none());
     drop(listener);
-    assert!(address.connect().is_err_and(refused));
-    assert!(!listening().unwrap().contains(&name));
+    // A child that another test starts now has a copy until it runs its program.
+    crate::process::until(|| address.connect().is_err_and(refused));
+    crate::process::until(|| !listening().unwrap().contains(&name));
 }

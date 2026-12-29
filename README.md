@@ -7,7 +7,7 @@
 [![CI](https://github.com/horus14-wq/irippybox/actions/workflows/ci.yml/badge.svg)](https://github.com/horus14-wq/irippybox/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/horus14-wq/irippybox?include_prereleases)](https://github.com/horus14-wq/irippybox/releases)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20arm64-333)
+![Linux and macOS](https://img.shields.io/badge/Linux%20%26%20macOS-x86__64%20%7C%20arm64-333)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 ![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-000000?logo=rust&logoColor=white)
 
@@ -76,7 +76,7 @@ The full list is in [COOLIDEAS.md](COOLIDEAS.md).
 
 ## Get started
 
-[Download irippybox for Linux](https://github.com/horus14-wq/irippybox/releases) on x86-64 or ARM64. You'll need Python 3.11 or newer. The bundle includes the executable, Python SDK and two agent skills: one for [everyday work](skills/irippybox/SKILL.md) and one for [private handoffs with MAIRC](skills/irippybox-mairc/SKILL.md).
+[Download irippybox](https://github.com/horus14-wq/irippybox/releases) for Linux or macOS, on x86-64 or ARM64. You'll need Python 3.11 or newer. The macOS version is new and has only been tested on GitHub's machines, so please [report what doesn't work](https://github.com/horus14-wq/irippybox/issues). The bundle includes the executable, Python SDK and two agent skills: one for [everyday work](skills/irippybox/SKILL.md) and one for [private handoffs with MAIRC](skills/irippybox-mairc/SKILL.md).
 
 After following the [quickstart](GUIDE.md#quickstart), try it from a terminal:
 

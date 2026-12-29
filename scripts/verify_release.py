@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a Linux release archive locally: ARCHIVE VERSION (no network)."""
+"""Verify a release archive for this system: ARCHIVE VERSION (no network)."""
 
 import hashlib
 import json
@@ -13,18 +13,28 @@ import tempfile
 import tomllib
 
 
+# The archive name, the Rust targets, and how the executable starts: the magic
+# number of 64-bit little-endian ELF or Mach-O, then the machine at an offset.
+ELF, MACH = b"\x7fELF\x02\x01", b"\xcf\xfa\xed\xfe"
+HOSTS = {
+    ("linux", "x86_64"): ("linux_amd64", ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"), ELF, 18, b"\x3e\0"),
+    ("linux", "aarch64"): ("linux_arm64", ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"), ELF, 18, b"\xb7\0"),
+    ("darwin", "x86_64"): ("darwin_amd64", ("x86_64-apple-darwin",), MACH, 4, b"\x07\0\0\x01"),
+    ("darwin", "arm64"): ("darwin_arm64", ("aarch64-apple-darwin",), MACH, 4, b"\x0c\0\0\x01"),
+}
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
 
 
 def verify(archive, version):
-    require(sys.platform == "linux", "verification requires Linux")
-    arches = {"x86_64": ("amd64", 62), "aarch64": ("arm64", 183)}
-    require(platform.machine() in arches, "unsupported host architecture")
-    arch, machine = arches[platform.machine()]
-    require(Path(archive).name == f"irippybox_linux_{arch}.tar.gz",
-            f"archive must be named irippybox_linux_{arch}.tar.gz for this host")
+    host = HOSTS.get((sys.platform, platform.machine()))
+    require(host, "verification requires Linux or macOS on x86-64 or ARM64")
+    system, triples, magic, offset, machine = host
+    require(Path(archive).name == f"irippybox_{system}.tar.gz",
+            f"archive must be named irippybox_{system}.tar.gz for this host")
     required = {
         "bin/irippybox", "python/irippybox/__init__.py", "python/irippybox/py.typed",
         "skills/irippybox/SKILL.md", "skills/irippybox-mairc/SKILL.md",
@@ -32,7 +42,7 @@ def verify(archive, version):
         "Cargo.lock", "DEPENDENCIES.json",
     }
     with tempfile.TemporaryDirectory(prefix="irippybox-release-") as tmp:
-        root = Path(tmp)
+        root = Path(tmp).resolve()
         files = {}
         with tarfile.open(archive, "r:gz") as tar:
             for member in tar:
@@ -52,24 +62,24 @@ def verify(archive, version):
         require(all(name in required or name.startswith("licenses/") for name in files),
                 "unexpected archive contents")
         manifest = json.loads(files["DEPENDENCIES.json"])
-        triples = {f"{platform.machine()}-unknown-linux-{abi}" for abi in ("gnu", "musl")}
         require(manifest["format"] == 1 and manifest["target"] in triples,
                 "incorrect dependency manifest target")
         runtime = set(manifest["runtime_notices"])
         require(all(path.startswith("licenses/") and files.get(path) for path in runtime),
                 "missing runtime license text")
+        if not manifest["target"].endswith("-gnu"):
+            require({"licenses/rust/COPYRIGHT-library.html", "licenses/rust/licenses/MIT.txt",
+                     "licenses/rust/licenses/Apache-2.0.txt"} <= runtime, "missing Rust notices")
         if manifest["target"].endswith("-musl"):
-            require({"licenses/musl/COPYRIGHT", "licenses/libunwind/LICENSE.TXT",
-                     "licenses/rust/COPYRIGHT-library.html", "licenses/rust/licenses/MIT.txt",
-                     "licenses/rust/licenses/Apache-2.0.txt"} <= runtime, "missing musl or Rust notices")
+            require({"licenses/musl/COPYRIGHT", "licenses/libunwind/LICENSE.TXT"} <= runtime, "missing musl notices")
         for key, name in (("binary_sha256", "bin/irippybox"), ("lockfile_sha256", "Cargo.lock")):
             require(manifest[key] == hashlib.sha256(files[name]).hexdigest(), f"incorrect {key}")
         for dep in manifest["dependencies"]:
             require(dep["license_files"] and all(p in files for p in dep["license_files"]),
                     "missing dependency license text")
         binary_data = files["bin/irippybox"]
-        require(binary_data[:6] == b"\x7fELF\x02\x01" and
-                int.from_bytes(binary_data[18:20], "little") == machine, "wrong ELF architecture")
+        require(binary_data.startswith(magic) and binary_data.startswith(machine, offset),
+                "the executable is for another system")
         for name, data in files.items():
             path = root / "archive" / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,7 +150,7 @@ def verify(archive, version):
         finally:
             subprocess.run([str(binary), "--session", "release_check", "stop"], cwd=work, env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
-    print(f"Verified {Path(archive).name} ({version}, {arch})")
+    print(f"Verified {Path(archive).name} ({version}, {system})")
 
 
 def main():

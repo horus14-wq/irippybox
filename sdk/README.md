@@ -5,7 +5,7 @@ inspect the result later. A coding agent that already uses the MCP server can wo
 with its tools. It doesn't need a client library.
 
 All four clients start the local `irippybox` CLI with structured arguments and read JSON.
-They need the [Linux executable](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc3)
+They need the [executable for Linux or macOS](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc3)
 and Python 3.11 or newer. Put the executable on `PATH` or set `IRIPPYBOX_BIN` to its absolute
 path. Run `irippybox doctor` to check the interpreter. Set `IRIPPYBOX_PYTHON` to choose another.
 

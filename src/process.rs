@@ -145,6 +145,19 @@ fn a_moment_separates_processes_of_the_same_tick() {
     }
 }
 
+#[cfg(test)]
+#[track_caller]
+pub fn until(mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "this did not happen in time"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn a_handle_refers_to_one_process() {
     use std::os::unix::process::CommandExt;
@@ -184,11 +197,15 @@ fn a_process_shows_its_program_folder_and_first_variables() {
         .spawn()
         .unwrap();
     let pid = child.id() as Pid;
-    let (name, variables) = (program_name(pid), environment(pid));
+    let mark = b"IRIPPYBOX_TEST_MARK=seen";
+    // The child can still be on its way from this program to the other.
+    until(|| program_name(pid) == "sleep");
+    until(|| {
+        environment(pid)
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == mark)
+    });
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(name, "sleep");
-    let mut variables = variables.split(|byte| *byte == 0);
-    assert!(variables.any(|entry| entry == b"IRIPPYBOX_TEST_MARK=seen"));
     assert!(program_name(pid).is_empty() && environment(pid).is_empty());
 }

@@ -41,12 +41,12 @@ jobs:
           fi
           cd dist
           cat SHA256SUMS.* | sort -k2 > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" = 4
+          test "$(wc -l < SHA256SUMS)" = 6
           sha256sum --check --strict SHA256SUMS
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
-            irippybox_linux_amd64.tar.gz irippybox_linux_arm64.tar.gz *.whl *.tgz SHA256SUMS \
+            irippybox_*.tar.gz *.whl *.tgz SHA256SUMS \
             --notes 'Each agent now gets its own session by default and can join or switch to shared ones. This release also fixes 40 reported bugs:
 
           - Logging and other saved output streams keep working in later cells. Replies include what subprocesses and threads print.

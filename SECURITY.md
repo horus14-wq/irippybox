@@ -6,7 +6,7 @@ Please report vulnerabilities privately. Do not open a public issue.
 
 1. Open [Report a vulnerability](https://github.com/horus14-wq/irippybox/security/advisories/new).
 2. Describe what an attacker can do and how to reproduce it. Add the output of
-   `irippybox --version`, your Linux distribution and any `IRIPPYBOX_` settings that matter.
+   `irippybox --version`, your operating system and its version, and any `IRIPPYBOX_` settings that matter.
 3. Leave out real tokens, private logs and other people's data.
 
 The report and the discussion stay private until a fix is available.
