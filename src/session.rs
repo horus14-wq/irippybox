@@ -804,6 +804,17 @@ pub fn call_cancellable(
     }
     let mut reply = exchange(conn, &request, cancellation)?;
     if started && request["op"] == "execute" {
+        // Python may not have started, for example because it is too old. End
+        // the session, or it would keep this interpreter after a better one
+        // is installed. It refuses if anything was used in it.
+        if reply["ok"] == false
+            && matches!(reply["error_code"].as_str(), None | Some("worker_lost"))
+            && let Ok(conn) = addr.connect()
+            && let Ok(ended) = exchange(conn, &json!({"op":"stop","if_unused":true}), None)
+            && ended["ok"] == true
+        {
+            return Ok(reply);
+        }
         let mut note = format!("Started session '{name}' with a fresh Python");
         if let Some(hint) = earlier_path() {
             note.push_str(&format!(". {hint}"));
@@ -1061,6 +1072,11 @@ impl Service {
         socket.set_write_timeout(Some(Duration::from_secs(10)))?;
         let request = read_frame(&mut BufReader::new(&socket))?;
         if request["op"] == "stop" {
+            if request["if_unused"] == true
+                && (self.kernel.started() || !self.jobs.snapshot().is_empty())
+            {
+                return write_frame(&mut socket, &json!({"ok":false,"text":"session in use"}));
+            }
             *self.stop_reply.lock().unwrap() = Some(socket);
             // Wake the listener. It closes the address before acknowledging stop.
             let _ = addr.connect();

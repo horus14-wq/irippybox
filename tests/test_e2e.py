@@ -662,6 +662,22 @@ class LifetimeTests(SessionCase):
             self.assertIn("irippybox needs Python 3.11 or newer.", text)
             self.assertIn("is Python 3.9.6", text)
 
+        # A newer one that appears on PATH is used at once, without a stop.
+        del self.env["IRIPPYBOX_PYTHON"]
+        path, folder = self.env["PATH"], self.cwd / "tools"
+        folder.mkdir()
+        (folder / "python3").symlink_to(old)
+        self.env["PATH"] = f"{folder}:{path}"
+        self.assertIn("is Python 3.9.6", self.cli("--session=old", "exec", "1", check=False)["text"])
+        self.env["PATH"] = f"{Path(sys.executable).parent}:{path}"
+        self.assertEqual(self.cli("--session=old", "exec", "6 * 7")["text"], "42")
+
+        # A session that has a job stays, whatever happens to Python.
+        self.env["PATH"] = f"{folder}:{path}"
+        self.cli("--session=job", "bg", "echo kept")
+        self.assertFalse(self.cli("--session=job", "exec", "1", check=False)["ok"])
+        self.until(lambda: self.cli("--session=job", "result", "1").get("status") == "completed", "job is gone")
+
     def test_a_command_inside_a_shared_session_uses_that_session(self):
         first, second = self.agent("chat-one"), self.agent("chat-two")
         first.run("where = 'shared'", session="team")

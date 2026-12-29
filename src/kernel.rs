@@ -423,9 +423,15 @@ pub struct Kernel {
     // Reset only by the owner of the worker slot before publishing its PID.
     interrupted: AtomicBool,
     closed: AtomicBool,
+    /// Whether Python was ever ready for a cell in this session.
+    started: AtomicBool,
 }
 
 impl Kernel {
+    pub fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
     /// End Python and the processes of its cells for good. This returns when
     /// they are gone.
     pub fn shutdown(&self, jobs: &Jobs) {
@@ -454,6 +460,7 @@ impl Kernel {
     // Check for cancellation and enable signals under the same lock. An
     // interrupt either prevents dispatch or reaches the installed handler.
     fn arm(&self, client: &Stream, can_wake: bool) -> Result<bool> {
+        self.started.store(true, Ordering::Release);
         let mut active = self.executing.lock().unwrap();
         let cell = active.as_mut().context("no active Python worker")?;
         if self.interrupted.load(Ordering::Acquire) || ipc::disconnected(client)? {
@@ -548,6 +555,12 @@ impl Kernel {
                     worker.post_mortem()
                 })
                 .unwrap_or_default();
+            if !self.started() && cause.is_some() && !output.is_empty() {
+                return crate::session::refuse(
+                    "worker_lost",
+                    format!("Python could not start and your code did not run.\n{output}"),
+                );
+            }
             let mut message = format!(
                 "Python worker disconnected ({error:#}). Live state lost, next call starts fresh. No code was replayed"
             );
