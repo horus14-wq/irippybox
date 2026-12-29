@@ -126,8 +126,9 @@ class MaircSmoke(unittest.TestCase):
             config.write_text(json.dumps({
                 "mcpServers": {"mairc": {"command": mairc, "args": ["stdio"]}}
             }))
+            # The MCP server and the terminal commands below share one session.
             env = {"PATH": os.environ["PATH"], "HOME": tmp, "MAIRC_HOME": tmp,
-                   "IRIPPYBOX_MCP_CONFIG": str(config)}
+                   "IRIPPYBOX_MCP_CONFIG": str(config), "IRIPPYBOX_SESSION": "smoke"}
             with subprocess.Popen([mairc, "daemon"], cwd=tmp, env=env,
                                   stdout=subprocess.DEVNULL) as daemon:
                 try:

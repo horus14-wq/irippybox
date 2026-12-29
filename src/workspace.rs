@@ -196,6 +196,18 @@ impl Workspace {
         json!({"ok":true,"instance":self.instance,"pid":std::process::id(),"name":self.name})
     }
 
+    /// The start of the current handoff, to recognize a session in a list.
+    pub fn handoff_line(&self) -> Option<String> {
+        let notes = self.notes.lock().unwrap();
+        let summary = notes.handoff.as_ref()?["summary"].as_str()?;
+        let line = summary.trim().lines().next()?;
+        let mut short: String = line.chars().take(80).collect();
+        if short.len() < summary.trim().len() {
+            short.push('…');
+        }
+        Some(short)
+    }
+
     fn note(&self, req: &Value, jobs: &Jobs) -> Result<Value> {
         let mut notes = self.notes.lock().unwrap();
         let mut updated = notes.clone();
@@ -269,7 +281,12 @@ impl Workspace {
         let _ = jobs.handle(&json!({"op":"jobs"}));
         let rows = jobs.snapshot();
         let notes = self.notes.lock().unwrap().clone();
-        let mut lines = vec![format!("Session {} · {} jobs", self.name, rows.len())];
+        let plural = if rows.len() == 1 { "" } else { "s" };
+        let mut lines = vec![format!(
+            "Session {} · {} job{plural}",
+            self.name,
+            rows.len()
+        )];
         let mut warnings = Vec::new();
         if let Some(item) = &notes.handoff {
             if item["source_revision"].is_string()

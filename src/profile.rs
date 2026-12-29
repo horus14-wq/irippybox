@@ -2,7 +2,11 @@
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 use std::env;
-use std::os::fd::RawFd;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Seek, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -109,15 +113,112 @@ pub fn storage_name(session: &str) -> String {
     }
 }
 
-pub fn command(original: Command) -> Result<Command> {
-    command_with_info(original, None)
+/// Nobody can answer a prompt, editor or pager in a job. Git with this editor
+/// accepts a prepared message and still refuses to commit without one.
+const UNATTENDED: [(&str, &str); 7] = [
+    ("GIT_EDITOR", "true"),
+    ("EDITOR", "true"),
+    ("VISUAL", "true"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+];
+
+/// What a cell changed since its Python process started: the directory and the
+/// environment variables, where `None` removes one. In the restricted profile
+/// the directory is a path inside the sandbox.
+#[derive(Default)]
+pub struct Surroundings {
+    pub directory: Option<OsString>,
+    pub variables: Vec<(OsString, Option<OsString>)>,
+}
+
+/// Prepare a shell job. The variables of the cell win over the defaults.
+pub fn command(original: Command, surroundings: Surroundings) -> Result<Command> {
+    let mut command;
+    if name() == "restricted" {
+        // Set these inside the sandbox only. In the environment of bwrap
+        // itself a variable such as LD_PRELOAD would load code outside it.
+        let options = sandbox_options(&surroundings)?;
+        command = sandboxed(original, None, options.as_ref())?;
+        command.envs(UNATTENDED);
+        if let Some(options) = options {
+            // SAFETY: fcntl is async-signal-safe. The closure owns the file,
+            // which keeps the descriptor open until the child has it.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(options.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    } else {
+        command = sandboxed(original, None, None)?;
+        command.envs(UNATTENDED);
+        for (name, value) in surroundings.variables {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        if let Some(directory) = surroundings.directory {
+            ensure!(
+                Path::new(&directory).is_dir(),
+                "the working directory of this cell no longer exists: {}",
+                directory.display()
+            );
+            command.current_dir(directory);
+        }
+    }
+    Ok(command)
+}
+
+/// Pass the options through a file. Command lines are visible to every user
+/// of the machine, and variables can hold secrets.
+fn sandbox_options(surroundings: &Surroundings) -> Result<Option<File>> {
+    let mut options: Vec<&[u8]> = Vec::new();
+    if let Some(directory) = &surroundings.directory {
+        options.extend([b"--chdir".as_slice(), directory.as_bytes()]);
+    }
+    for (name, value) in &surroundings.variables {
+        match value {
+            Some(value) => {
+                options.extend([b"--setenv".as_slice(), name.as_bytes(), value.as_bytes()]);
+            }
+            None => options.extend([b"--unsetenv".as_slice(), name.as_bytes()]),
+        }
+    }
+    if options.is_empty() {
+        return Ok(None);
+    }
+    // SAFETY: the name is a C string. The new descriptor has no other owner.
+    let mut file = unsafe {
+        let fd = libc::memfd_create(c"irippybox-options".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("cannot pass sandbox options");
+        }
+        File::from_raw_fd(fd)
+    };
+    for option in options {
+        file.write_all(option)?;
+        file.write_all(&[0])?;
+    }
+    file.rewind()?;
+    Ok(Some(file))
 }
 
 pub fn worker(original: Command, info_fd: Option<RawFd>) -> Result<Command> {
-    command_with_info(original, info_fd)
+    sandboxed(original, info_fd, None)
 }
 
-fn command_with_info(mut original: Command, info_fd: Option<RawFd>) -> Result<Command> {
+fn sandboxed(
+    mut original: Command,
+    info_fd: Option<RawFd>,
+    options: Option<&File>,
+) -> Result<Command> {
     scope()?;
     let cpu = limit(LIMITS[1], 86400)?;
     let memory = limit(LIMITS[2], 1048576)?.map(|n| n * 1024 * 1024);
@@ -188,7 +289,12 @@ fn command_with_info(mut original: Command, info_fd: Option<RawFd>) -> Result<Co
         wrapper
             .arg("--ro-bind")
             .arg(cwd)
-            .args(["/workspace", "--chdir", "/workspace", "--"])
+            .args(["/workspace", "--chdir", "/workspace"]);
+        if let Some(options) = options {
+            wrapper.args(["--args", &options.as_raw_fd().to_string()]);
+        }
+        wrapper
+            .arg("--")
             .arg(original.get_program())
             .args(original.get_args());
         original = wrapper;

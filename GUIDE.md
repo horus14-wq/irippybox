@@ -48,7 +48,7 @@ irippybox inspect numbers
 irippybox stop
 ```
 
-Commands in the same working directory and named session share state. The default session is `default`. Use `--session NAME` or `IRIPPYBOX_SESSION` to choose another. Give concurrent agents separate names unless they intend to share state. The first `exec`, `run` or `bg` starts a local session. `irippybox sessions` lists live sessions in this directory for the current storage setting. `reset` clears Python state while retaining jobs. `stop` ends the session. Idle sessions expire after one hour when no work is active.
+Commands in the same working directory and named session share state. In a plain terminal the session is `default`. An agent connected over MCP gets [its own session](#individual-and-shared-sessions). Use `--session NAME` or `IRIPPYBOX_SESSION` to choose another. The first `exec`, `run` or `bg` starts a local session. `irippybox sessions` lists the sessions in this directory for the current storage setting, who uses each and what runs there. `reset` clears Python state while retaining jobs. `stop` ends the session. Idle sessions expire after one hour when no work is active.
 
 Cells support top-level `await`, and their final expression is displayed. For multiline input, pipe it to `irippybox exec -`. Add `--json` for machine-readable replies. Run `irippybox --help` for all commands.
 
@@ -78,13 +78,17 @@ Run setup from the executable you intend to keep. Preview the MCP entry and the 
 
 ```sh
 irippybox install
-irippybox --session work install --client codex
+irippybox install --client codex
 irippybox skill --client codex
-irippybox --session work install --client codex --apply
+irippybox install --client codex --apply
 irippybox skill --client codex --apply
 ```
 
-Restart or reload the client after applying a change. To undo it, run `irippybox --session work uninstall --client codex`, inspect the preview and repeat with `--apply`. Uninstall removes the matching managed entry. The executable, Python installation, unrelated settings and archived jobs stay in place. If the entry was edited manually or belongs to another binary or session, setup refuses the change.
+One entry serves every agent of that client. Each agent starts in its own session and can
+[move to a shared one](#individual-and-shared-sessions) at any time. If all of them should start
+together in one session, name it with `irippybox --session team install --client codex`.
+
+Restart or reload the client after applying a change. To undo it, run `irippybox uninstall --client codex`, inspect the preview and repeat with `--apply`. If you installed the entry with `--session NAME`, uninstall it with the same name. Uninstall removes the matching managed entry. The executable, Python installation, unrelated settings and archived jobs stay in place. If the entry was edited manually or belongs to another binary or session, setup refuses the change.
 
 To remove the skill, preview `irippybox skill --client codex --remove` and repeat it with
 `--apply`. Local edits are protected. Run `irippybox skill` without options to read the bundled instructions.
@@ -97,6 +101,14 @@ send messages or change your MCP configuration. Preview it separately and repeat
 ```sh
 irippybox skill --collaboration --client codex
 irippybox skill --collaboration --client codex --apply
+```
+
+An entry from an earlier setup can still put every agent in one session, such as `claude`.
+Replace it to give each agent its own:
+
+```sh
+irippybox --session claude uninstall --client claude --apply
+irippybox install --client claude --apply
 ```
 
 Setup records the resolved executable path, including a symlink's target. Keep the binary
@@ -170,7 +182,7 @@ irippybox result 1 --start 1 --end 2
 irippybox result 1 --tail 20 --stderr
 ```
 
-Use the ID returned by `bg`. Ranges are one-based and inclusive. Grep searches for a literal substring. Use `irippybox cancel ID` for an active job and `irippybox interrupt` for a running Python cell.
+Use the ID returned by `bg`. Ranges are one-based and inclusive. `--grep` searches for plain text, not a regular expression, and says so when nothing matches. `--stderr` alone shows the last 20 lines of stderr. Use `irippybox cancel ID` for an active job and `irippybox interrupt` for a running Python cell.
 
 `result ID --wait-ms N` returns as soon as the job ends, or returns its current status after
 at most 5,000 ms of waiting. A timeout leaves the job running. SDKs check a running summary's
@@ -193,13 +205,17 @@ cells save `job.id` and `job.run_id`, then use `jobs.for_run(job_id, run_id)` on
 For totals use `job.stdout_lines` and `job.stderr_lines` in a cell, or the corresponding fields
 in a JSON result. Counting lines in an output selection can undercount a long stream.
 
-Inside a Python cell, `sh(command)` runs a command and returns a job handle, while `bg(command)` starts one in the background. Commands accept shell strings or argument lists and run in the session's original directory. Handles provide `summary()`, `lines()`, `tail()`, `grep()`, `stdout`, `stderr`, `failures`, `errors`, `status` and `returncode`. Use `jobs()` to list jobs and `jobs[id]` to retrieve a handle. Check the exit code separately from a successful tool call. Failure and error selections use simple text matching.
+Inside a Python cell, `sh(command)` runs a command and returns a job handle, while `bg(command)` starts one in the background. Commands accept shell strings or argument lists. File names that are not valid UTF-8 work too. Commands run in the cell's current directory with its environment, so `os.chdir()` and changes to `os.environ` apply to later jobs. The `irippybox bg` command and verification recipes always use the project directory and the session's starting environment. Handles provide `summary()`, `lines()`, `tail()`, `grep()`, `stdout`, `stderr`, `failures`, `errors`, `status` and `returncode`. Use `jobs()` to list jobs and `jobs[id]` to retrieve a handle. Check the exit code separately from a successful tool call. Failure and error selections use simple text matching.
 
 ```sh
 irippybox exec 'log = sh(["seq", "40000"])'
 irippybox exec 'log.summary()'
 irippybox exec 'print(log.lines(39999, 40000))'
 ```
+
+**Background children.** A job runs until its command has ended and every process has closed the job's output. `sh("server &")` therefore waits for the server, and interrupting the cell ends both. Start servers with `bg("server")`. If a job ends while processes in its group still run with their output elsewhere, for example after `sh("server >server.log 2>&1 &")`, its summary says so. They keep running until you cancel that job, or until you stop the session. A session that ends because it was idle leaves them running.
+
+**No prompts.** Nobody can answer a prompt or close an editor in a job. Unless you set them yourself, jobs get `GIT_EDITOR`, `EDITOR` and `VISUAL` as `true`, `PAGER` and `GIT_PAGER` as `cat`, `GIT_TERMINAL_PROMPT=0` and `DEBIAN_FRONTEND=noninteractive`.
 
 For a session-only completion notice at the next MCP tool result, use `bg(command, notify=True)` in a Python cell. This does not send chat messages or wake an idle client.
 
@@ -259,40 +275,46 @@ allocator capacity, metadata and temporary buffers, and disk usage includes old 
 
 ## MCP server
 
-Start `irippybox mcp`, or run `irippybox` with no subcommand, as a stdio MCP server. Run `irippybox --session work config` to print the following configuration with the correct executable path. It leaves your client settings untouched.
+Start `irippybox mcp`, or run `irippybox` with no subcommand, as a stdio MCP server. Run `irippybox config` to print the following configuration with the correct executable path. It leaves your client settings untouched.
 
 ```json
 {
   "mcpServers": {
     "irippybox": {
       "command": "/absolute/path/to/irippybox",
-      "args": ["--session", "work", "mcp"]
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-Launch the MCP server from the intended working directory. CLI and MCP calls share a session when the user, working directory, storage setting, profile, limits and session name match. Use `execute` for Python, `inspect` for variables, `jobs` and `result` for logs, `verify` and `receipt` for checks, and `handoff` and `resume` for continuity. Use `cancel` on a job, `interrupt` on the active cell or `reset` on the interpreter.
+Launch the MCP server from the intended working directory. CLI and MCP calls share a session when the user, working directory, storage setting, profile, limits and session name match. Use `execute` for Python, `inspect` for variables, `jobs` and `result` for logs, `verify` and `receipt` for checks, and `handoff` and `resume` for continuity. Use `cancel` on a job, `interrupt` on the active cell or `reset` on the interpreter. Use `sessions` to [see and choose sessions](#individual-and-shared-sessions).
+
+**Replies.** Some clients show the model only `structuredContent` when a reply has it, and others show only text. Each reply is therefore complete either way. `execute`, `inspect`, `result` and `sessions` return their output as the first text item and have no `structuredContent`. A second text item in brackets gives what the next call needs, such as the exit code, `run_id`, `next_offset` or `error_code`. Programs find every field in `_meta["irippybox/details"]`. All other tools return `structuredContent`, which includes the `text`.
 
 The same stdio command accepts legacy MCP handshakes for `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`. Clients using `2026-07-28` can call `server/discover` or send requests directly with per-request metadata. Discovery and the tool list carry private, one-hour cache hints.
 
 * **Skills** are available through the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills). Modern clients can use `skills/list` and `skills/get` for the two manifests, including each file’s SHA-256 and byte count. All supported versions can use `resources/read` on `skill://irippybox/SKILL.md` or `skill://irippybox-mairc/SKILL.md`. The server reads only the embedded instructions. Discovery leaves the filesystem, Python and MAIRC alone.
 
-* **Tasks** require a private `IRIPPYBOX_STATE_DIR` and modern client opt-in. Use `run_task` with a shell command or `verify` with a recipe. Keep the opaque task ID to reconnect, inspect partial output with `tasks/get` or cancel with `tasks/cancel`. A completed task can contain a tool error. A task result is held for ten minutes after completion, even with a shorter job TTL, and counts against `IRIPPYBOX_MAX_TASKS` for that time. Call `release_task` with the task ID to give a finished result up early. Use `bg` for ordinary job handles.
-* **Events** support `events/list`, `events/poll` and `events/stream`. Subscribe to `job.started` or `job.finished` with an optional numeric `id`, `session.started`, `session.reset`, `artifact.created` or `file.changed` with a relative `path`. Files are sampled at poll time or by a live stream. Changes between samples can be missed. Save the cursor for reconnect. On `truncated`, refresh the current state. Each daemon keeps 1,024 events and 128 file observations.
+* **Tasks** require a private `IRIPPYBOX_STATE_DIR` and modern client opt-in. Use `run_task` with a shell command or `verify` with a recipe. Keep the opaque task ID to reconnect from any session, inspect partial output with `tasks/get` or cancel with `tasks/cancel`. A completed task can contain a tool error. A task result is held for ten minutes after completion, even with a shorter job TTL, and counts against `IRIPPYBOX_MAX_TASKS` for that time. Call `release_task` with the task ID to give a finished result up early. Use `bg` for ordinary job handles.
+* **Events** support `events/list`, `events/poll` and `events/stream`. Subscribe to `job.started` or `job.finished` with an optional numeric `id`, `session.started`, `session.reset`, `artifact.created` or `file.changed` with a relative `path`. Add `session` to follow a session other than the current one. A stream stays with its session when you move. Files are sampled at poll time or by a live stream. Changes between samples can be missed. Save the cursor for reconnect. On `truncated`, refresh the current state. Each daemon keeps 1,024 events and 128 file observations.
 * **Private completions** work with legacy clients too. Call `result(id=7, watch=true)` to register or `watch=false` to revoke. Only that MCP connection gets the completion on a `jobs` call or another explicit watch request. A finished job can be registered immediately. The connection remembers the last 128 delivered run IDs. Disconnect clears the watch. Reattach explicitly and deduplicate using `eventId`. The job itself remains visible to others sharing the session.
 * **Dashboard** opens a local MCP App in compatible hosts. Inspect jobs, search and page through logs, and preview variables. Convert tables to lists of dictionaries or equal-width lists for a preview of up to 20 rows and 12 columns. The app charts numeric data. Text tools work without an App host.
 * **Approvals** apply to the MCP `verify` tool when `IRIPPYBOX_VERIFY_APPROVAL=1`. A modern host must support form elicitation. The prompt binds one recipe digest to this connection for five minutes. For selected recipes, `IRIPPYBOX_VERIFY_RULES=lint,unit` lets the user choose to remember that digest until disconnect or `revoke_verification(name="lint")`. Direct Python, shell and CLI execution remain available to trusted users. Use OS controls for containment.
 
 For `result`, use `grep`, `tail` or an inclusive line range with either endpoint optional. MCP excerpts contain numbered text once. CLI JSON and SDK responses also include `lines`. For live bytes use `irippybox --json result 7 --offset 0 --limit 4096` or `job.read(0, limit=4096)`. Decode `data_base64` for exact bytes and check for gaps before advancing the cursor.
 
-Cells from a single MCP connection run in request order. An overlapping Python request from another client can return a busy error. Interrupts and job queries work independently of the cell queue. The [agent skill](skills/irippybox/SKILL.md) gives clients a short guide to effective use.
+Cells from a single MCP connection run in request order within a session. Cells for different sessions run at the same time. An overlapping Python request from another client returns a busy error that names whose cell is running. Interrupts and job queries work independently of the cell queue. The [agent skill](skills/irippybox/SKILL.md) gives clients a short guide to effective use.
 
 ### Cancelling a cell
 
 An SDK timeout, a CLI disconnect such as Ctrl-C, or MCP `notifications/cancelled` abandons that client's request. A cell cancelled in the queue or while Python starts skips execution. For a running cell the supervisor interrupts Python and its foreground shell job. Background jobs continue. An ordinary interrupt keeps the interpreter and connected MCP helpers available. A helper call already sent can still finish and have side effects.
 
-For a manual interrupt or an abandoned running cell, Python receives one `SIGINT`. If it stays blocked for 250 ms, the supervisor can send `SIGURG` once to wake it without a second interrupt. The worker reserves `SIGURG` for this purpose. If your code needs its own `SIGURG` handler, install it in a separate setup cell. The supervisor skips the wakeup when it sees a custom handler at the start of a cell.
+For a manual interrupt or an abandoned running cell, Python receives one `SIGINT`. If it stays blocked for 250 ms, the supervisor can send `SIGURG` once to wake it without a second interrupt. The worker reserves `SIGURG` for this purpose. If your code needs its own `SIGURG` handler, install it in a separate setup cell. The supervisor skips the wakeup when it sees a custom handler at the start of a cell. The same holds for signal 42, which replaces `SIGINT` while `os.system()` waits, because Python ignores `SIGINT` then.
+
+Processes that the cell started with `subprocess` or `os.system()` get `SIGINT` as well, then `SIGTERM` after 250 ms and `SIGKILL` after another 500 ms. Processes from earlier cells keep running, and so do those in a process group or session of their own, for example with `start_new_session=True`.
+
+While a cell awaits, an interrupt cancels it like an asyncio task, so its cleanup can still await. Python code that is running gets `KeyboardInterrupt` directly.
 
 If an abandoned cell ignores the interrupt for about one second, the supervisor terminates the worker group. **This discards live Python variables and outgoing helper connections.** The next cell starts a fresh worker. A deliberate session-wide `irippybox interrupt` leaves the client connected and never triggers this forced stop on its own. For a particular shell job use `irippybox cancel ID`.
 
@@ -485,6 +507,15 @@ result = await mcp.example.search(query="hello")
 
 Replace the server and tool names with ones supplied by your server. Configuration is read lazily. Searching the catalogue starts all configured servers. Direct calls start only the requested server. Connections use newline-delimited stdio and are reused. Calls to different servers can run concurrently. The helper returns the MCP `tools/call` result, including any `isError` field. It does not discover configuration from the repository or support HTTP transports.
 
+A call may take 30 seconds. Set `"timeout_seconds": 300` beside `command` to change that for one server, or give the calls in a block their own limit:
+
+```python
+with mcp.timeout(300):
+    result = await mcp.example.build(target="all")
+```
+
+When the time is up you get a `TimeoutError`. The server is asked to cancel the call and keeps running with its state. If it no longer answers, `mcp.refresh()` starts it anew. Arguments that JSON cannot express are refused before anything is sent. Each server runs in a process group of its own, which ends as a whole, including the programs behind a wrapper such as `npx`. Lines on a server's stdout that are no messages, such as a startup banner, are skipped. If the server then fails, the error quotes them.
+
 Each downstream connection negotiates independently. For instance, a legacy host can use modern mairc tools through irippybox. The helper probes `server/discover` before falling back to legacy initialization where appropriate. It never retries a submitted tool call to negotiate protocol support. Startup or transport failures can include the last 2 KiB of helper stderr. Check this output for sensitive data before sharing it.
 
 ```python
@@ -595,7 +626,42 @@ With `IRIPPYBOX_STATE_DIR` set, a pending report and its grant survive a restart
 
 ### Individual and shared sessions
 
-Keep personal work in an individual session and use a second name for collaboration. Everyone joining the same session can execute code and inspect its data. For a smaller handoff between two live sessions on one host, the owner can grant a reader a temporary receipt summary.
+Every agent connected over MCP starts in its own session. Agents can also share sessions, use several and move between them as the work changes. Ask an agent in plain words, for instance "join the irippybox session parser-bug", or let agents arrange it among themselves.
+
+| Goal | Agent over MCP | Terminal |
+|---|---|---|
+| See the sessions, who uses each and what runs there | `sessions()` | `irippybox sessions` |
+| Move to a shared session, which starts if it is new | `sessions(use="parser-bug")` | `export IRIPPYBOX_SESSION=parser-bug` |
+| See the sessions of all folders | | `irippybox sessions --all` |
+| Return to your own | `sessions(use="own")` | `unset IRIPPYBOX_SESSION` |
+| Use another session once | Add `session="parser-bug"` to any other tool | `irippybox --session parser-bug jobs` |
+| Start an agent in a shared session | | `IRIPPYBOX_SESSION=parser-bug claude` |
+
+A group of agents can therefore look like this:
+
+```text
+claude-50d3a1f7 (your own, current): used by you (just now)
+claude-e80b6c24: used by claude-e80b6c24 (4 min ago); 1 running job
+parser-bug: used by you (2 min ago), codex-9f31b0aa (just now); running a cell for codex-9f31b0aa
+```
+
+**Names.** An own session is named after the agent program and its conversation. With Claude Code, Gemini CLI and Grok an agent that restarts in the same conversation finds its session again, and `irippybox` in its shell uses the same one. Other programs give no conversation ID, so there the name lasts as long as the program runs. A new conversation gets a new session. In a shell, `--session own` means the agent's own session.
+
+**Working together.** Everyone in a session can run code there and read its data, and it runs one cell at a time. The first reply after someone joins says who shares the session. `reset` refuses while another agent has run Python there since the last reset, and `interrupt` refuses to stop another agent's cell. Both name that agent, and `force=true` overrides them. After a reset the others learn who cleared their variables. The terminal commands act at once.
+
+**After an update.** A running MCP server and a running session keep the build that they started with. Reconnect irippybox in each client to get the new one. `irippybox --version` ends with a build ID, such as `(build 8e34f61a)`, which is the start of the program file's SHA-256 checksum. `irippybox sessions` points out each session that runs another build. Save what you need from such a session and run `irippybox --session NAME stop`. Its next cell or job starts it with the new build.
+
+**What a session keeps.** The first command or tool call starts the session, which keeps the environment and the Python interpreter of that moment. A `PATH`, token or virtual environment that you set later does not reach it. Change `os.environ` in a cell, or stop the session so that the next call starts it anew. If `IRIPPYBOX_PYTHON` names another interpreter than the session runs, cells are refused with `python_differs`. A session ends after an hour without use, running jobs and connected clients. The next reply then says that your variables are gone.
+
+**Commands inside a session.** `irippybox` in a cell or job uses the session around it, unless you pass `--session`. The variable `IRIPPYBOX_INSIDE` tells it which one that is. In a shared session `--session own` is refused there, because any agent could have started the command.
+
+**Moved and deleted folders.** A session belongs to the folder it started in. `irippybox sessions --all` lists the running sessions of every folder with an ID for each folder. If you rename or delete a folder, end its sessions with `irippybox stop --session NAME --folder FOLDER`, where `FOLDER` is the old path or that ID. If a new folder takes the place of the old one, cells and jobs are refused with `folder_replaced` until you stop the old session.
+
+**Services and login sessions.** A session belongs to the systemd scope or service of the command that started it. Stopping that unit ends the session with its jobs. To keep it independent, start it in a scope of its own with `systemd-run --user --scope irippybox --session NAME exec 1`.
+
+**Limits to know.** Subagents, and any chats that a program serves through one connection, use the same own session. Give each a `session` name to pass on every call. Some programs do not pass `IRIPPYBOX_SESSION` on to MCP servers, so ask the agent to move instead. Names separate work. They do not protect it from other processes of the same user.
+
+For a smaller handoff between two live sessions on one host, the owner can grant a reader a temporary receipt summary.
 
 ```sh
 irippybox --session reviewer exec '1'
@@ -628,13 +694,19 @@ The selected profile and limits distinguish sessions and archives. `install` and
 
 Abstract sockets are scoped by user ID, working directory, storage setting and session name. Both peers verify the user ID. Another local user could occupy the socket name first and prevent a session from starting. The client checks the peer before sending code. Other processes running as the same user are trusted. Cancellation targets the job process group. A descendant that leaves that group may survive.
 
+If the supervisor itself is killed, for example with `kill -9` or because memory ran out, the kernel ends Python and the main process of each job. Their own children go on without a parent. After a restart with disk storage such a job counts as `interrupted`, although parts of it may still run. Look for them with `ps` and end them yourself.
+
 The stream flags `stdout_truncated` and `stderr_truncated` describe the capture as a whole. Check `selection_truncated` for a particular query. A short tail or range can be complete even when a search of the entire stream would miss data. If saving jobs fails, the supervisor reports the error and retries storage on the next job operation. It can accept jobs again once saving succeeds.
 
-Job storage retains a 1 MiB prefix and a 64 KiB suffix per output stream, with at most 16 active jobs per session. A session retains up to 128 jobs and, beside them, up to 128 held tasks. Output becomes available as the pipes are read. `tail` reads the retained suffix. `grep`, `failures` and `errors` search both retained regions. The discarded middle cannot be retrieved or searched. Truncation is reported. Selections are capped at 64 KiB and 1,000 lines. Python cell output is also capped. MCP client requests have bounded messages and a 30-second request timeout.
+Job storage retains a 1 MiB prefix and a 64 KiB suffix per output stream, with at most 16 active jobs per session. A session retains up to 128 jobs and, beside them, up to 128 held tasks. Output becomes available as the pipes are read. `tail` reads the retained suffix. `grep`, `failures` and `errors` search both retained regions. The discarded middle cannot be retrieved or searched. Truncation is reported. Selections are capped at 64 KiB and 1,000 lines. A Python cell shows the first 16,000 and the last 8,000 characters that it printed and states how much is missing between them. MCP client requests have bounded messages and a 30-second request timeout, which you can change.
 
-Use `job.json_lines()` or `job.diagnostics()` for bounded structured excerpts with line references. Check parser status and exit code separately. To keep a short in-memory record of future cells, call `history.enable()`. `history.recent()` shows metadata. `history.source(cell_id)` explicitly retrieves retained source. Disable recording with `history.disable()` and remove stored entries with `history.clear()`. Other users of a shared interpreter can read that history.
+Use `job.json_lines()` or `job.diagnostics()` for bounded structured excerpts with line references. Check parser status and exit code separately. To keep a short in-memory record of future cells, call `history.enable()`. `history.recent()` shows metadata. `history.source(cell_id)` explicitly retrieves retained source. Disable recording with `history.disable()` and remove stored entries with `history.clear()`. Other users of a shared interpreter can read that history. While a cell is in the history with its source, tracebacks of functions defined in it show their lines in later cells too.
 
-Python captures normal writes to `sys.stdout` and `sys.stderr`. Native file descriptor writes bypass that capture; the last 2 KiB of them is reported only if the worker dies. Use the shell helpers to retain process output. They must run on the cell thread.
+A reply contains what the cell wrote to `sys.stdout` and `sys.stderr`. What subprocesses and native code wrote to the same descriptors follows under `[Output of subprocesses and native code]`, up to 24 KiB per cell. Use the shell helpers to retain more. They must run on the cell thread. Output that background threads print between two cells comes first in the next reply, up to 6,000 characters. Such a thread writes into the reply of whichever cell runs at that time. If Python ends during a cell, the error tells how, for example with the signal or exit code, and quotes the last 2 KiB of native output.
+
+asyncio tasks advance only while a cell awaits something. `asyncio.create_task()` needs a running loop, so call it in a cell with top-level `await`, such as `task = asyncio.create_task(work()); await asyncio.sleep(0)`. Await the task in a later cell to finish it. For work that must go on between cells use a thread or a job.
+
+`multiprocessing` on Python 3.14 starts workers that import the main module anew, and they cannot find a function defined in a cell. The pool then waits forever. Use `multiprocessing.get_context("fork").Pool(2)`, or put the function in a module and import it. A child made with `os.fork()` ends together with the cell and cannot use the shell helpers.
 
 Run `scripts/check.sh` to check formatting, run Clippy and the Rust tests, build the release binary and exercise it locally. On an rch-equipped host, `scripts/check.sh --remote` offloads the Rust checks and release build, then tests the retrieved executable locally. To test an existing debug build, run the following commands.
 

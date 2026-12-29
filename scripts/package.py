@@ -142,6 +142,7 @@ def package(binary, output, target, meta=None, *, rust_docs=None):
         ("README.md", (ROOT / "README.md").read_bytes(), 0o644),
         ("GUIDE.md", (ROOT / "GUIDE.md").read_bytes(), 0o644),
         ("COOLIDEAS.md", (ROOT / "COOLIDEAS.md").read_bytes(), 0o644),
+        ("SECURITY.md", (ROOT / "SECURITY.md").read_bytes(), 0o644),
         ("LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644),
         ("THIRD_PARTY_NOTICES.md", (ROOT / "THIRD_PARTY_NOTICES.md").read_bytes(), 0o644),
         ("Cargo.lock", lock_bytes, 0o644),

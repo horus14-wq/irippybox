@@ -1,5 +1,5 @@
 //! 2026-07-28 Tasks. Handles are allocated and committed by the supervisor.
-use super::{CLIENT_CAPS, Dispatch, Protocol, error_response, tool_response};
+use super::{CLIENT_CAPS, Dispatch, Protocol, Shape, error_response, tool_response};
 use serde_json::{Value, json};
 
 const TASKS: &str = "io.modelcontextprotocol/tasks";
@@ -87,7 +87,19 @@ fn missing_capability(id: Value) -> Value {
     }})
 }
 
-pub(super) fn handle(id: Value, method: &str, params: &Value, dispatch: &Dispatch) -> Value {
+/// A task ID names its session, so it stays valid after the connection moves
+/// to another one. An ID without a session belongs to the current one.
+fn locate<'a>(task_id: &'a str, current: &'a str) -> (&'a str, &'a str) {
+    task_id.split_once('/').unwrap_or((current, task_id))
+}
+
+pub(super) fn handle(
+    id: Value,
+    method: &str,
+    params: &Value,
+    session: &str,
+    dispatch: &Dispatch,
+) -> Value {
     if !enabled(params) {
         return missing_capability(id);
     }
@@ -100,16 +112,16 @@ pub(super) fn handle(id: Value, method: &str, params: &Value, dispatch: &Dispatc
         }
         return start(
             id,
-            json!({"op":"run","command":args["command"],"background":true}),
+            json!({"op":"run","session":session,"command":args["command"],"background":true}),
             dispatch,
         );
     }
-    let task_id = &params["taskId"];
-    if task_id.as_str().is_none_or(str::is_empty)
-        || (method == "tasks/update" && !params["inputResponses"].is_object())
-    {
+    let Some(task_id) = params["taskId"].as_str().filter(|task| {
+        !task.is_empty() && (method != "tasks/update" || params["inputResponses"].is_object())
+    }) else {
         return error_response(id, -32602, "Invalid task parameters", None);
-    }
+    };
+    let (session, handle) = locate(task_id, session);
     // Shell commands never request interactive input. The extension asks us
     // to acknowledge and ignore responses for non-outstanding keys.
     let op = if method == "tasks/cancel" {
@@ -117,7 +129,7 @@ pub(super) fn handle(id: Value, method: &str, params: &Value, dispatch: &Dispatc
     } else {
         "task_get"
     };
-    let job = dispatch(json!({"op":op,"task_id":task_id}), None);
+    let job = dispatch(json!({"op":op,"session":session,"task_id":handle}), None);
     if job["ok"] != true {
         return error_response(
             id,
@@ -127,7 +139,7 @@ pub(super) fn handle(id: Value, method: &str, params: &Value, dispatch: &Dispatc
         );
     }
     if method == "tasks/get" {
-        response(id, job, false)
+        response(id, job, session, false)
     } else {
         Protocol::Modern.response(id, json!({}), false)
     }
@@ -135,30 +147,33 @@ pub(super) fn handle(id: Value, method: &str, params: &Value, dispatch: &Dispatc
 
 /// The Tasks extension has no request for giving a result up early, so this
 /// is a tool. The handle proves ownership, as it does for `tasks/get`.
-pub(super) fn release(id: Value, params: &Value, dispatch: &Dispatch) -> Value {
+pub(super) fn release(id: Value, params: &Value, session: &str, dispatch: &Dispatch) -> Value {
     if !enabled(params) {
         return missing_capability(id);
     }
     let args = &params["arguments"];
-    if !args.as_object().is_some_and(|a| a.len() == 1)
-        || args["taskId"].as_str().is_none_or(str::is_empty)
-    {
+    let Some(task_id) = args["taskId"]
+        .as_str()
+        .filter(|task| !task.is_empty() && args.as_object().is_some_and(|a| a.len() == 1))
+    else {
         return error_response(id, -32602, "Expected one nonempty taskId", None);
-    }
-    let reply = dispatch(json!({"op":"task_release","task_id":args["taskId"]}), None);
-    tool_response(id, reply, Protocol::Modern)
+    };
+    let (session, handle) = locate(task_id, session);
+    let call = json!({"op":"task_release","session":session,"task_id":handle});
+    tool_response(id, dispatch(call, None), Protocol::Modern, Shape::Fields)
 }
 
 pub(super) fn start(id: Value, mut call: Value, dispatch: &Dispatch) -> Value {
     call["task"] = json!(true);
+    let session = call["session"].as_str().unwrap_or_default().to_owned();
     let job = dispatch(call, None);
     if job["ok"] != true {
-        return tool_response(id, job, Protocol::Modern);
+        return tool_response(id, job, Protocol::Modern, Shape::Fields);
     }
-    response(id, job, true)
+    response(id, job, &session, true)
 }
 
-fn response(id: Value, mut job: Value, creating: bool) -> Value {
+fn response(id: Value, mut job: Value, session: &str, creating: bool) -> Value {
     let invalid = || error_response(id.clone(), -32603, "Invalid task state", None);
     let (Some(created), Some(updated), Some(handle)) = (
         job["created_at"].as_u64(),
@@ -182,7 +197,7 @@ fn response(id: Value, mut job: Value, creating: bool) -> Value {
         .filter(|_| status != "working")
         .map(|ttl| updated.saturating_sub(created).saturating_add(ttl));
     let mut task = json!({
-        "taskId":handle,"status":status,"createdAt":created_at,"lastUpdatedAt":updated_at,
+        "taskId":format!("{session}/{handle}"),"status":status,"createdAt":created_at,"lastUpdatedAt":updated_at,
         "ttlMs":ttl,"pollIntervalMs":1000,
         "statusMessage":job["text"],"_meta":{"irippybox/jobId":job["id"]}
     });
@@ -211,7 +226,7 @@ fn response(id: Value, mut job: Value, creating: bool) -> Value {
             task["statusMessage"] = json!(summary);
             job["text"] = json!(summary);
         }
-        let mut nested = tool_response(Value::Null, job, Protocol::Modern);
+        let mut nested = tool_response(Value::Null, job, Protocol::Modern, Shape::Fields);
         nested["result"]["isError"] = json!(failed);
         task["result"] = nested["result"].take();
     }

@@ -1,19 +1,19 @@
 //! One ordered Python interpreter per session. The control socket is separate
 //! from all three standard streams, including output from native extensions.
 use crate::jobs::Jobs;
+use crate::process::{self, Handle, Pid};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 const WORKER: &str = concat!(
@@ -28,6 +28,10 @@ const WORKER: &str = concat!(
 );
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
 const STDERR_TAIL: usize = 2048;
+const NATIVE_HEAD: usize = 16 * 1024;
+const NATIVE_TAIL: usize = 8 * 1024;
+/// A real-time signal that python/worker.py answers with an interrupt.
+const DEFERRED_INTERRUPT: libc::c_int = 42;
 
 pub fn read_frame(reader: &mut impl BufRead) -> Result<Value> {
     let mut bytes = Vec::new();
@@ -65,21 +69,103 @@ pub fn python() -> Result<Command> {
     Ok(Command::new(interpreter))
 }
 
-/// Keep the end of the worker's native stderr. It is the only explanation
-/// available when the interpreter cannot start or dies.
-fn collect_stderr(mut pipe: ChildStderr, tail: &Mutex<VecDeque<u8>>) {
-    let mut buf = [0; 4096];
-    loop {
-        match pipe.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let mut tail = tail.lock().unwrap();
-                tail.extend(&buf[..n]);
-                let excess = tail.len().saturating_sub(STDERR_TAIL);
-                tail.drain(..excess);
+/// What subprocesses and native code write to the worker's own stdout and
+/// stderr. Python's print does not pass through here. The end of it is also
+/// the only explanation available when the interpreter cannot start or dies.
+struct NativeOutput {
+    pipe: ChildStderr,
+    closed: bool,
+    /// Output since the last cell reply: its start, its end and its length.
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    bytes: usize,
+    last: VecDeque<u8>,
+}
+
+fn keep_end(buffer: &mut VecDeque<u8>, bytes: &[u8], limit: usize) {
+    buffer.extend(bytes);
+    let excess = buffer.len().saturating_sub(limit);
+    buffer.drain(..excess);
+}
+
+impl NativeOutput {
+    /// The pipe must not block, since this reads whatever it holds now.
+    fn new(pipe: ChildStderr) -> std::io::Result<Self> {
+        // SAFETY: the pipe is open, and only its status flags change.
+        if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            pipe,
+            closed: false,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            bytes: 0,
+            last: VecDeque::new(),
+        })
+    }
+
+    fn drain(&mut self) {
+        let mut buffer = [0; 16 * 1024];
+        // A process that never stops writing must not hold up a cell's reply.
+        for _ in 0..64 {
+            match self.pipe.read(&mut buffer) {
+                Ok(0) => self.closed = true,
+                Ok(n) => {
+                    self.feed(&buffer[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => self.closed = true,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            return;
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        self.bytes += bytes.len();
+        keep_end(&mut self.last, bytes, STDERR_TAIL);
+        let start = bytes.len().min(NATIVE_HEAD - self.head.len());
+        self.head.extend(&bytes[..start]);
+        keep_end(&mut self.tail, &bytes[start..], NATIVE_TAIL);
+    }
+
+    /// Hand over the output since the last call, and whether some is missing.
+    fn take(&mut self) -> Option<(String, bool)> {
+        if self.bytes == 0 {
+            return None;
+        }
+        let missing = self.bytes - self.head.len() - self.tail.len();
+        let mut bytes = std::mem::take(&mut self.head);
+        if missing > 0 {
+            bytes.extend(format!("\n[{missing} bytes left out]\n").as_bytes());
+        }
+        bytes.extend(std::mem::take(&mut self.tail));
+        self.bytes = 0;
+        let text = String::from_utf8_lossy(&bytes).trim_end().to_owned();
+        Some((text, missing > 0))
+    }
+}
+
+/// Empty the pipe as it fills, so that no writer has to wait for a cell.
+fn collect_output(output: &Mutex<NativeOutput>) {
+    let mut poll = libc::pollfd {
+        fd: output.lock().unwrap().pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: poll is valid, and `output` keeps the descriptor open.
+        if unsafe { libc::poll(&raw mut poll, 1, -1) } < 0
+            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
+            return;
+        }
+        let mut output = output.lock().unwrap();
+        output.drain();
+        if output.closed {
+            return;
         }
     }
 }
@@ -88,10 +174,17 @@ struct Worker {
     child: Child,
     io: BufReader<UnixStream>,
     reaped: bool,
-    stderr: Arc<Mutex<VecDeque<u8>>>,
-    stderr_closed: mpsc::Receiver<()>,
-    stderr_reader: Option<JoinHandle<()>>,
-    signal_fd: Option<OwnedFd>,
+    output: Arc<Mutex<NativeOutput>>,
+    output_closed: mpsc::Receiver<()>,
+    /// The started program: Python, or the sandbox around it.
+    exit: Handle,
+    python: Arc<Python>,
+}
+
+/// The interpreter itself, which also leads the process group of its cells.
+struct Python {
+    pid: Pid,
+    handle: Handle,
 }
 
 impl Worker {
@@ -111,12 +204,17 @@ impl Worker {
             .env("IRIPPYBOX_FD", fd.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
         // SAFETY: guest lives through spawn. Only the forked child changes
-        // this descriptor's flags, using async-signal-safe kernel operations.
+        // its descriptors, using async-signal-safe kernel operations.
         unsafe {
             cmd.pre_exec(move || {
+                // MCP servers get process groups of their own. The session
+                // still tells that they belong to this worker. One pipe for
+                // both streams keeps the order of what programs write.
+                if libc::setsid() < 0 || libc::dup2(2, 1) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -130,9 +228,10 @@ impl Worker {
         }
         let mut child =
             crate::spawn_child(cmd).context("cannot start Python, check IRIPPYBOX_PYTHON")?;
-        let signal_fd = if let Some((reader, writer)) = info {
-            drop(writer);
-            let info = (|| -> Result<OwnedFd> {
+        let started = child.id() as Pid;
+        let identity = (|| -> Result<Pid> {
+            if let Some((reader, writer)) = info {
+                drop(writer);
                 reader.set_read_timeout(Some(Duration::from_secs(5)))?;
                 let mut bytes = Vec::new();
                 BufReader::new(reader)
@@ -140,72 +239,109 @@ impl Worker {
                     .read_until(b'}', &mut bytes)?;
                 let metadata: Value =
                     serde_json::from_slice(&bytes).context("read restricted worker identity")?;
-                let pid = metadata["child-pid"]
+                metadata["child-pid"]
                     .as_i64()
-                    .filter(|pid| *pid > 0 && *pid <= i32::MAX as i64)
-                    .context("invalid restricted worker identity")?;
-                // SAFETY: pidfd_open takes a PID and flags only; a successful return is a new owned fd.
-                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-                if fd < 0 {
-                    return Err(std::io::Error::last_os_error())
-                        .context("restricted mode requires pidfd support");
-                }
-                Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
-            })();
-            match info {
-                Ok(fd) => Some(fd),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error);
-                }
+                    .and_then(|pid| Pid::try_from(pid).ok())
+                    .filter(|pid| *pid > 0)
+                    .context("invalid restricted worker identity")
+            } else {
+                Ok(started)
             }
-        } else {
-            None
+        })();
+        let parts = identity.and_then(|pid| {
+            let open = |pid| Handle::of(pid).context("cannot watch Python, pidfd support needed");
+            let python = Python {
+                pid,
+                handle: open(pid)?,
+            };
+            let output = NativeOutput::new(child.stderr.take().unwrap())?;
+            Ok((python, open(started)?, output))
+        });
+        let (python, exit, output) = match parts {
+            Ok(parts) => parts,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
         };
-        let pipe = child.stderr.take().unwrap();
-        let stderr = Arc::new(Mutex::new(VecDeque::new()));
-        let (closed, stderr_closed) = mpsc::channel();
-        let tail = Arc::clone(&stderr);
+        let output = Arc::new(Mutex::new(output));
+        let (closed, output_closed) = mpsc::channel();
+        let shared = Arc::clone(&output);
         // The reader ends when every holder of the pipe has exited.
-        let stderr_reader = std::thread::spawn(move || {
-            collect_stderr(pipe, &tail);
+        std::thread::spawn(move || {
+            collect_output(&shared);
             drop(closed);
         });
         Ok(Self {
             child,
             io: BufReader::new(server),
             reaped: false,
-            stderr,
-            stderr_closed,
-            stderr_reader: Some(stderr_reader),
-            signal_fd,
+            output,
+            output_closed,
+            exit,
+            python: Arc::new(python),
         })
     }
 
-    /// Kill the worker's process group and reap the worker, once. A second
-    /// signal could reach an unrelated group that reused the ID.
+    /// Kill everything in the worker's session and reap the worker, once. A
+    /// second signal could reach unrelated processes that reused the ID.
     fn kill(&mut self) {
-        if !self.reaped {
-            signal_group(self.child.id(), libc::SIGKILL);
-            let _ = self.child.wait();
-            self.reaped = true;
+        if self.reaped {
+            return;
         }
+        let session = self.child.id() as Pid;
+        signal_group(self.child.id(), libc::SIGKILL);
+        // Groups of their own, such as MCP servers, can fork until they end.
+        for _ in 0..10 {
+            let mut left = process::in_session(session);
+            left.retain(|process| process.pid != session);
+            if left.is_empty() {
+                break;
+            }
+            for handle in left.into_iter().filter_map(Handle::open) {
+                handle.signal(libc::SIGKILL);
+                handle.wait(Some(Duration::from_millis(50)));
+            }
+        }
+        let _ = self.child.wait();
+        self.reaped = true;
     }
 
-    /// Stop a worker whose exchange failed and return the end of its stderr.
+    /// Say how Python ended if it did so by itself.
+    fn cause(&self) -> Option<String> {
+        // The connection closes shortly before the process has ended.
+        self.exit.wait(Some(Duration::from_millis(200)));
+        let status = process::exit_status(self.child.id() as Pid, false).ok()??;
+        // The sandbox passes a signal on as an exit code.
+        let status = match status {
+            129.. if crate::profile::name() == "restricted" => 128 - status,
+            status => status,
+        };
+        Some(match -status {
+            libc::SIGKILL => {
+                "Python was killed (SIGKILL), possibly because memory ran out".to_owned()
+            }
+            libc::SIGSEGV => "Python crashed (SIGSEGV)".to_owned(),
+            libc::SIGBUS => "Python crashed (SIGBUS)".to_owned(),
+            libc::SIGILL => "Python crashed (SIGILL)".to_owned(),
+            libc::SIGFPE => "Python crashed (SIGFPE)".to_owned(),
+            libc::SIGABRT => "Python aborted (SIGABRT)".to_owned(),
+            libc::SIGTERM => "Python was ended (SIGTERM)".to_owned(),
+            libc::SIGXCPU => "Python used up its CPU time (SIGXCPU)".to_owned(),
+            signal @ 1.. => format!("Python was ended by signal {signal}"),
+            _ => format!("Python exited with code {status}"),
+        })
+    }
+
+    /// Stop a worker whose exchange failed and return the end of its output.
     fn post_mortem(&mut self) -> String {
         self.kill();
-        // A descendant outside the process group can hold the pipe open, so
-        // wait for the reader only briefly and leave it detached if it is busy.
-        let closed = self.stderr_closed.recv_timeout(Duration::from_millis(200));
-        if closed == Err(mpsc::RecvTimeoutError::Disconnected)
-            && let Some(reader) = self.stderr_reader.take()
-        {
-            let _ = reader.join();
-        }
-        let tail = self.stderr.lock().unwrap();
-        let bytes: Vec<u8> = tail.iter().copied().collect();
+        // A descendant in another session can hold the pipe open, so wait for
+        // the reader only briefly and leave it alone if it is busy.
+        let _ = self.output_closed.recv_timeout(Duration::from_millis(200));
+        let output = self.output.lock().unwrap();
+        let bytes: Vec<u8> = output.last.iter().copied().collect();
         let text = String::from_utf8_lossy(&bytes);
         // A full buffer starts mid-line. Drop that fragment.
         let lines = match text.split_once('\n') {
@@ -260,8 +396,11 @@ impl Drop for Worker {
 
 struct Execution {
     pid: u32,
-    signal_fd: Option<RawFd>,
+    python: Arc<Python>,
+    /// Start of the cell on the clock of `Process::started`.
+    since: u64,
     completion: Arc<UnixStream>,
+    agent: Option<String>,
     armed: bool,
     can_wake: bool,
 }
@@ -273,9 +412,35 @@ pub struct Kernel {
     executing: Mutex<Option<Execution>>,
     // Reset only by the owner of the worker slot before publishing its PID.
     interrupted: AtomicBool,
+    closed: AtomicBool,
 }
 
 impl Kernel {
+    /// End Python and the processes of its cells for good. This returns when
+    /// they are gone.
+    pub fn shutdown(&self, jobs: &Jobs) {
+        self.closed.store(true, Ordering::Release);
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.interrupt(true, jobs);
+            match self.worker.try_lock() {
+                Ok(mut worker) => {
+                    worker.take();
+                    return;
+                }
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    error.into_inner().take();
+                    return;
+                }
+                // The thread of the ended cell still has the worker.
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+        }
+    }
+
     // Check for cancellation and enable signals under the same lock. An
     // interrupt either prevents dispatch or reaches the installed handler.
     fn arm(&self, client: &UnixStream, can_wake: bool) -> Result<bool> {
@@ -297,12 +462,17 @@ impl Kernel {
         workspace: &Workspace,
     ) -> Result<Value> {
         let mut slot = self.worker.try_lock().map_err(|_| {
+            let owner = self.running().flatten();
             crate::session::refuse(
                 "busy",
-                "Python is busy in another client. Interrupt it or choose another session",
+                format!(
+                    "Python in this session is busy with a cell from {}. Wait for it, interrupt it or choose another session",
+                    owner.as_deref().unwrap_or("another client")
+                ),
             )
         })?;
         ensure!(!disconnected(client)?, "client disconnected");
+        ensure!(!self.closed.load(Ordering::Acquire), "session is stopping");
         if req["op"] == "reset" {
             slot.take();
             return Ok(json!({"ok":true,"text":"Python reset. Shell jobs and results retained."}));
@@ -315,52 +485,104 @@ impl Kernel {
         let wake = Arc::new(wake);
         let control = worker.io.get_ref().try_clone()?;
         self.interrupted.store(false, Ordering::Release);
+        let (wake_ref, control_ref) = (&*wake, &control);
+        let mut forced = false;
         let response = std::thread::scope(|scope| {
             // Only the owner of this worker slot may watch this socket. Join
             // the watcher before a subsequent cell can acquire the worker.
             *self.executing.lock().unwrap() = Some(Execution {
                 pid: worker.child.id(),
-                signal_fd: worker.signal_fd.as_ref().map(AsRawFd::as_raw_fd),
+                python: Arc::clone(&worker.python),
+                since: process::now(),
                 completion: Arc::clone(&wake),
+                agent: req["agent"].as_str().map(str::to_owned),
                 armed: false,
                 can_wake: false,
             });
-            let watcher = scope.spawn(|| self.watch_client(client, &wake, &control, jobs));
+            let exit = worker.exit.as_raw_fd();
+            let watcher =
+                scope.spawn(move || self.watch_client(client, wake_ref, exit, control_ref, jobs));
             let response = worker.exchange(req, jobs, self, workspace, client);
             *self.executing.lock().unwrap() = None;
             drop(done);
             // Even a buffered success cannot make a forcibly killed worker reusable.
-            ensure!(
-                !watcher.join().unwrap_or(true),
-                "abandoned cell did not stop after interrupt"
-            );
+            forced = watcher.join().unwrap_or(true);
+            ensure!(!forced, "abandoned cell did not stop after interrupt");
             response
         });
-        response.map_err(|error| {
-            let stderr = slot
+        let mut reply = response.map_err(|error| {
+            let mut cause = None;
+            let output = slot
                 .take()
-                .map(|mut worker| worker.post_mortem())
+                .map(|mut worker| {
+                    if !forced && !self.closed.load(Ordering::Acquire) {
+                        cause = worker.cause();
+                    }
+                    worker.post_mortem()
+                })
                 .unwrap_or_default();
             let mut message = format!(
                 "Python worker disconnected ({error:#}). Live state lost, next call starts fresh. No code was replayed"
             );
-            if !stderr.is_empty() {
-                message.push_str("\nPython stderr:\n");
-                message.push_str(&stderr);
+            if let Some(cause) = cause {
+                message = format!("{cause}. {message}");
+            }
+            if !output.is_empty() {
+                message.push_str("\nLast output of Python and its subprocesses:\n");
+                message.push_str(&output);
             }
             crate::session::refuse("worker_lost", message)
-        })
+        })?;
+        if req["op"] == "execute"
+            && let Some(worker) = slot.as_ref()
+        {
+            let mut output = worker.output.lock().unwrap();
+            output.drain();
+            if let Some((native, missing)) = output.take().filter(|(text, _)| !text.is_empty()) {
+                let text = reply["text"].as_str().unwrap_or_default();
+                let gap = if text.is_empty() || text.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                reply["text"] = json!(format!(
+                    "{text}{gap}[Output of subprocesses and native code]\n{native}"
+                ));
+                if missing {
+                    reply["truncated"] = json!(true);
+                }
+            }
+        }
+        Ok(reply)
     }
 
     fn watch_client(
         &self,
         client: &UnixStream,
         wake: &UnixStream,
+        exit: RawFd,
         control: &UnixStream,
         jobs: &Jobs,
     ) -> bool {
-        let mut sockets = [watch_fd(client), watch_fd(wake)];
-        if !matches!(poll_hangup(&mut sockets, -1), Ok(true)) || sockets[1].revents != 0 {
+        let exit = libc::pollfd {
+            fd: exit,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // A forked child can keep the other end of the control socket open
+        // after Python has ended. Close this end, which still leaves a reply
+        // that already arrived to be read.
+        let ended = |exit: &libc::pollfd| {
+            if exit.revents != 0 {
+                let _ = control.shutdown(Shutdown::Both);
+            }
+            exit.revents != 0
+        };
+        let mut sockets = [watch_fd(client), watch_fd(wake), exit];
+        if !matches!(poll_hangup(&mut sockets, -1), Ok(true))
+            || sockets[1].revents != 0
+            || ended(&sockets[2])
+        {
             return false;
         }
         // A CLI exit, SDK timeout or cancelled MCP call closes the write
@@ -369,12 +591,13 @@ impl Kernel {
         if !self.interrupt(false, jobs) {
             return false;
         }
-        let mut done = [watch_fd(wake)];
+        let mut done = [watch_fd(wake), exit];
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !matches!(
             poll_hangup(&mut done, remaining.as_millis() as i32),
             Ok(false)
         ) {
+            ended(&done[1]);
             return false;
         }
         if self.interrupt(true, jobs) {
@@ -384,8 +607,39 @@ impl Kernel {
         false
     }
 
-    pub fn interrupt(&self, force: bool, jobs: &Jobs) -> bool {
+    /// Whether a cell runs now, and for which agent if it said so.
+    pub fn running(&self) -> Option<Option<String>> {
         let active = self.executing.lock().unwrap();
+        active.as_ref().map(|cell| cell.agent.clone())
+    }
+
+    pub fn interrupt(&self, force: bool, jobs: &Jobs) -> bool {
+        self.stop_cell(self.executing.lock().unwrap(), force, jobs)
+    }
+
+    /// Interrupt the running cell only if this agent started it.
+    pub fn interrupt_own(&self, agent: &str, jobs: &Jobs) -> Result<bool> {
+        let active = self.executing.lock().unwrap();
+        if let Some(cell) = active.as_ref()
+            && cell.agent.as_deref() != Some(agent)
+        {
+            let owner = cell.agent.as_deref().unwrap_or("another client");
+            return Err(crate::session::refuse(
+                "others_present",
+                format!(
+                    "the running cell belongs to {owner}. To stop it anyway, repeat with force=true"
+                ),
+            ));
+        }
+        Ok(self.stop_cell(active, false, jobs))
+    }
+
+    fn stop_cell(
+        &self,
+        active: MutexGuard<'_, Option<Execution>>,
+        force: bool,
+        jobs: &Jobs,
+    ) -> bool {
         let Some(cell) = active.as_ref() else {
             return false;
         };
@@ -393,9 +647,17 @@ impl Kernel {
         if force {
             signal_group(cell.pid, libc::SIGKILL);
         } else if cell.armed {
-            // Helpers such as mairc have their own signal handlers. Only
-            // interrupt Python. Supervised shell jobs are cancelled separately.
-            signal_python(cell.pid, cell.signal_fd, libc::SIGINT);
+            // While os.system waits, Python ignores SIGINT and would go on
+            // with the cell. The worker answers this other signal afterwards.
+            let signal = if cell.can_wake && ignores_interrupts(cell.python.pid) {
+                DEFERRED_INTERRUPT
+            } else {
+                libc::SIGINT
+            };
+            cell.python.handle.signal(signal);
+            // Supervised shell jobs are cancelled separately, and MCP servers
+            // have process groups of their own.
+            end_children(cell.python.pid, cell.since);
         }
         // Keep this cell current until we have handled its shell job.
         jobs.interrupt_foreground();
@@ -415,31 +677,75 @@ impl Kernel {
             if let Some(cell) = active.as_ref()
                 && Arc::ptr_eq(&completion, &cell.completion)
             {
-                signal_python(cell.pid, cell.signal_fd, libc::SIGURG);
+                cell.python.handle.signal(libc::SIGURG);
             }
         }
         true
     }
 }
 
-// Signal only Python, using the child pidfd inside the restricted profile.
-// Callers hold the executing lock, which pins the worker and its descriptor.
-fn signal_python(pid: u32, signal_fd: Option<RawFd>, signal: libc::c_int) {
-    if let Some(fd) = signal_fd {
-        // SAFETY: the worker owns the pidfd and the kernel supplies the siginfo.
-        unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                fd,
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-    } else {
-        // SAFETY: the executing lock protects the unreaped child's PID.
-        unsafe { libc::kill(pid as libc::pid_t, signal) };
+fn ignores_interrupts(pid: Pid) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & (1 << (libc::SIGINT - 1)) != 0)
+}
+
+/// End the processes that a cell started, as Ctrl-C does in a terminal, and
+/// insist if they do not follow. Those of earlier cells and those that left
+/// the process group keep running. The caller holds the executing lock, which
+/// keeps the group ID from being reused.
+fn end_children(python: Pid, since: u64) {
+    let mut children: Vec<_> = process::in_group(python)
+        .into_iter()
+        .filter(|process| process.pid != python && process.started >= since)
+        .filter_map(Handle::open)
+        .collect();
+    for child in &children {
+        child.signal(libc::SIGINT);
     }
+    if children.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for (signal, delay) in [(libc::SIGTERM, 250), (libc::SIGKILL, 500)] {
+            let end = Instant::now() + Duration::from_millis(delay);
+            children
+                .retain(|child| !child.wait(Some(end.saturating_duration_since(Instant::now()))));
+            for child in &children {
+                child.signal(signal);
+            }
+        }
+    });
+}
+
+#[test]
+fn native_output_keeps_its_start_and_end() {
+    use std::io::Write;
+    let mut child = Command::new("sh")
+        .args(["-c", "printf 'one\\n'; cat >&2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = NativeOutput::new(child.stderr.take().unwrap()).unwrap();
+    output.drain();
+    assert!(!output.closed);
+    assert_eq!(output.take(), None);
+    child.stdin.take().unwrap().write_all(b"start\n").unwrap();
+    child.wait().unwrap();
+    output.drain();
+    assert!(output.closed);
+    assert_eq!(output.take(), Some(("start".to_owned(), false)));
+    output.feed(&vec![b'x'; NATIVE_HEAD + NATIVE_TAIL + 5]);
+    output.feed(b"end\n");
+    let (text, missing) = output.take().unwrap();
+    assert!(missing && text.contains("\n[9 bytes left out]\n") && text.ends_with("xend"));
+    assert_eq!(output.last.len(), STDERR_TAIL);
+    assert_eq!(output.take(), None);
 }
 
 fn watch_fd(stream: &UnixStream) -> libc::pollfd {
@@ -450,7 +756,8 @@ fn watch_fd(stream: &UnixStream) -> libc::pollfd {
     }
 }
 
-fn disconnected(client: &UnixStream) -> std::io::Result<bool> {
+/// Whether the client has closed its connection or given up its request.
+pub fn disconnected(client: &UnixStream) -> std::io::Result<bool> {
     poll_hangup(&mut [watch_fd(client)], 0)
 }
 

@@ -333,7 +333,9 @@ finally:
         peer.cancel(1)
         peer.call(2, "'old' in globals()")
         reply = peer.wait_id(2)["result"]
-        self.assertEqual(reply["content"][0]["text"], "False")
+        text = reply["content"][0]["text"]
+        self.assertTrue(text.startswith("False\n"), text)
+        self.assertIn("stopped by force, your variables are gone", text)
 
     def test_cancel_does_not_wait_for_detached_pipe_holder(self):
         peer = self.peer()

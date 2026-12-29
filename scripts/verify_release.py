@@ -28,7 +28,7 @@ def verify(archive, version):
     required = {
         "bin/irippybox", "python/irippybox/__init__.py", "python/irippybox/py.typed",
         "skills/irippybox/SKILL.md", "skills/irippybox-mairc/SKILL.md",
-        "README.md", "GUIDE.md", "COOLIDEAS.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
+        "README.md", "GUIDE.md", "COOLIDEAS.md", "SECURITY.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
         "Cargo.lock", "DEPENDENCIES.json",
     }
     with tempfile.TemporaryDirectory(prefix="irippybox-release-") as tmp:
@@ -95,7 +95,8 @@ def verify(archive, version):
             return response
 
         try:
-            require(run(str(binary), "--version").strip() == f"irippybox {version}", "wrong version")
+            build = manifest["binary_sha256"][:8]
+            require(run(str(binary), "--version").strip() == f"irippybox {version} (build {build})", "wrong version")
             sdk = cli("sdk")
             require(sdk["version"] == version and sdk["release"].endswith("/v" + version),
                     "wrong SDK release")

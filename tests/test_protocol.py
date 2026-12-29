@@ -16,6 +16,7 @@ LEGACY = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 VERSION = "io.modelcontextprotocol/protocolVersion"
 CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 SERVER_INFO = "io.modelcontextprotocol/serverInfo"
+DETAILS = "irippybox/details"
 
 
 def request(request_id, method, params=None):
@@ -89,11 +90,14 @@ class ProtocolTests(unittest.TestCase):
         for i, name in enumerate(("result", "receipt", "cancel"), 2):
             self.assertEqual(catalog[name]["properties"]["run_id"]["minLength"], 1)
             self.assertTrue(replies[i]["result"]["isError"])
-            self.assertEqual(replies[i]["result"]["structuredContent"]["error_code"], "run_changed")
-        watched = replies[5]["result"]["structuredContent"]
+            part = replies[i]["result"]
+            fields = part["_meta"][DETAILS] if name == "result" else part["structuredContent"]
+            self.assertEqual(fields["error_code"], "run_changed")
+        watched = replies[5]["result"]["_meta"][DETAILS]
         self.assertEqual(watched["status"], "running")
         self.assertTrue(watched["watching"])
-        self.assertEqual(replies[6]["error"]["code"], -32602)
+        self.assertTrue(replies[6]["result"]["isError"])
+        self.assertEqual(replies[6]["result"]["content"][0]["text"], "run_id must be a nonempty string")
         self.assertFalse(replies[7]["result"]["isError"])
 
     def test_unknown_legacy_version_selects_latest_supported(self):
@@ -116,6 +120,16 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(result["cacheScope"], "private")
         names = {tool["name"] for tool in replies[2]["result"]["tools"]}
         self.assertTrue({"execute", "jobs"} <= names)
+
+    def test_the_dashboard_is_described_as_what_the_client_can_show(self):
+        ui = {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}}
+        for capabilities, pictured in (({}, False), (ui, True)):
+            with self.subTest(pictured=pictured):
+                params = modern_params()
+                params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = capabilities
+                tools = self.exchange(request(1, "tools/list", params))[1]["result"]["tools"]
+                dashboard = next(tool for tool in tools if tool["name"] == "dashboard")
+                self.assertEqual("like resume" in dashboard["description"], not pictured)
 
     def test_skills_are_static_discoverable_and_match_the_installer(self):
         self.env["IRIPPYBOX_PYTHON"] = "/missing/python"
@@ -220,7 +234,104 @@ class ProtocolTests(unittest.TestCase):
             self.assertNotIn("structuredContent", replies[key]["result"])
             self.assertEqual(replies[key]["result"]["content"][0]["text"], "42")
         self.assertEqual(replies[3]["result"]["resultType"], "complete")
-        self.assertFalse(replies[3]["result"]["structuredContent"]["truncated"])
+        self.assertFalse(replies[3]["result"]["_meta"][DETAILS]["truncated"])
+
+    def test_every_reply_makes_sense_from_its_text_or_its_fields_alone(self):
+        """A host may show the model only one of the two parts."""
+        launch = subprocess.run([str(self.binary), "--session", self.session, "--json", "bg", "echo out"],
+                                cwd=self.cwd, env=self.env, text=True, capture_output=True, timeout=10, check=True)
+        job = {"id": json.loads(launch.stdout)["id"]}
+        calls = {
+            "execute": ({"code": "print('out')"}, "out"),
+            "inspect": ({}, None),
+            "result": ({**job, "offset": 0}, None),
+            "sessions": ({}, self.session),
+            "jobs": ({}, None),
+            "resume": ({}, None),
+            "dashboard": ({}, None),
+            "handoff": ({"summary": "Next"}, "Recorded"),
+            "receipt": (job, "job 1"),
+            "verify": ({"name": "missing"}, None),
+            "cancel": (job, None),
+            "interrupt": ({}, "No running cell"),
+            "reset": ({}, "Python reset"),
+        }
+        catalog = self.exchange(request(1, "tools/list", modern_params()))[1]["result"]["tools"]
+        without_storage = {tool["name"] for tool in catalog} - {"run_task", "release_task"}
+        self.assertEqual(without_storage, set(calls))
+        for name, (arguments, expected) in calls.items():
+            with self.subTest(tool=name):
+                reply = self.exchange(request(1, "tools/call", modern_params(name=name, arguments=arguments)))
+                result = reply[1]["result"]
+                text = result["content"][0]["text"]
+                if expected:
+                    self.assertIn(expected, text)
+                if "structuredContent" in result:
+                    self.assertEqual(result["structuredContent"]["text"], text)
+                else:
+                    self.assertIn(name, {"execute", "inspect", "result", "sessions"})
+
+    def test_a_result_states_in_its_text_what_the_next_read_needs(self):
+        command = [str(self.binary), "--session", self.session, "--json", "exec", "sh('printf 123456; exit 3')"]
+        subprocess.run(command, cwd=self.cwd, env=self.env, capture_output=True, timeout=10, check=False)
+        reply = self.exchange(
+            request(1, "tools/call", modern_params(name="result", arguments={"id": 1, "offset": 0, "limit": 4})),
+            request(2, "tools/call", modern_params(name="result", arguments={"id": 9})),
+        )
+        page = reply[1]["result"]
+        self.assertEqual(page["content"][0]["text"], "1234")
+        run = page["_meta"][DETAILS]["run_id"]
+        for part in ("job 1 failed", "exit 3", f"run_id {run}", "bytes 0-4 of 6", "next_offset 4"):
+            self.assertIn(part, page["content"][1]["text"])
+        self.assertIn("job_not_found", reply[2]["result"]["content"][1]["text"])
+
+    def test_a_refused_argument_says_why_where_the_model_can_read_it(self):
+        calls = (
+            ("sessions", {"use": "a/b"}, "session names require"),
+            ("execute", {"code": "print(1)", "session": "my session"}, "session names require"),
+            ("execute", {"code": "print(1)", "sesion": "x"}, "unexpected argument: sesion"),
+            ("result", {"id": 2, "start": 3, "end": 2}, "end must be at least start"),
+            ("result", {"id": 2, "grep": "FAIL", "tail": 1}, "cannot be combined with tail"),
+        )
+        for wrap in (modern_params, dict):
+            replies = self.exchange(
+                *(request(i, "tools/call", wrap(name=name, arguments=arguments))
+                  for i, (name, arguments, _) in enumerate(calls)),
+                request(90, "tools/call", wrap(name="missing", arguments={})),
+                request(91, "nothing/here", wrap()),
+            )
+            for i, (name, _, reason) in enumerate(calls):
+                with self.subTest(tool=name, reason=reason):
+                    result = replies[i]["result"]
+                    self.assertTrue(result["isError"])
+                    self.assertIn(reason, result["content"][0]["text"])
+                    self.assertEqual(result["content"][1]["text"], "[error_code invalid_arguments]")
+            # Other errors have no result, so their message has to hold the reason.
+            self.assertEqual(replies[90]["error"],
+                             {"code": -32602, "message": "Invalid params: unknown tool: missing"})
+            self.assertEqual(replies[91]["error"]["message"], "Method not found: nothing/here")
+
+    def test_a_job_read_explains_an_empty_search_and_honours_a_lone_stream(self):
+        command = "printf 'alpha\\nFAIL one\\nbeta\\n'; seq 1 30 >&2; exit 3"
+        subprocess.run([str(self.binary), "--session", self.session, "exec", f"sh({command!r})"],
+                       cwd=self.cwd, env=self.env, capture_output=True, timeout=10, check=False)
+        reads = ({"grep": "^FAIL"}, {"grep": "FAIL"}, {"grep": "99", "stream": "stderr"},
+                 {"stream": "stderr"}, {"stream": "stdout"}, {})
+        replies = self.exchange(
+            request(99, "tools/list", modern_params()),
+            *(request(i, "tools/call", modern_params(name="result", arguments={"id": 1, **read}))
+              for i, read in enumerate(reads)),
+        )
+        texts = [replies[i]["result"]["content"][0]["text"] for i in range(len(reads))]
+        self.assertEqual(texts[0], 'No stdout line contains "^FAIL". The search is for plain text, not a '
+                                   "regular expression. 30 stderr lines were not searched.")
+        self.assertEqual(texts[1], "2: FAIL one")
+        self.assertIn('No stderr line contains "99"', texts[2])
+        self.assertEqual(texts[3].splitlines(), [f"{n}: {n}" for n in range(11, 31)])
+        self.assertEqual(texts[4].splitlines(), ["1: alpha", "2: FAIL one", "3: beta"])
+        self.assertTrue(texts[5].startswith("job 1: failed, exit 3"))
+        schema = next(tool for tool in replies[99]["result"]["tools"] if tool["name"] == "result")
+        self.assertIn("not a regular expression", schema["inputSchema"]["properties"]["grep"]["description"])
 
     def test_rejected_metadata_cannot_fall_back_to_legacy_execution(self):
         args = {"name": "execute", "arguments": {"code": "open('unexpected','w').close()"}}

@@ -38,7 +38,8 @@ class SetupTests(unittest.TestCase):
         }
 
     def cli(self, action, client, *args, session="example", path=None, check=True, binary=None):
-        command = [str(binary or self.binary), "--json", "--session", session, action, "--client", client]
+        shared = ["--session", session] if session else []
+        command = [str(binary or self.binary), "--json", *shared, action, "--client", client]
         if path is not None:
             command.extend(["--path", str(path)])
         command.extend(args)
@@ -110,6 +111,27 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(json.loads(config.read_bytes()), initial)
         self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
         self.assertFalse(self.cli("uninstall", "json", "--apply", path=config)["changed"])
+
+    def test_an_entry_without_a_session_gives_each_agent_its_own(self):
+        for client in ("json", "claude", "codex", "grok", "opencode", "prime-agent"):
+            with self.subTest(client=client):
+                config = self.root / f"own-{client}.config"
+                preview = self.cli("install", client, session=None, path=config)
+                self.assertEqual(preview["args"], ["mcp"])
+                self.assertIn("each agent gets its own session", preview["text"])
+                self.assertTrue(self.cli("install", client, "--apply", session=None, path=config)["applied"])
+                self.assertNotIn("--session", config.read_text(encoding="utf-8"))
+                for same in (None, "own"):
+                    repeated = self.cli("install", client, "--apply", session=same, path=config)
+                    self.assertFalse(repeated["changed"])
+                other = self.cli("uninstall", client, "--apply", session="team", path=config, check=False)
+                self.assertNotEqual(other.returncode, 0)
+                removal = self.cli("uninstall", client, session=None, path=config)
+                self.assertIn(f"Command {self.binary} mcp", removal["text"])
+                self.assertTrue(self.cli("uninstall", client, "--apply", session=None, path=config)["applied"])
+                self.assertNotIn("irippybox", config.read_text(encoding="utf-8"))
+        shared = self.cli("install", "json", path=self.root / "shared.json")
+        self.assertIn("every agent starts in the shared session example", shared["text"])
 
     def test_codex_preserves_toml_comments_and_other_sections(self):
         self.codex.mkdir()
@@ -629,6 +651,12 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn("test-only-token", result.stdout + result.stderr)
         self.assertEqual(malformed.read_bytes(), original)
 
+    def test_a_byte_order_mark_in_a_configuration_is_accepted(self):
+        config = self.root / "marked.json"
+        config.write_bytes(b'\xef\xbb\xbf{"mcpServers": {"kept": {"command": "true"}}}')
+        self.cli("install", "json", "--apply", path=config)
+        servers = json.loads(config.read_text(encoding="utf-8-sig"))["mcpServers"]
+        self.assertEqual(set(servers), {"kept", "irippybox"})
 
     def test_skill_preview_install_upgrade_and_remove_without_editing_mcp(self):
         printed = subprocess.run([self.binary, "skill"], env=self.env, cwd=self.home,

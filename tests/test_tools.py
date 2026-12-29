@@ -10,6 +10,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -44,7 +45,8 @@ for line in sys.stdin:
     if "id" not in request:
         if method == "notifications/cancelled":
             stream_id = request["params"]["requestId"]
-            stream_requests.pop(stream_id)
+            # The answer to a cancelled call can still arrive.
+            stream_requests.pop(stream_id, None)
             emit({"jsonrpc": "2.0", "id": stream_id, "result": {"resultType": "complete"}})
         continue
     response = {"jsonrpc": "2.0", "id": request["id"]}
@@ -128,6 +130,14 @@ for line in sys.stdin:
             continue
         if name == "crash":
             sys.exit(0)
+        if name == "hang":
+            continue
+        if name == "stray":
+            print("Listening on port 1234\n\n[info] ready", flush=True)
+        if name == "child":
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            request["params"]["arguments"] = {"pid": child.pid}
         if name == "diagnostic":
             sys.stderr.buffer.write(b"discard-this-marker\n" + b"x" * 400_000 + b"\nfinal diagnostic\n")
             sys.stderr.flush()
@@ -138,7 +148,7 @@ for line in sys.stdin:
                  "s.connect(sys.argv[1]); s.sendall(b'S'); "
                  "assert s.recv(1)==b'R'; s.sendall(b'D')",
                  os.environ["TEST_MCP_STDERR_GATE"]],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
             )
             sys.exit(2)
         if name == "change":
@@ -340,6 +350,66 @@ class MCPTests(unittest.TestCase):
             self.assertEqual([request["params"]["name"] for request in calls], ["input", "crash", "echo"])
             self.assertEqual(calls[0]["pid"], calls[1]["pid"])
             self.assertNotEqual(calls[1]["pid"], calls[2]["pid"])
+
+    def test_bad_arguments_are_refused_before_they_reach_the_server(self):
+        with self.configured(TEST_MCP_MODE="modern") as (helpers, _, journal):
+            client = helpers.mcp
+            asyncio.run(client.call("stub.echo"))
+            process = client._servers()["stub"].process
+            for value, error in ((object(), TypeError), (float("nan"), ValueError),
+                                 ("\ud800", ValueError), ("x" * helpers._MAX_MESSAGE, ValueError)):
+                with self.subTest(error=error), self.assertRaises(error):
+                    asyncio.run(client.call("stub.echo", value=value))
+            asyncio.run(client.call("stub.echo", value="fine"))
+            self.assertIs(client._servers()["stub"].process, process)
+            calls = [request for request in self.requests(journal) if request["method"] == "tools/call"]
+            self.assertEqual(len(calls), 2)
+
+    def test_a_timeout_keeps_the_server_and_can_be_changed(self):
+        with self.configured(TEST_MCP_MODE="modern") as (helpers, config, journal):
+            client = helpers.mcp
+            asyncio.run(client.call("stub.echo"))
+            process = client._servers()["stub"].process
+            with client.timeout(0.3), self.assertRaisesRegex(TimeoutError, "timed out") as failed:
+                asyncio.run(client.call("stub.hang"))
+            self.assertIn("mcp.timeout(seconds)", "\n".join(failed.exception.__notes__))
+            asyncio.run(client.call("stub.echo"))
+            self.assertIs(client._servers()["stub"].process, process)
+            cancelled = [request for request in self.requests(journal)
+                         if request["method"] == "notifications/cancelled"]
+            self.assertEqual(len(cancelled), 1)
+
+            settings = json.loads(config.read_text())
+            settings["mcpServers"]["stub"]["timeout_seconds"] = 0.3
+            config.write_text(json.dumps(settings))
+            client.refresh()
+            with self.assertRaises(TimeoutError):
+                asyncio.run(client.call("stub.hang"))
+            for wrong in (0, -1, "30", True, 1e9):
+                settings["mcpServers"]["stub"]["timeout_seconds"] = wrong
+                config.write_text(json.dumps(settings))
+                with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "timeout_seconds"):
+                    client.refresh()
+            for wrong in (0, "30", None):
+                with self.subTest(limit=wrong), self.assertRaises((TypeError, ValueError)):
+                    with client.timeout(wrong):
+                        self.fail("a wrong limit was accepted")
+
+    def test_text_between_messages_is_skipped(self):
+        with self.configured(TEST_MCP_MODE="modern") as (helpers, _, _):
+            result = asyncio.run(helpers.mcp.call("stub.stray", value=1))
+            self.assertEqual(json.loads(result["content"][0]["text"]), {"value": 1})
+
+    def test_a_server_ends_with_the_processes_it_started(self):
+        with self.configured(TEST_MCP_MODE="modern") as (helpers, _, _):
+            result = asyncio.run(helpers.mcp.call("stub.child"))
+            child = Path(f"/proc/{json.loads(result['content'][0]['text'])['pid']}/cmdline")
+            self.assertTrue(child.read_bytes())
+            helpers.mcp.close()
+            deadline = time.monotonic() + 5
+            while child.exists() and child.read_bytes():
+                self.assertLess(time.monotonic(), deadline, "the child still runs")
+                time.sleep(0.02)
 
     def test_startup_failure_includes_helper_stderr(self):
         with self.configured(TEST_MCP_MODE="startup_failure") as (helpers, _, _):

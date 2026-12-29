@@ -2,6 +2,7 @@ mod events;
 mod jobs;
 mod kernel;
 mod mcp;
+mod process;
 mod profile;
 mod provision;
 mod recipes;
@@ -10,9 +11,11 @@ mod setup;
 mod workspace;
 
 use anyhow::Result;
+use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::io::{self, Read};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitCode};
 use std::sync::{LazyLock, mpsc};
 
@@ -65,16 +68,16 @@ fn spawn_child(mut command: Command) -> io::Result<Child> {
     after_help = "Without a command, serve MCP on stdio. Developer mode runs code with your user permissions. Use only with trusted clients and code."
 )]
 struct Cli {
-    /// Share a named session in the current directory.
+    /// Use a named session in the current directory. Everyone who names it shares it.
+    /// Without a name, an agent gets its own session and a terminal gets "default".
     #[arg(
         long,
         short,
         env = "IRIPPYBOX_SESSION",
-        default_value = "default",
         allow_hyphen_values = true,
         global = true
     )]
-    session: String,
+    session: Option<String>,
     /// Return the full machine-readable reply.
     #[arg(long, global = true)]
     json: bool,
@@ -177,11 +180,12 @@ enum Action {
         /// Wait up to 5000 ms for completion. Returns current status on timeout.
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(..=jobs::MAX_WAIT_MS))]
         wait_ms: u64,
+        /// Read stderr instead of stdout. Alone, show its last 20 lines.
         #[arg(long)]
         stderr: bool,
         #[arg(long,conflicts_with_all=["grep","start","end"])]
         tail: Option<u64>,
-        /// Literal text to find. It may start with a hyphen.
+        /// Plain text to find, not a regular expression. It may start with a hyphen.
         #[arg(long, allow_hyphen_values = true, conflicts_with_all=["start","end"])]
         grep: Option<String>,
         #[arg(long)]
@@ -201,9 +205,18 @@ enum Action {
     /// Clear Python state but retain shell jobs and results.
     Reset,
     /// Stop the session. Archived job results survive, Python variables do not.
-    Stop,
+    Stop {
+        /// Stop the session of another folder, given as its path or the ID that
+        /// `sessions --all` shows. This also works after the folder was moved.
+        #[arg(long, value_name = "FOLDER")]
+        folder: Option<String>,
+    },
     /// Show sessions in this directory.
-    Sessions,
+    Sessions {
+        /// Show the running sessions of every folder.
+        #[arg(long)]
+        all: bool,
+    },
     /// Print an MCP configuration snippet. Does not edit client settings.
     Config,
     /// Discover supported configuration files or preview installing in one client.
@@ -249,14 +262,42 @@ struct ClientTarget {
 }
 
 fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
-    let name = cli.session;
-    let request = match cli.command.unwrap_or(Action::Mcp) {
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.kind() == ErrorKind::DisplayVersion {
+            let _ = show(io::stdout(), &format!("irippybox {}", session::version()));
+            std::process::exit(0);
+        }
+        error.exit()
+    });
+    let action = cli.command.unwrap_or(Action::Mcp);
+    let resolved = session::cli_name(cli.session.as_deref());
+    // A server and its client entry name a session only if the user did. If
+    // not, the server finds the own session of each agent that starts it.
+    let fixed = cli.session.filter(|name| name != session::OWN);
+    let name = match (&action, resolved) {
+        (_, Ok(name)) => name,
+        (Action::Mcp | Action::Config | Action::Install { .. } | Action::Uninstall(_), Err(_)) => {
+            session::OWN.to_owned()
+        }
+        (_, Err(error)) => return display(session::error(error), cli.json),
+    };
+    let agent = session::cli_own().unwrap_or_else(|| "terminal".to_owned());
+    let mut request = match action {
         Action::Mcp => {
             profile::client_env()?;
+            let (own, _reserved) = session::own_connection();
+            let agent = own.clone();
+            let start = fixed.unwrap_or_else(|| own.clone());
             // Keep private delivery state outside the shared interpreter and daemon.
-            let watches = std::sync::Mutex::new(workspace::Watches::default());
-            mcp::serve(move |mut req, cancellation| {
+            let watches = std::sync::Mutex::new(HashMap::<String, workspace::Watches>::new());
+            // When each session began in which this agent last ran a cell.
+            let used = std::sync::Mutex::new(HashMap::<String, u64>::new());
+            mcp::serve(own, start, move |mut req, cancellation| {
+                let fields = req.as_object_mut().expect("calls are objects");
+                let Some(Value::String(name)) = fields.remove("session") else {
+                    return session::error(anyhow::anyhow!("call without a session"));
+                };
+                req["agent"] = json!(agent);
                 let ordinary = !matches!(
                     req["op"].as_str(),
                     Some("events" | "task_get" | "task_cancel" | "task_release")
@@ -267,12 +308,41 @@ fn run() -> Result<ExitCode> {
                 }
                 let mut response = session::call_cancellable(&name, &req, cancellation)
                     .unwrap_or_else(session::error);
+                // A session ends when idle or stopped, and its next call starts
+                // a new one that knows nothing of the variables it had.
+                let fields = response.as_object_mut().expect("replies are objects");
+                fields.remove("session_note");
+                let began = fields.remove("session_began");
+                if let Some(began) = began.as_ref().and_then(Value::as_u64) {
+                    let mut used = used.lock().unwrap();
+                    // Only a cell leaves variables to lose.
+                    let before = if req["op"] == "execute" {
+                        used.insert(name.clone(), began)
+                    } else {
+                        used.get(&name).copied()
+                    };
+                    if before.is_some_and(|before| before != began) {
+                        if req["op"] != "execute" {
+                            used.remove(&name);
+                        }
+                        let text = response["text"].as_str().unwrap_or_default();
+                        response["text"] = json!(format!(
+                            "{text}\n[irippybox] Session '{name}' ended after your last cell, because it was idle or stopped. This is a new one without your variables"
+                        ));
+                    }
+                }
                 // Only explicit, synchronous queries can consume a private
                 // watch. Dashboard refreshes and cancelled cells must leave it pending.
                 if (req["op"] == "jobs" || (req["op"] == "result" && req["watch"].is_boolean()))
                     && response["ok"] == true
                 {
-                    watches.lock().unwrap().deliver(&name, &req, &mut response);
+                    let mut watches = watches.lock().unwrap();
+                    let here = watches.entry(name.clone()).or_default();
+                    here.deliver(&name, &req, &mut response);
+                }
+                // Outside its own session, an agent sees where each reply came from.
+                if ordinary && name != agent && response["session"].is_null() {
+                    response["session"] = json!(name);
                 }
                 response
             })?;
@@ -314,28 +384,47 @@ fn run() -> Result<ExitCode> {
         }
         Action::Install { target, provision } => {
             return display(
-                provision::configure(target, &name, false, provision)
+                provision::configure(target, fixed.as_deref(), false, provision)
                     .unwrap_or_else(session::error),
                 cli.json,
             );
         }
         Action::Uninstall(target) => {
             return display(
-                provision::configure(target, &name, true, false).unwrap_or_else(session::error),
+                provision::configure(target, fixed.as_deref(), true, false)
+                    .unwrap_or_else(session::error),
                 cli.json,
             );
         }
-        Action::Sessions => return display(session::list()?, cli.json),
+        Action::Sessions { all: true } => {
+            return display(
+                session::overview_all(session::cli_own().as_deref()).unwrap_or_else(session::error),
+                cli.json,
+            );
+        }
+        Action::Sessions { all: false } => {
+            let own = session::cli_own();
+            let mut reply = session::overview(own.as_deref(), &name)?;
+            if own.is_none() && reply["sessions"] == json!([]) {
+                reply["text"] = json!("No sessions in this directory.");
+            } else {
+                let text = reply["text"].as_str().unwrap_or_default();
+                reply["text"] = json!(format!(
+                    "{text}\nUse one with irippybox --session NAME COMMAND."
+                ));
+            }
+            return display(reply, cli.json);
+        }
         Action::Config => {
             let mut config = json!({"mcpServers":{"irippybox":{
                 "command":std::env::current_exe()?,
-                "args":["--session",name,"mcp"]
+                "args":setup::server_args(fixed.as_deref())
             }}});
             let env = profile::client_env()?;
             if !env.is_empty() {
                 config["mcpServers"]["irippybox"]["env"] = json!(env);
             }
-            println!("{}", serde_json::to_string_pretty(&config)?);
+            show(io::stdout(), &serde_json::to_string_pretty(&config)?)?;
             return Ok(ExitCode::SUCCESS);
         }
         Action::Exec { mut code } => {
@@ -344,6 +433,10 @@ fn run() -> Result<ExitCode> {
                 io::stdin()
                     .take(8 * 1024 * 1024)
                     .read_to_string(&mut code)?;
+                // Some editors start a file with a byte order mark.
+                if code.starts_with('\u{feff}') {
+                    code.remove(0);
+                }
             }
             json!({"op":"execute","code":code})
         }
@@ -373,8 +466,9 @@ fn run() -> Result<ExitCode> {
             fresh,
             show,
         } => {
-            let request = json!({"op":"verify","name":recipe,"describe":show,"fresh":fresh,"run_id_guard":true});
+            let mut request = json!({"op":"verify","name":recipe,"describe":show,"fresh":fresh,"run_id_guard":true});
             if wait {
+                request["agent"] = json!(agent);
                 let mut response = session::call(&name, &request)?;
                 let reuse = (response["reused"].clone(), response["joined"].clone());
                 if let Some(id) = response["id"].as_u64().filter(|_| response["ok"] == true) {
@@ -445,7 +539,15 @@ fn run() -> Result<ExitCode> {
         Action::Cancel(job) => json!({"op":"cancel","id":job.key()}),
         Action::Interrupt => json!({"op":"interrupt"}),
         Action::Reset => json!({"op":"reset"}),
-        Action::Stop => json!({"op":"stop"}),
+        Action::Stop {
+            folder: Some(folder),
+        } => {
+            return display(
+                session::stop_elsewhere(&name, &folder).unwrap_or_else(session::error),
+                cli.json,
+            );
+        }
+        Action::Stop { folder: None } => json!({"op":"stop"}),
         Action::Result {
             job,
             wait_ms,
@@ -465,6 +567,8 @@ fn run() -> Result<ExitCode> {
                 "grep"
             } else if start.is_some() || end.is_some() {
                 "lines"
+            } else if stderr {
+                "tail"
             } else {
                 "summary"
             };
@@ -472,25 +576,41 @@ fn run() -> Result<ExitCode> {
                 "n":tail,"pattern":grep,"start":start,"end":end,"offset":offset,"limit":limit.unwrap_or(65536)})
         }
     };
+    request["agent"] = json!(agent);
     display(
         session::call(&name, &request).unwrap_or_else(session::error),
         cli.json,
     )
 }
 
+/// Print text and end its last line. A reader such as `head` may stop early,
+/// which is no failure of the command.
+fn show(mut stream: impl Write, text: &str) -> io::Result<()> {
+    let ending = if text.ends_with('\n') { "" } else { "\n" };
+    match write!(stream, "{text}{ending}").and_then(|()| stream.flush()) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 fn display(value: Value, as_json: bool) -> Result<ExitCode> {
     let ok = value["ok"] == true;
     if as_json {
-        println!("{value}");
+        show(io::stdout(), &value.to_string())?;
     } else if let Some(text) = value["text"].as_str() {
-        let ending = if text.ends_with('\n') { "" } else { "\n" };
         if ok {
-            print!("{text}{ending}");
+            show(io::stdout(), text)?;
         } else {
-            eprint!("{text}{ending}");
+            show(io::stderr(), text)?;
+        }
+        for note in ["note", "session_note"] {
+            if let Some(note) = value[note].as_str() {
+                show(io::stderr(), note)?;
+            }
         }
         if value["selection_truncated"] == true {
-            eprintln!("Output truncated. Narrow the selection or check capture limits.");
+            let hint = "Output truncated. Narrow the selection or check capture limits.";
+            show(io::stderr(), hint)?;
         }
     }
     Ok(if ok {

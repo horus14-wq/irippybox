@@ -168,9 +168,6 @@ impl Job<'_> {
         let id = self.id.to_string();
         let mut options = vec![id.as_str()];
         options.extend_from_slice(args);
-        if command == "result" && self.stderr {
-            options.push("--stderr");
-        }
         let guard;
         if self.identity.guarded.load(Ordering::Acquire) {
             guard = format!("--run-id={}", self.run_id().ok_or(Error::InvalidReply)?);
@@ -198,10 +195,15 @@ impl Job<'_> {
     }
 
     fn output(&self, args: &[&str]) -> Result<Reply> {
-        self.query(args, transport::deadline(self.session.timeout)?)
+        let mut args = args.to_vec();
+        if self.stderr {
+            args.push("--stderr");
+        }
+        self.query(&args, transport::deadline(self.session.timeout)?)
     }
 
-    /// Inspect the job immediately, including while running.
+    /// Inspect the job immediately, including while running. After
+    /// [`Self::stderr`] the text is the end of standard error.
     pub fn result(&self) -> Result<Reply> {
         self.output(&[])
     }

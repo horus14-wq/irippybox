@@ -225,7 +225,12 @@ class Wire:
         result = self.rpc(index, "tools/call", {"name": name, "arguments": {"code": code}})
         if result.get("isError"):
             raise RuntimeError(f"{name} failed: {str(result)[:240]}")
-        return "".join(item["text"] for item in result["content"] if item["type"] == "text")
+        texts = [item["text"] for item in result["content"] if item["type"] == "text"]
+        if kind == "irippybox":
+            # The items after the output name the session. The model reads them too.
+            self.sample["returned_text_bytes"] += sum(len(text.encode()) for text in texts[1:])
+            texts = texts[:1]
+        return "".join(texts)
 
 
 def trial(kind: str, executable: Path, source: Path | None = None) -> dict:

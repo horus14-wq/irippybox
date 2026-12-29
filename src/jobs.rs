@@ -2,7 +2,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::io::Read;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
@@ -10,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::process::{self, Handle, Process};
+use crate::profile::Surroundings;
 
 #[path = "archive.rs"]
 mod archive;
@@ -39,6 +44,11 @@ const RESPONSE_LINES: usize = 1000;
 const TASK_TTL_MS: u64 = 600_000;
 // Longest stdout line the check parser keeps: far above "fail " plus a name.
 const CHECK_LINE_BYTES: usize = 4096;
+// How much a search shows of a line that is too long for the reply.
+const EXCERPT_BYTES: usize = 4096;
+// A cancelled job gives its last output this long to arrive. A descendant that
+// left the process group can hold the pipes open for as long as it likes.
+const DRAIN: Duration = Duration::from_millis(500);
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Capture {
@@ -222,7 +232,118 @@ fn capture_pipe(mut input: impl Read, shared: &Shared, id: u64, stdout: bool) {
         capture.digest = Some(format!("{:x}", digest.finalize()));
         capture.complete = complete;
         capture.observations = observations;
+        job.open_pipes -= 1;
+        shared.changed.notify_all();
     }
+}
+
+/// Wait until both streams of a job have ended. After a cancellation this
+/// takes at most `DRAIN`, and a reader that is still busy ends by itself.
+fn wait_for_output(shared: &Shared, id: u64) {
+    let mut deadline = None;
+    let mut state = shared.state.lock().unwrap();
+    while let Some(job) = state
+        .jobs
+        .get(&id)
+        .filter(|job| job.status == "running" && job.open_pipes > 0)
+    {
+        if !job.cancelled {
+            state = shared.changed.wait(state).unwrap();
+            continue;
+        }
+        let end = *deadline.get_or_insert_with(|| Instant::now() + DRAIN);
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        state = shared.changed.wait_timeout(state, left).unwrap().0;
+    }
+}
+
+/// The processes that still run in the group of an exited job. One that is
+/// about to end anyway gets a moment, and a killed one gets more.
+fn left_in_group(group: i32, killed: bool) -> Vec<Process> {
+    let grace = if killed {
+        DRAIN
+    } else {
+        Duration::from_millis(20)
+    };
+    let end = Instant::now() + grace;
+    loop {
+        let left = process::in_group(group);
+        if left.is_empty() || Instant::now() >= end {
+            return left;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Read text, or bytes that are not valid text as {"base64": …}.
+fn os_string(value: &Value) -> Option<OsString> {
+    let bytes = match value.as_str() {
+        Some(text) => text.as_bytes().to_vec(),
+        None => STANDARD.decode(value["base64"].as_str()?).ok()?,
+    };
+    (!bytes.contains(&0)).then(|| OsString::from_vec(bytes))
+}
+
+fn surroundings(req: &Value) -> Option<Surroundings> {
+    let directory = match &req["cwd"] {
+        Value::Null => None,
+        value => Some(os_string(value).filter(|path| path.as_bytes().starts_with(b"/"))?),
+    };
+    let variables = match &req["env"] {
+        Value::Null => Vec::new(),
+        value => value
+            .as_array()?
+            .iter()
+            .map(|pair| {
+                let [name, value] = pair.as_array()?.as_slice() else {
+                    return None;
+                };
+                let name = os_string(name)
+                    .filter(|name| !name.is_empty() && !name.as_bytes().contains(&b'='))?;
+                let value = match value {
+                    Value::Null => None,
+                    value => Some(os_string(value)?),
+                };
+                Some((name, value))
+            })
+            .collect::<Option<_>>()?,
+    };
+    Some(Surroundings {
+        directory,
+        variables,
+    })
+}
+
+/// Name a job's directory in its receipt without telling where the project is.
+fn receipt_directory(directory: &OsString) -> String {
+    let root = if crate::profile::name() == "restricted" {
+        "/workspace".into()
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    match std::path::Path::new(directory).strip_prefix(root) {
+        Ok(path) if path.as_os_str().is_empty() => ".".into(),
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => "(outside the project)".into(),
+    }
+}
+
+/// The part of a long line around a match, with more after it than before.
+fn excerpt(line: &str, at: usize, limit: usize) -> &str {
+    let mut start = at
+        .saturating_sub(limit / 4)
+        .min(line.len().saturating_sub(limit));
+    while !line.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = line.len().min(start + limit);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[start..end]
 }
 
 struct Job {
@@ -233,7 +354,12 @@ struct Job {
     updated_at: u64,
     recipe: Option<Value>,
     command_kind: String,
+    /// Where it ran, if not in the project directory itself.
+    directory: Option<String>,
     pid: i32,
+    open_pipes: u8,
+    /// Processes of its group that outlived it, such as a started server.
+    left_running: usize,
     started: Instant,
     elapsed_ms: Option<u128>,
     finished_at: Option<u64>,
@@ -258,7 +384,22 @@ impl Job {
         if let Some(notice) = &self.notice {
             metadata["notice"] = notice.public(&self.run_id);
         }
+        if self.left_running > 0 {
+            metadata["left_running"] = json!(self.left_running);
+        }
         metadata
+    }
+
+    fn line(&self) -> String {
+        format!("job {}: {}{}", self.id, self.status, self.left_note())
+    }
+
+    fn left_note(&self) -> String {
+        match self.left_running {
+            0 => String::new(),
+            1 => ", 1 background process of it still runs (cancel ends it)".into(),
+            n => format!(", {n} background processes of it still run (cancel ends them)"),
+        }
     }
 
     // A running job reports the time so far. A job recovered after a crash was
@@ -372,7 +513,7 @@ impl Job {
         json!({"version":1,"run_id":self.run_id,"job_id":self.id,
             "inputs":{"recipe":self.recipe,"source_revision":self.recipe.as_ref().and_then(|r|r.get("source_revision")),
                 "working_tree":null,"tool_versions":self.recipe.as_ref().and_then(|r|r.get("tool_versions")),"profile":crate::profile::name()},
-            "execution":{"requested_action":self.recipe.as_ref().and_then(|recipe| recipe.get("name")),"command":self.command_kind,"working_directory":".","started_at":self.started_at,"finished_at":self.finished_at_ms(),"status":self.status,"returncode":self.returncode},
+            "execution":{"requested_action":self.recipe.as_ref().and_then(|recipe| recipe.get("name")),"command":self.command_kind,"working_directory":self.directory.as_deref().unwrap_or("."),"started_at":self.started_at,"finished_at":self.finished_at_ms(),"status":self.status,"returncode":self.returncode},
             "checks":checks,
             "evidence":{"stdout":stream(&self.stdout),"stderr":stream(&self.stderr),"result_ref":self.id},
             "review":{"producer":null,"verifier":null},"integrity":"local observation; not protected against local modification"})
@@ -382,6 +523,9 @@ impl Job {
 #[derive(Default)]
 struct State {
     jobs: BTreeMap<u64, Job>,
+    /// Process groups that outlived their job, by job ID. The exited leader of
+    /// each stays unreaped, so that its group ID cannot be reused.
+    leftovers: BTreeMap<u64, i32>,
     result_waiters: usize,
     next: u64,
     foreground: Option<u64>,
@@ -634,7 +778,7 @@ impl Jobs {
                 let text = state
                     .jobs
                     .values()
-                    .map(|job| format!("job {}: {}", job.id, job.status))
+                    .map(Job::line)
                     .collect::<Vec<_>>()
                     .join("\n");
                 let mut reply = json!({"ok":true,"text":text,"jobs":jobs});
@@ -667,15 +811,26 @@ impl Jobs {
                 c.arg("-c").arg("--").arg(s);
                 c
             }
-            Some(Value::Array(args)) if !args.is_empty() && args.iter().all(Value::is_string) => {
-                let mut c = Command::new(args[0].as_str().unwrap());
-                for arg in &args[1..] {
-                    c.arg(arg.as_str().unwrap());
-                }
+            // A command can also be text that is not valid UTF-8.
+            Some(value @ Value::Object(_)) if os_string(value).is_some() => {
+                let mut c = Command::new("/bin/sh");
+                c.arg("-c").arg("--").args(os_string(value));
+                c
+            }
+            Some(Value::Array(args))
+                if !args.is_empty() && args.iter().all(|arg| os_string(arg).is_some()) =>
+            {
+                let mut args = args.iter().filter_map(os_string);
+                let mut c = Command::new(args.next().unwrap());
+                c.args(args);
                 c
             }
             _ => return error("command must be a string or nonempty string array"),
         };
+        let Some(surroundings) = surroundings(req) else {
+            return error("cwd must be an absolute path and env a list of [name, value] pairs");
+        };
+        let directory = surroundings.directory.as_ref().map(receipt_directory);
         let background = match req.get("background") {
             None => false,
             Some(Value::Bool(b)) => *b,
@@ -797,13 +952,13 @@ impl Jobs {
             None
         };
         let started_at = unix_millis();
-        let command_kind = if req["command"].is_string() {
+        let command_kind = if !req["command"].is_array() {
             "shell command (redacted)"
         } else {
             "argument vector (redacted)"
         }
         .to_owned();
-        command = match crate::profile::command(command) {
+        command = match crate::profile::command(command, surroundings) {
             Ok(command) => command,
             Err(err) => return error(format!("{err:#}")),
         };
@@ -837,7 +992,10 @@ impl Jobs {
                 updated_at: started_at,
                 recipe,
                 command_kind,
+                directory,
                 pid,
+                open_pipes: 2,
+                left_running: 0,
                 started: Instant::now(),
                 elapsed_ms: None,
                 finished_at: None,
@@ -876,24 +1034,35 @@ impl Jobs {
         thread::spawn(move || {
             let out_shared = Arc::clone(&shared);
             let err_shared = Arc::clone(&shared);
-            let out = thread::spawn(move || capture_pipe(stdout, &out_shared, id, true));
-            let err = thread::spawn(move || capture_pipe(stderr, &err_shared, id, false));
+            thread::spawn(move || capture_pipe(stdout, &out_shared, id, true));
+            thread::spawn(move || capture_pipe(stderr, &err_shared, id, false));
             // Keep the leader unreaped while descendants still hold its pipes. This
             // reserves the process-group ID until cancellation can no longer need it.
-            let _ = out.join();
-            let _ = err.join();
+            wait_for_output(&shared, id);
             // Observe exit without reaping, so shutdown cannot signal a reused PID.
-            let waited = wait_unreaped(pid);
-            let mut state = shared.state.lock().unwrap();
-            if waited.is_err() {
-                if let Some(job) = state.jobs.get_mut(&id) {
-                    job.pid = 0;
+            let mut left = Vec::new();
+            let returncode = match process::exit_status(pid, true) {
+                Ok(status) => {
+                    let state = shared.state.lock().unwrap();
+                    let killed = state.jobs.get(&id).is_some_and(|job| job.cancelled);
+                    drop(state);
+                    left = left_in_group(pid, killed);
+                    status
                 }
-                drop(state);
+                Err(_) => {
+                    if let Some(job) = shared.state.lock().unwrap().jobs.get_mut(&id) {
+                        job.pid = 0;
+                    }
+                    let exit = child.wait().ok();
+                    exit.and_then(|s| s.code().or_else(|| s.signal().map(|signal| -signal)))
+                }
+            };
+            let mut state = shared.state.lock().unwrap();
+            if left.is_empty() {
                 let _ = child.wait();
-                state = shared.state.lock().unwrap();
+            } else {
+                state.leftovers.insert(id, pid);
             }
-            let exit = waited.and_then(|_| child.wait());
             let closed = state.closed;
             if let Some(job) = state
                 .jobs
@@ -903,15 +1072,13 @@ impl Jobs {
                 job.elapsed_ms = Some(job.started.elapsed().as_millis());
                 job.finished_at = Some(unix_now());
                 job.updated_at = unix_millis().max(job.started_at);
-                job.returncode = exit
-                    .as_ref()
-                    .ok()
-                    .and_then(|s| s.code().or_else(|| s.signal().map(|signal| -signal)));
+                job.returncode = returncode;
+                job.left_running = left.len();
                 job.status = if closed {
                     "interrupted"
                 } else if job.cancelled {
                     "cancelled"
-                } else if exit.as_ref().is_ok_and(|s| s.success()) {
+                } else if returncode == Some(0) {
                     "completed"
                 } else {
                     "failed"
@@ -929,6 +1096,25 @@ impl Jobs {
             }
             route::start_courier(&shared, &mut state);
             shared.changed.notify_all();
+            drop(state);
+            while !left.is_empty() {
+                match left.iter().find_map(|process| Handle::open(*process)) {
+                    Some(handle) => {
+                        handle.wait(None);
+                    }
+                    None => thread::sleep(Duration::from_millis(100)),
+                }
+                let mut state = shared.state.lock().unwrap();
+                left = process::in_group(pid);
+                if let Some(job) = state.jobs.get_mut(&id) {
+                    job.left_running = left.len();
+                }
+                if left.is_empty() {
+                    // Give the group ID back only after forgetting it.
+                    state.leftovers.remove(&id);
+                    let _ = child.wait();
+                }
+            }
         });
         if !background {
             let mut deadline = None;
@@ -962,7 +1148,7 @@ impl Jobs {
         let job = &state.jobs[&id];
         let mut response = job.metadata();
         response["ok"] = json!(true);
-        response["text"] = json!(format!("job {}: {}", id, job.status));
+        response["text"] = json!(job.line());
         if let Some(task_id) = &job.task_id {
             response["task_id"] = json!(task_id);
             response["ttl_ms"] = json!(TASK_TTL_MS);
@@ -1019,7 +1205,7 @@ impl Jobs {
                 None => "unknown".to_owned(),
             };
             response["text"] = json!(format!(
-                "job {}: {}, exit {}, {} stdout lines, {} stderr lines{}",
+                "job {}: {}, exit {}, {} stdout lines, {} stderr lines{}{}",
                 id,
                 job.status,
                 exit,
@@ -1029,7 +1215,8 @@ impl Jobs {
                     " (capture truncated)"
                 } else {
                     ""
-                }
+                },
+                job.left_note()
             ));
             return response;
         }
@@ -1187,13 +1374,16 @@ impl Jobs {
         let mut size = 0;
         let mut omitted = false;
         for (number, line) in all {
+            let found = match action {
+                "grep" => line.find(pattern.unwrap()),
+                "failures" => line.to_ascii_lowercase().find("fail"),
+                "errors" => line.to_ascii_lowercase().find("error"),
+                _ => None,
+            };
             let selected = match action {
                 "lines" => number >= start && number <= end,
                 "tail" => number > capture.count().saturating_sub(n),
-                "grep" => line.contains(pattern.unwrap()),
-                "failures" => line.to_ascii_lowercase().contains("fail"),
-                "errors" => line.to_ascii_lowercase().contains("error"),
-                _ => false,
+                _ => found.is_some(),
             };
             if !selected {
                 continue;
@@ -1211,6 +1401,12 @@ impl Jobs {
             let available = RESPONSE_BYTES.saturating_sub(size);
             if line.len() > available {
                 omitted = true;
+                if let Some(at) = found.filter(|_| available > 0) {
+                    let part = excerpt(line, at, available.min(EXCERPT_BYTES));
+                    size += part.len();
+                    lines.push(json!({"line":number,"text":part}));
+                    continue;
+                }
                 if available > 0 {
                     let part = if action == "tail" {
                         let mut start = line.len() - available;
@@ -1260,6 +1456,31 @@ impl Jobs {
             _ => gap,
         };
         let truncated = omitted || incomplete;
+        // The text is empty without a hit, so that programs can test it. The
+        // note keeps a person or model from reading that as good news.
+        if action == "grep" && lines.is_empty() && !omitted {
+            let (name, other_name, other) = if std::ptr::eq(capture, &job.stdout) {
+                ("stdout", "stderr", job.stderr.count())
+            } else {
+                ("stderr", "stdout", job.stdout.count())
+            };
+            let scope = match (gap, job.status) {
+                (true, _) => " in the part of the output that was kept",
+                (false, "running") => " so far",
+                _ => "",
+            };
+            let mut note = format!(
+                "No {name} line contains {}{scope}. The search is for plain text, not a regular expression.",
+                json!(pattern)
+            );
+            if other > 0 {
+                note.push_str(&format!(
+                    " {other} {other_name} line{} not searched.",
+                    if other == 1 { " was" } else { "s were" }
+                ));
+            }
+            response["note"] = json!(note);
+        }
         if truncated {
             if !text.is_empty() {
                 text.push('\n');
@@ -1277,11 +1498,17 @@ impl Jobs {
             return error("id must be a nonnegative integer or a job and run_id");
         };
         let mut state = self.shared.state.lock().unwrap();
+        let leftover = state.leftovers.get(&id).copied();
         let Some(job) = state.jobs.get_mut(&id) else {
             return missing_job();
         };
         if expected.is_some_and(|run| run != job.run_id) {
             return run_changed();
+        }
+        if let Some(group) = leftover {
+            // SAFETY: the unreaped leader keeps this group ID reserved.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            return json!({"ok":true,"text":format!("job {id}: its background processes were ended"),"id":id});
         }
         if job.status != "running" {
             return json!({"ok":false,"text":"job is not running","error_code":"job_not_running"});
@@ -1407,9 +1634,17 @@ impl Jobs {
             .any(|job| job.status == "running" || job.undelivered())
     }
 
-    pub fn shutdown(&self) -> anyhow::Result<()> {
+    /// End all running jobs and save. Processes that outlived their job end
+    /// too when a client asked for the stop. An idle session leaves them.
+    pub fn shutdown(&self, requested: bool) -> anyhow::Result<()> {
         let mut state = self.shared.state.lock().unwrap();
         state.closed = true;
+        if requested {
+            for group in state.leftovers.values() {
+                // SAFETY: the unreaped leader keeps this group ID reserved.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+        }
         for job in state.jobs.values_mut().filter(|j| j.status == "running") {
             if job.pid > 0 {
                 unsafe {
@@ -1418,6 +1653,7 @@ impl Jobs {
             }
             job.cancelled = true;
         }
+        self.shared.changed.notify_all();
         let deadline = Instant::now() + Duration::from_secs(2);
         while state.jobs.values().any(|job| job.status == "running") {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1662,29 +1898,6 @@ impl State {
     }
 }
 
-fn wait_unreaped(pid: i32) -> std::io::Result<()> {
-    loop {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
-        // SAFETY: waitid receives writable storage for its output. Only its
-        // return code is needed here, and Child::wait collects the exit status.
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1748,7 +1961,10 @@ mod tests {
                 updated_at: 0,
                 recipe: None,
                 command_kind: "redacted".into(),
+                directory: None,
                 pid: 0,
+                open_pipes: 0,
+                left_running: 0,
                 started: Instant::now(),
                 elapsed_ms: Some(0),
                 finished_at: Some(unix_now()),
@@ -1882,7 +2098,7 @@ mod tests {
             false
         );
         assert_eq!(jobs.handle(&json!({"op":"cancel","id":3}))["ok"], true);
-        jobs.shutdown().unwrap();
+        jobs.shutdown(true).unwrap();
     }
 
     #[test]
@@ -2037,10 +2253,140 @@ mod tests {
             assert!(Instant::now() < deadline, "job did not reach sleep");
             thread::yield_now();
         }
-        jobs.shutdown().unwrap();
+        jobs.shutdown(true).unwrap();
         let result = jobs.handle(&json!({"op":"result", "id":id, "action":"lines"}));
         assert_eq!(result["status"], "interrupted");
         assert_eq!(result["text"], "ready");
+    }
+
+    fn until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "this did not happen in time");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_cancelled_job_ends_while_an_escaped_process_holds_its_pipes() {
+        let jobs = Jobs::new();
+        let run = jobs.handle(
+            &json!({"op":"run","command":"setsid sh -c 'echo $$; exec sleep 20' & sleep 20","background":true}),
+        );
+        let result = || jobs.handle(&json!({"op":"result","id":run["id"],"action":"lines"}));
+        until(|| result()["text"] != "");
+        let escaped: i32 = result()["text"].as_str().unwrap().parse().unwrap();
+        jobs.handle(&json!({"op":"cancel","id":run["id"]}));
+        until(|| result()["status"] == "cancelled");
+        assert!(!jobs.active());
+        // SAFETY: the test started this process, and it sleeps until now.
+        unsafe { libc::kill(escaped, libc::SIGKILL) };
+    }
+
+    #[test]
+    fn processes_that_outlive_their_job_are_reported_and_can_be_ended() {
+        let jobs = Jobs::new();
+        let command = json!({"op":"run","command":"sleep 20 >/dev/null 2>&1 & echo $!"});
+        let alive = |run: &Value| {
+            let request = json!({"op":"result","id":run["id"],"action":"lines"});
+            let pid = jobs.handle(&request)["text"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            process::look_up(pid).is_some()
+        };
+        let first = jobs.handle(&command);
+        assert_eq!(first["status"], "completed");
+        assert_eq!(first["left_running"], 1);
+        assert!(first["text"].as_str().unwrap().contains("still runs"));
+        assert!(alive(&first));
+        assert_eq!(
+            jobs.handle(&json!({"op":"cancel","id":first["id"]}))["ok"],
+            true
+        );
+        until(|| !alive(&first));
+        let list = || jobs.handle(&json!({"op":"jobs"}));
+        until(|| list()["jobs"][0].get("left_running").is_none());
+        let again = jobs.handle(&json!({"op":"cancel","id":first["id"]}));
+        assert_eq!(again["error_code"], "job_not_running");
+        let second = jobs.handle(&command);
+        assert!(alive(&second));
+        jobs.shutdown(true).unwrap();
+        until(|| !alive(&second));
+    }
+
+    #[test]
+    fn jobs_are_unattended_and_follow_the_surroundings_of_the_cell() {
+        let jobs = Jobs::new();
+        let show = "echo $GIT_EDITOR $EDITOR $VISUAL $PAGER $GIT_PAGER $GIT_TERMINAL_PROMPT $DEBIAN_FRONTEND; pwd; echo \"${HOME-none}\"";
+        let run = |request: Value| {
+            let run = jobs.handle(&request);
+            assert_eq!(run["ok"], true, "{run}");
+            let id = &run["id"];
+            let receipt = jobs.handle(&json!({"op":"result","id":id,"action":"receipt"}));
+            let mut text = jobs.handle(&json!({"op":"result","id":id,"action":"lines"}));
+            (
+                text["text"].take(),
+                receipt["receipt"]["execution"]["working_directory"].clone(),
+            )
+        };
+        let here = std::env::current_dir().unwrap();
+        let (text, directory) = run(json!({"op":"run","command":show}));
+        let text = text.as_str().unwrap().to_owned();
+        assert!(text.starts_with("true true true cat cat 0 noninteractive\n"));
+        assert!(text.contains(here.to_str().unwrap()));
+        assert_eq!(directory, ".");
+        let (text, directory) = run(json!({"op":"run","command":show,"cwd":here.join("src"),
+            "env":[["EDITOR","ed"],["HOME",null],["PAGER",{"base64":STANDARD.encode(b"\xff")}]]}));
+        let text = text.as_str().unwrap().to_owned();
+        assert!(text.starts_with("true ed true \u{fffd} cat 0 noninteractive\n"));
+        assert!(text.ends_with("/src\nnone"));
+        assert_eq!(directory, "src");
+        let (_, directory) = run(json!({"op":"run","command":["true"],"cwd":"/"}));
+        assert_eq!(directory, "(outside the project)");
+        for wrong in [
+            json!({"cwd":"src"}),
+            json!({"cwd":"/no such directory"}),
+            json!({"env":{"A":"b"}}),
+            json!({"env":[["A=B","c"]]}),
+            json!({"env":[["A","b\0c"]]}),
+        ] {
+            let mut request = json!({"op":"run","command":"true"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(wrong.as_object().unwrap().clone());
+            assert_eq!(jobs.handle(&request)["ok"], false, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn searches_show_the_match_in_a_very_long_line() {
+        let mut output = "é".repeat(50_000);
+        output.push_str("NEEDLE Error: failed");
+        output.push_str(&"b".repeat(50_000));
+        output.push_str("\nNEEDLE again: error, fail\n");
+        let jobs = stored(output.as_bytes());
+        for search in [
+            json!({"action":"grep","pattern":"NEEDLE"}),
+            json!({"action":"failures"}),
+            json!({"action":"errors"}),
+        ] {
+            let mut request = json!({"op":"result","id":1});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(search.as_object().unwrap().clone());
+            let result = jobs.handle(&request);
+            let first = result["lines"][0]["text"].as_str().unwrap();
+            assert!(first.contains("NEEDLE Error: failed"), "{search}");
+            assert!(first.len() <= EXCERPT_BYTES);
+            assert_eq!(result["lines"][1]["line"], 2);
+            assert_eq!(result["selection_truncated"], true);
+        }
+        assert_eq!(excerpt("abcdef", 5, 2), "ef");
+        assert_eq!(excerpt("abcdef", 0, 2), "ab");
     }
 
     #[test]
@@ -2087,7 +2433,10 @@ mod tests {
                     updated_at: 0,
                     recipe: None,
                     command_kind: "redacted".into(),
+                    directory: None,
                     pid: 0,
+                    open_pipes: 0,
+                    left_running: 0,
                     started: Instant::now(),
                     elapsed_ms: None,
                     finished_at,
@@ -2281,7 +2630,10 @@ mod tests {
                     updated_at: finished,
                     recipe: None,
                     command_kind: "redacted".into(),
+                    directory: None,
                     pid: 0,
+                    open_pipes: 0,
+                    left_running: 0,
                     started: Instant::now(),
                     elapsed_ms: Some(0),
                     finished_at: Some(0),

@@ -102,8 +102,13 @@ function request(method, params) {
 function text(result) {
   return (result.content || []).filter(item => item.type === "text").map(item => item.text).join("\n");
 }
+// Stay with the session shown, even if the agent moves to another one.
+let session;
 function tool(name, args = {}) {
-  return request("tools/call", {name, arguments:args});
+  return request("tools/call", {name, arguments:session ? {...args, session} : args});
+}
+function details(result) {
+  return result._meta?.["irippybox/details"] || result.structuredContent || {};
 }
 function node(tag, text) {
   const element = document.createElement(tag);
@@ -126,7 +131,8 @@ function bars(target, items, unit = "") {
   }
 }
 function render(result) {
-  const {session, handoff, progress} = result.structuredContent || {};
+  const {handoff, progress} = result.structuredContent || {};
+  session = result.structuredContent?.session || session;
   jobs = result.structuredContent?.jobs || [];
   el("title").textContent = session ? "Session · " + session : "Session";
   el("summary").textContent = jobs.length ? handoff?.summary || "" : text(result) || "No jobs yet.";
@@ -178,9 +184,10 @@ async function read(receipt, offset) {
     const result = receipt ? await tool("receipt", {id:selected}) :
       await tool("result", {id:selected, stream:el("stream").value, ...selection});
     if (version !== generation) return;
-    const data = result.structuredContent || {};
+    const data = details(result);
+    // The first item is the output. A second one repeats the details for models.
     el("log").textContent = receipt && data.receipt ?
-      JSON.stringify(data.receipt, null, 2) : text(result) || "No matching lines.";
+      JSON.stringify(data.receipt, null, 2) : result.content?.[0]?.text || "No matching lines.";
     if (Number.isInteger(data.next_offset)) {
       nextOffset = data.next_offset;
       el("more").disabled = data.eof;
@@ -226,7 +233,7 @@ async function inspect(name) {
   try {
     const result = await tool("inspect", name ? {name} : {});
     if (version !== inspection) return;
-    const data = result.structuredContent || {};
+    const data = details(result);
     el("value").textContent = data.symbols?.length ? "" : text(result);
     if (!name) {
       el("symbols").replaceChildren();
@@ -266,8 +273,8 @@ function confirmAction(action, args, warning) {
 }
 el("back").onclick = () => { el("confirm").hidden = true; el("apply").onclick = null; };
 el("cancel").onclick = () => confirmAction("cancel", {id:selected}, "Cancel job #" + selected + " and its process group?");
-el("interrupt").onclick = () => confirmAction("interrupt", {}, "Interrupt the current cell, even if another client started it?");
-el("reset").onclick = () => confirmAction("reset", {}, "Clear all Python state for this session? Shell jobs will remain.");
+el("interrupt").onclick = () => confirmAction("interrupt", {force:true}, "Interrupt the current cell, even if another client started it?");
+el("reset").onclick = () => confirmAction("reset", {force:true}, "Clear all Python state for this session, for every agent in it? Shell jobs will remain.");
 window.addEventListener("message", event => {
   const msg = event.data;
   if (event.source !== parent || msg?.jsonrpc !== "2.0") return;

@@ -49,16 +49,18 @@ impl Streams {
         id: Value,
         method: &str,
         params: &Value,
+        session: &str,
         dispatch: &Arc<Dispatch>,
         output: &Output,
     ) -> Result<()> {
         if method == "events/list" {
-            let events: Vec<_> = TYPES.iter().map(|(name,description)| json!({
-                "name":name,"description":description,"delivery":["poll","push"],
-                "inputSchema":if *name == "file.changed" {json!({"type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":1024}},"required":["path"],"additionalProperties":false})}
-                    else {json!({"type":"object","properties":if name.starts_with("job.") {json!({"id":{"type":"integer","minimum":1}})} else {json!({})},"additionalProperties":false})},
-                "payloadSchema":{"type":"object"}
-            })).collect();
+            let events: Vec<_> = TYPES.iter().map(|(name,description)| {
+                let mut schema = if *name == "file.changed" {json!({"type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":1024}},"required":["path"],"additionalProperties":false})}
+                    else {json!({"type":"object","properties":if name.starts_with("job.") {json!({"id":{"type":"integer","minimum":1}})} else {json!({})},"additionalProperties":false})};
+                schema["properties"]["session"] = json!({"type":"string","description":"The session to watch. The current one if omitted."});
+                json!({"name":name,"description":description,"delivery":["poll","push"],
+                    "inputSchema":schema,"payloadSchema":{"type":"object"}})
+            }).collect();
             return write_value(
                 output,
                 &Protocol::Modern.response(id, json!({"events":events}), true),
@@ -106,7 +108,7 @@ impl Streams {
             );
         }
         let mut query = json!({
-            "op":"events","name":params["name"],"cursor":params["cursor"],"arguments":params["arguments"],
+            "op":"events","session":session,"name":params["name"],"cursor":params["cursor"],"arguments":params["arguments"],
             "maxEvents":params["maxEvents"].as_u64().unwrap_or(100).min(100)
         });
         if let Some(age) = params.get("maxAgeMs") {

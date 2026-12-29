@@ -76,6 +76,16 @@ print(result.returncode)
         self.assertFalse((self.cwd / "forbidden-python").exists())
         self.assertFalse((self.cwd / "forbidden-shell").exists())
 
+    def test_restricted_jobs_follow_the_cell_inside_the_sandbox(self):
+        self.restricted_available()
+        (self.cwd / "inner").mkdir()
+        code = "import os; os.chdir('inner'); os.environ['ADDED'] = 'yes'\nprint(sh('pwd; echo $ADDED').stdout)"
+        output = self.cli("exec", code, env=self.restricted)["text"]
+        self.assertEqual(output.split(), ["/workspace/inner", "yes"])
+        # A directory that exists only outside the sandbox is no way out.
+        code = "print(sh('ls -d ' + repr(" + repr(str(self.cwd)) + ")).returncode)"
+        self.assertNotEqual(self.cli("exec", code, env=self.restricted)["text"].strip(), "0")
+
     def test_restricted_scratch_space_is_bounded_and_linked_commands_resolve(self):
         self.restricted_available()
         # Debian-style hosts link commands such as awk through /etc/alternatives.

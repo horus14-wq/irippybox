@@ -90,6 +90,8 @@ struct SavedJob {
     #[serde(default)]
     command_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     notice: Option<Notice>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     released: bool,
@@ -391,7 +393,10 @@ impl Archive {
                 command_kind: record
                     .command_kind
                     .unwrap_or_else(|| "command (redacted)".into()),
+                directory: record.directory,
                 pid: 0,
+                open_pipes: 0,
+                left_running: 0,
                 started: Instant::now(),
                 finished_at: Some(record.finished_at.unwrap_or_else(super::unix_now)),
                 // Nobody saw a job left running stop, so its duration stays unknown.
@@ -458,6 +463,7 @@ impl Archive {
                 updated_at: Some(job.updated_at),
                 recipe: job.recipe.clone(),
                 command_kind: Some(job.command_kind.clone()),
+                directory: job.directory.clone(),
                 notice: job.notice.clone(),
                 released: job.released,
             });
@@ -553,7 +559,10 @@ mod tests {
                 updated_at: 0,
                 recipe: None,
                 command_kind: "redacted".into(),
+                directory: None,
                 pid: 0,
+                open_pipes: 0,
+                left_running: 0,
                 started: Instant::now(),
                 finished_at: None,
                 elapsed_ms: None,
@@ -577,7 +586,10 @@ mod tests {
                 updated_at: 0,
                 recipe: None,
                 command_kind: "redacted".into(),
+                directory: None,
                 pid: 0,
+                open_pipes: 0,
+                left_running: 0,
                 started: Instant::now(),
                 finished_at: None,
                 elapsed_ms: None,

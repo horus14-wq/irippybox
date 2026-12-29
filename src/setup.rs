@@ -86,9 +86,18 @@ pub fn target(client: &str, path: Option<&Path>) -> Result<PathBuf> {
     Ok(std::path::absolute(path)?)
 }
 
+/// The arguments of a client's server entry. Without a fixed name, each agent
+/// that starts the server gets its own session.
+pub fn server_args(session: Option<&str>) -> Vec<&str> {
+    match session {
+        Some(name) => vec!["--session", name, "mcp"],
+        None => vec!["mcp"],
+    }
+}
+
 struct Entry<'a> {
     command: String,
-    args: [&'a str; 3],
+    args: Vec<&'a str>,
     python: Option<&'a str>,
     profile_env: BTreeMap<String, String>,
 }
@@ -109,7 +118,7 @@ enum JsonLayout {
 impl Entry<'_> {
     fn policy_receipt(&self, python: &str, policy: &BTreeMap<String, String>) -> Result<String> {
         // Bind the policy to the original launch. BTreeMap supplies stable key order.
-        let settings = serde_json::to_vec(&(&self.command, self.args, python, policy))?;
+        let settings = serde_json::to_vec(&(&self.command, &self.args, python, policy))?;
         Ok(format!("{:x}", Sha256::digest(settings)))
     }
 
@@ -152,7 +161,9 @@ impl Entry<'_> {
             }),
             JsonLayout::OpenCode => json!({
                 "type": "local",
-                "command": [&self.command, self.args[0], self.args[1], self.args[2]],
+                "command": std::iter::once(self.command.as_str())
+                    .chain(self.args.iter().copied())
+                    .collect::<Vec<_>>(),
                 "environment": vars.into_iter().collect::<BTreeMap<_, _>>(),
             }),
             // Prime Agent's env map takes references to variables in its own environment.
@@ -161,7 +172,7 @@ impl Entry<'_> {
                     .into_iter()
                     .map(|(key, value)| format!("{key}={value}"))
                     .chain(std::iter::once(self.command.clone()))
-                    .chain(self.args.map(str::to_owned))
+                    .chain(self.args.iter().map(|arg| (*arg).to_owned()))
                     .collect::<Vec<_>>();
                 json!({"type": "stdio", "command": ENV_COMMAND, "args": args})
             }
@@ -175,8 +186,8 @@ impl Entry<'_> {
             vars.insert(&key, value(setting));
         }
         let mut args = Array::new();
-        for arg in self.args {
-            args.push(arg);
+        for arg in &self.args {
+            args.push(*arg);
         }
         let mut entry = Table::new();
         entry.insert("command", value(self.command.as_str()));
@@ -228,7 +239,12 @@ impl Entry<'_> {
             }
             JsonLayout::PrimeAgent => {
                 let args = item["args"].as_array().ok_or_else(conflict)?;
-                let (assignments, _) = args.split_last_chunk::<4>().ok_or_else(conflict)?;
+                // The executable and its arguments follow the assignments.
+                let (assignments, _) = args
+                    .len()
+                    .checked_sub(self.args.len() + 1)
+                    .map(|count| args.split_at(count))
+                    .ok_or_else(conflict)?;
                 assignments
                     .iter()
                     .map(|arg| {
@@ -260,9 +276,11 @@ impl Entry<'_> {
                     .get("args")
                     .and_then(Item::as_array)
                     .is_some_and(|args| {
-                        args.iter()
-                            .map(toml_edit::Value::as_str)
-                            .eq(self.args.map(Some))
+                        args.iter().map(toml_edit::Value::as_str).eq(self
+                            .args
+                            .iter()
+                            .copied()
+                            .map(Some))
                     }),
             conflict()
         );
@@ -642,6 +660,10 @@ fn read_config(path: &Path) -> Result<Option<Snapshot>> {
         text.len() as u64 <= CONFIG_LIMIT,
         "MCP configuration exceeds 4 MiB"
     );
+    // Some editors add a byte order mark, which the parsers refuse.
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
     Ok(Some(Snapshot { text, metadata }))
 }
 
@@ -719,13 +741,15 @@ fn write_config(path: &Path, before: Option<&Snapshot>, text: &str) -> Result<()
 pub fn apply(
     client: &str,
     path: Option<&Path>,
-    name: &str,
+    session: Option<&str>,
     python: Option<&str>,
     uninstall: bool,
     apply: bool,
 ) -> Result<Value> {
     let path = target(client, path)?;
-    crate::session::validate_name(name)?;
+    if let Some(name) = session {
+        crate::session::validate_name(name)?;
+    }
     let python = if uninstall {
         None
     } else {
@@ -747,7 +771,7 @@ pub fn apply(
     };
     let entry = Entry {
         command,
-        args: ["--session", name, "mcp"],
+        args: server_args(session),
         python,
         profile_env,
     };
@@ -816,8 +840,9 @@ pub fn apply(
             text.push_str(&format!("\nPython from {old}\nPython to {new}"))
         }
         (Some(old), None, false) => text.push_str(&format!(
-            "\nCommand {} --session {name} mcp\nPython {old}",
-            entry.command
+            "\nCommand {} {}\nPython {old}",
+            entry.command,
+            entry.args.join(" ")
         )),
         _ => {}
     }

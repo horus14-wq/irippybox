@@ -52,7 +52,7 @@ export interface ResultOptions extends StreamOptions {
 }
 export type ResultReply<O extends ResultOptions> =
   O extends { offset: number } ? ReadReply :
-  O extends { tail: number } | { grep: string } | { start: number } | { end: number } ? LinesReply :
+  O extends { tail: number } | { grep: string } | { start: number } | { end: number } | { stderr: true } ? LinesReply :
   JobReply;
 
 export interface VerifyOptions extends CallOptions {

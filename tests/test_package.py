@@ -53,7 +53,7 @@ class PackageTests(unittest.TestCase):
                          "LICENSE", "README.md", "GUIDE.md", "COOLIDEAS.md", "THIRD_PARTY_NOTICES.md",
                          "Cargo.lock", "DEPENDENCIES.json"):
                 self.assertIn("irippybox/" + path, names)
-            for document in ("README.md", "GUIDE.md", "COOLIDEAS.md"):
+            for document in ("README.md", "GUIDE.md", "COOLIDEAS.md", "SECURITY.md"):
                 page = tar.extractfile("irippybox/" + document).read().decode("utf-8")
                 for link in re.findall(r"\]\(([^)]+)\)", page):
                     target = urlsplit(link)

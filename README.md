@@ -28,7 +28,7 @@ A shell tool forgets everything between calls and pours whole logs into the conv
 - **Checks what passed.** A recipe lists the checks it expects. Missing or skipped ones don't count, even at exit code 0.
 - **Compares and narrows.** Run a check across many files, compare two runs or bisect an ordered list of changes.
 - **Hands off.** Save decisions and next steps. With disk storage on, finished jobs and receipts survive a restart.
-- **Works in teams.** Share a session, or grant another agent a short-lived summary of one result without its logs.
+- **Works in teams.** Every agent gets its own session. Agents can [join shared ones](GUIDE.md#individual-and-shared-sessions), use several and switch as the work changes. Or grant another agent a short-lived summary of one result without its logs.
 
 ```python
 job = bg(["python3", "-m", "unittest", "discover"])
@@ -91,6 +91,6 @@ irippybox stop
 
 ## Know before you run it
 
-By default, code runs with your user permissions, so use only trusted code and clients. An optional [restricted profile](GUIDE.md#execution-profiles) limits files, network and environment on supported Linux hosts. Receipts are local records, not tamper-proof attestations. This is a release candidate, and interfaces may change before 1.0.
+By default, code runs with your user permissions, so use only trusted code and clients. An optional [restricted profile](GUIDE.md#execution-profiles) limits files, network and environment on supported Linux hosts. Receipts are local records, not tamper-proof attestations. This is a release candidate, and interfaces may change before 1.0. Please [report vulnerabilities privately](SECURITY.md).
 
 [Apache License 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

@@ -4,8 +4,9 @@ import __future__
 import ast
 import asyncio
 import base64
+import builtins
+import codecs
 from collections import deque
-import contextlib
 import inspect
 import io
 import itertools
@@ -24,11 +25,18 @@ import traceback
 import types
 
 
-OUTPUT_LIMIT = 24_000
+# A cell reply keeps this many characters from the start and end of what it
+# printed. A failure keeps both ends too, a displayed value only its start.
+OUTPUT_HEAD, OUTPUT_TAIL = 16_000, 8_000
+ERROR_HEAD, ERROR_TAIL = 5_000, 3_000
+LATE_HEAD, LATE_TAIL = 4_000, 2_000
 DETAIL_LIMIT = 8_000
 FRAME_LIMIT = 8 * 1024 * 1024
 SOURCE_LIMIT = 64_000
 HISTORY_SOURCE_LIMIT = 8_192
+# The supervisor sends this instead of SIGINT while os.system() waits, because
+# Python ignores SIGINT then. Keep it equal to the number in kernel.rs.
+DEFERRED_INTERRUPT = 42
 LAST_VALUE = "@irippybox:last-value"
 FUTURE_FLAGS = 0
 for feature in __future__.all_feature_names:
@@ -39,6 +47,7 @@ class Channel:
     def __init__(self, reader, writer):
         self.reader = reader
         self.writer = writer
+        self.forked = False
 
     def read(self):
         frame = self.reader.readline()
@@ -56,7 +65,17 @@ class Channel:
         self.writer.write(frame + b"\n")
         self.writer.flush()
 
+    def leave(self):
+        """Cut off a forked child, so that only the session's own process can
+        use the connection. The shared descriptor number stays taken."""
+        self.forked = True
+        null = os.open(os.devnull, os.O_RDWR)
+        os.dup2(null, self.writer.fileno(), inheritable=False)
+        os.close(null)
+
     def rpc(self, op, **arguments):
+        if self.forked:
+            raise RuntimeError("Shell job helpers work only in the session's own process, not in a forked child")
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Shell job helpers must run on the Python cell thread")
 
@@ -85,58 +104,174 @@ class Channel:
 
 
 class Capture:
-    """Collect a bounded prefix of text written by a cell."""
+    """Collect the first and the last text written by a cell, within limits."""
 
-    def __init__(self, limit):
+    def __init__(self, limit, tail=0):
         self.limit = limit
-        self.text = io.StringIO()
+        self.tail_limit = tail
+        self.head = io.StringIO()
+        self.tail = ""
+        self.characters = 0
+        self.newlines = 0
         self.truncated = False
-        self.lock = threading.Lock()
+        # A signal handler may print while the same thread is printing.
+        self.lock = threading.RLock()
 
     def write(self, chunk):
         with self.lock:
-            retained = self.limit - self.text.tell()
+            retained = self.limit - self.head.tell()
             if retained:
-                self.text.write(chunk[:retained])
-            self.truncated |= len(chunk) > retained
+                self.head.write(chunk[:retained])
+            if self.tail_limit and len(chunk) > retained:
+                self.tail += chunk[max(retained, len(chunk) - self.tail_limit):]
+                # Trim only now and then, so many short writes stay cheap.
+                if len(self.tail) > 2 * self.tail_limit:
+                    self.tail = self.tail[-self.tail_limit:]
+            self.characters += len(chunk)
+            self.newlines += chunk.count("\n")
+            self.truncated |= self.characters > self.limit + self.tail_limit
         return len(chunk)
 
     def getvalue(self):
         with self.lock:
-            return self.text.getvalue()
+            head = self.head.getvalue()
+            if not self.truncated:
+                return head + self.tail
+            if not self.tail_limit:
+                return f"{head}\n[Python output truncated: this value is longer than the part shown]"
+            tail = self.tail[-self.tail_limit:]
+            # Prefer whole lines on both sides of the gap.
+            if (end := head.rfind("\n") + 1) > self.limit // 2:
+                head = head[:end]
+            if 0 < (start := tail.find("\n") + 1) < self.tail_limit // 2:
+                tail = tail[start:]
+            omitted = self.characters - len(head) - len(tail)
+            lines = self.newlines - head.count("\n") - tail.count("\n")
+            lines = f" ({lines:,} line{'' if lines == 1 else 's'})" if lines else ""
+            gap = "" if head.endswith("\n") else "\n"
+            return (f"{head}{gap}[Python output truncated: {omitted:,} of {self.characters:,} characters{lines} "
+                    "left out here. Keep long output in a variable or a bg() job and print the part you need.]\n"
+                    f"{tail}")
 
 
-class BinaryOutput:
-    def __init__(self, capture):
-        self.capture = capture
+class OutputRouter:
+    """Send what Python prints to the running cell.
 
-    def write(self, chunk):
+    Between cells it is kept for the next reply, since background threads can
+    print at any time. The streams below stay the same for the whole session,
+    because logging handlers and libraries keep the one they first saw.
+    """
+
+    def __init__(self):
+        self.forked = False
+        self._reset()
+
+    def _reset(self):
+        self.lock = threading.RLock()
+        self.decoders = {descriptor: codecs.getincrementaldecoder("utf-8")("replace") for descriptor in (1, 2)}
+        self.late = self.capture = Capture(LATE_HEAD, LATE_TAIL)
+
+    def leave(self):
+        """In a forked child, write to the real descriptors instead."""
+        self.forked = True
+        # Another thread of the parent may have held these locks.
+        self._reset()
+
+    def _end_bytes(self, descriptor):
+        if rest := self.decoders[descriptor].decode(b"", final=True):
+            self.capture.write(rest)
+
+    def begin(self, capture):
+        """Collect in this capture and return what was printed since end()."""
+        with self.lock:
+            late = self.late
+            for descriptor in self.decoders:
+                self._end_bytes(descriptor)
+            self.capture = capture
+            self.late = Capture(LATE_HEAD, LATE_TAIL)
+        return late
+
+    def end(self):
+        with self.lock:
+            for descriptor in self.decoders:
+                self._end_bytes(descriptor)
+            self.capture = self.late
+
+    @staticmethod
+    def _write_through(descriptor, data):
+        while data:
+            data = data[os.write(descriptor, data):]
+
+    def write(self, descriptor, text):
+        if self.forked:
+            self._write_through(descriptor, text.encode("utf-8", errors="replace"))
+        else:
+            with self.lock:
+                self._end_bytes(descriptor)
+                self.capture.write(text)
+        return len(text)
+
+    def write_bytes(self, descriptor, chunk):
         data = memoryview(chunk).cast("B")
-        # Read at most the bytes that could contribute to the text prefix.
-        prefix = data[:self.capture.limit * 4].tobytes()
-        self.capture.write(prefix.decode("utf-8", errors="replace"))
-        self.capture.truncated |= len(prefix) < len(data)
+        if self.forked:
+            self._write_through(descriptor, data)
+        else:
+            # Decode in blocks, so a large buffer does not need a second large
+            # one. A character may be split between two calls.
+            with self.lock:
+                for start in range(0, len(data), 1 << 16):
+                    self.capture.write(self.decoders[descriptor].decode(data[start:start + (1 << 16)]))
         return len(data)
 
-    def flush(self):
-        pass
+
+class BinaryOutput(io.BufferedIOBase):
+    mode = "wb"
+
+    def __init__(self, router, descriptor):
+        self._router = router
+        self._descriptor = descriptor
+
+    def writable(self):
+        return True
+
+    def fileno(self):
+        return self._descriptor
+
+    def write(self, chunk):
+        return self._router.write_bytes(self._descriptor, chunk)
+
+    def close(self):
+        """Do nothing. Later cells still need the stream."""
 
 
 class TextOutput(io.TextIOBase):
     encoding = "utf-8"
     errors = "replace"
+    mode = "w"
 
-    def __init__(self, capture):
-        self.capture = capture
-        self.buffer = BinaryOutput(capture)
+    def __init__(self, router, descriptor):
+        self._router = router
+        self._descriptor = descriptor
+        self.name = {1: "<stdout>", 2: "<stderr>"}[descriptor]
+        self.buffer = BinaryOutput(router, descriptor)
 
     def writable(self):
         return True
 
+    def fileno(self):
+        # What programs write here reaches the reply too, after Python's text.
+        return self._descriptor
+
+    def reconfigure(self, *, encoding=None, errors=None, newline=None, line_buffering=None, write_through=None):
+        """Accept the options of a console stream. Cell output stays UTF-8."""
+
+    def close(self):
+        """Do nothing. Later cells still need the stream."""
+
     def write(self, chunk):
         if not isinstance(chunk, str):
             raise TypeError("write() requires a string")
-        return self.capture.write(chunk)
+        return self._router.write(self._descriptor, chunk)
 
 
 class OutputText(str):
@@ -147,7 +282,13 @@ class OutputText(str):
         value.entries = response.get("lines", [])
         value.selection_truncated = response.get("selection_truncated", False)
         value.capture_truncated = response.get(f"{stream}_truncated", False)
+        value.note = response.get("note")
         return value
+
+    def __repr__(self):
+        # The text stays empty for a search without a hit, so that a condition
+        # on it works. Only its display explains what was searched.
+        return f"<{self.note}>" if self.note and not self else super().__repr__()
 
     def tail(self, n=20):
         if n < 0:
@@ -367,7 +508,7 @@ class Job:
         return self._selection("tail", stream, n=n)
 
     def grep(self, pattern, *, limit=100, stream="stdout"):
-        """Select lines containing a literal substring."""
+        """Select lines containing this plain text, which is not a regular expression."""
         return self._selection("grep", stream, pattern=pattern, limit=limit)
 
     @property
@@ -555,6 +696,41 @@ def reply(ok, text, **fields):
     return {"ok": ok, "text": clean_text, **fields}
 
 
+def cell_filename(number):
+    return f"<irippybox cell {number}>"
+
+
+def job_text(value):
+    """Prepare a command, path or variable for the supervisor.
+
+    Linux allows any bytes in them, while protocol frames hold only Unicode.
+    Other types pass unchanged and get the supervisor's error message.
+    """
+    if isinstance(value, os.PathLike):
+        value = os.fspath(value)
+    if isinstance(value, str):
+        try:
+            value = os.fsencode(value)
+        except UnicodeEncodeError:
+            raise ValueError(f"Shell jobs cannot take text with a lone surrogate: {value[:80]!a}") from None
+    if not isinstance(value, bytes):
+        return value
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"base64": base64.b64encode(value).decode("ascii")}
+
+
+class Exit:
+    """Replace the exit() of interactive Python, which also closes stdin."""
+
+    def __repr__(self):
+        return "exit() ends this cell. Python and its variables stay until the session is reset or stopped."
+
+    def __call__(self, code=None):
+        raise SystemExit(code)
+
+
 class CellHistory:
     def __init__(self):
         self._cells = None
@@ -564,32 +740,40 @@ class CellHistory:
         """Start recording subsequent cells in memory."""
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ValueError("History limit must be between 1 and 64 cells")
+        self._forget(len(self._cells or ()) - limit)
         self._cells = deque(self._cells or (), maxlen=limit)
         self._generation += 1
 
     def disable(self):
         """Stop recording and clear retained cells."""
+        self.clear()
         self._cells = None
-        self._generation += 1
 
     def clear(self):
         """Clear retained cells and skip the current cell."""
-        if self._cells is not None:
-            self._cells.clear()
+        self._forget(len(self._cells or ()))
         self._generation += 1
+
+    def _forget(self, count):
+        # Tracebacks show source lines of a cell for as long as it is kept.
+        for _ in range(count):
+            linecache.cache.pop(cell_filename(self._cells.popleft()["id"]), None)
 
     def _start(self):
         return (self._generation, time.monotonic_ns()) if self._cells is not None else None
 
     def _finish(self, started, cell_id, source, status):
+        """Record a cell and return whether its source is kept."""
         if started is None or started[0] != self._generation:
-            return
+            return False
         size = len(source.encode("utf-8", errors="replace"))
+        self._forget(len(self._cells) + 1 - self._cells.maxlen)
         self._cells.append({
             "id": cell_id, "status": status, "duration_ms": (time.monotonic_ns() - started[1]) // 1_000_000,
             "source_bytes": size, "source_available": size <= HISTORY_SOURCE_LIMIT,
             "source": source if size <= HISTORY_SOURCE_LIMIT else None,
         })
+        return size <= HISTORY_SOURCE_LIMIT
 
     def recent(self, limit=10, *, include_source=False):
         """Return newest cells first. Summaries contain metadata only."""
@@ -634,6 +818,13 @@ class CellHistory:
 class Worker:
     def __init__(self, channel):
         self.channel = channel
+        self.output = OutputRouter()
+        self.streams = TextOutput(self.output, 1), TextOutput(self.output, 2)
+        sys.stdout, sys.stderr = self.streams
+        os.register_at_fork(after_in_child=self._leave)
+        # Shell jobs get what cells have changed since now.
+        self.directory = os.getcwdb()
+        self.environment = dict(os.environb)
         self.runner = asyncio.Runner()
         self.future_flags = 0
         self.cell_number = 0
@@ -641,6 +832,8 @@ class Worker:
         self.scope = types.ModuleType("__main__")
         sys.modules["__main__"] = self.scope
         self.namespace = vars(self.scope)
+        self.namespace["__builtins__"] = builtins
+        builtins.exit = builtins.quit = Exit()
         self.helpers = {
             "sh": self.sh,
             "bg": self.bg,
@@ -657,9 +850,31 @@ class Worker:
             self.helpers.update(workflow_helpers(self))
         self.namespace.update(self.helpers)
 
+    def _leave(self):
+        self.output.leave()
+        self.channel.leave()
+
+    def _run_job(self, command, **options):
+        command = [job_text(part) for part in command] if isinstance(command, (list, tuple)) else job_text(command)
+        try:
+            directory = os.getcwdb()
+        except FileNotFoundError:
+            raise FileNotFoundError(
+                "The current directory of this session is gone. Choose another with os.chdir()") from None
+        if directory != self.directory:
+            options["cwd"] = job_text(directory)
+        environment = dict(os.environb)
+        if environment != self.environment:
+            options["env"] = [
+                [job_text(name), job_text(environment[name]) if name in environment else None]
+                for name in sorted(environment.keys() | self.environment.keys())
+                if environment.get(name) != self.environment.get(name)
+            ]
+        return Job(self.channel, self.channel.rpc("run", command=command, **options))
+
     def sh(self, command):
         """Run a shell string or an argument list and return a job handle."""
-        return Job(self.channel, self.channel.rpc("run", command=command, background=False))
+        return self._run_job(command, background=False)
 
     def bg(self, command, *, notify=False, route=None):
         """Start a shell string or an argument list in the background.
@@ -669,7 +884,7 @@ class Worker:
         options = {"notify": True} if notify else {}
         if route is not None:
             options["route"] = route
-        return Job(self.channel, self.channel.rpc("run", command=command, background=True, **options))
+        return self._run_job(command, background=True, **options)
 
     def _symbols(self):
         return {
@@ -715,7 +930,7 @@ class Worker:
 
     def compile(self, source, *, recipe_wrapper=False):
         self.cell_number += 1
-        filename = f"<irippybox cell {self.cell_number}>"
+        filename = cell_filename(self.cell_number)
         # Tracebacks can expand the entire failing expression, including all
         # data literals in the generated wrapper. Keep ordinary cells helpful.
         if not recipe_wrapper and len(source) <= SOURCE_LIMIT:
@@ -733,53 +948,116 @@ class Worker:
         self.future_flags = code.co_flags & FUTURE_FLAGS
         return code
 
+    def _run(self, pending):
+        """Run the coroutine of a cell that awaits something."""
+        loop = self.runner.get_loop()
+        main = None
+        cancelled = False
+
+        async def cell():
+            nonlocal main
+            main = asyncio.current_task()
+            return await pending
+
+        def interrupt(_signum, frame):
+            # While the loop waits, end the cell by cancelling it, so that its
+            # cleanup can still await. Running code gets the exception itself,
+            # because it may never return to the loop to notice.
+            nonlocal cancelled
+            module = str(frame.f_globals.get("__name__")) if frame else ""
+            waiting = module == "selectors" or module.partition(".")[0] == "asyncio"
+            if (main is None or main.done() or cancelled or not waiting
+                    or asyncio.current_task(loop) is not None):
+                raise KeyboardInterrupt
+            cancelled = True
+            main.cancel()
+            loop.call_soon_threadsafe(lambda: None)
+
+        # A cell may have chosen its own handler.
+        ours = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        if ours:
+            signal.signal(signal.SIGINT, interrupt)
+        try:
+            self.runner.run(cell())
+        except asyncio.CancelledError:
+            if cancelled:
+                raise KeyboardInterrupt from None
+            raise
+        except (KeyboardInterrupt, SystemExit):
+            # The exception can come from another task or a callback. Do not
+            # let the rest of this cell go on during later ones.
+            if main is not None and not main.done():
+                main.cancel()
+                self.runner.run(asyncio.wait({main}, timeout=0.5))
+            if main is not None and main.done() and not main.cancelled():
+                main.exception()
+            raise
+        finally:
+            if main is None or main.done():
+                pending.close()
+            if ours and signal.getsignal(signal.SIGINT) is interrupt:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+
     def execute(self, source, *, recipe_wrapper=False):
         if not isinstance(source, str):
             raise ValueError("execute requires Python source text")
 
-        output = Capture(OUTPUT_LIMIT)
+        output = Capture(OUTPUT_HEAD, OUTPUT_TAIL)
         detail = Capture(DETAIL_LIMIT)
         ok = True
         interrupted = False
+        exit_code = 0
         started = self.history._start()
-        with contextlib.redirect_stdout(TextOutput(output)), contextlib.redirect_stderr(TextOutput(output)):
-            try:
-                code = self.compile(source, recipe_wrapper=recipe_wrapper)
-                # A compiled module cell uses the persistent globals as its locals.
-                # Its code object may also be a coroutine for top-level await.
-                # The caller is trusted to execute arbitrary Python in this process.
-                cell = types.FunctionType(code, self.namespace)
-                pending = cell()
-                if code.co_flags & inspect.CO_COROUTINE:
-                    self.runner.run(pending)
+        sys.stdout, sys.stderr = self.streams
+        late = self.output.begin(output)
+        try:
+            code = self.compile(source, recipe_wrapper=recipe_wrapper)
+            # A compiled module cell uses the persistent globals as its locals.
+            # Its code object may also be a coroutine for top-level await.
+            # The caller is trusted to execute arbitrary Python in this process.
+            cell = types.FunctionType(code, self.namespace)
+            pending = cell()
+            if code.co_flags & inspect.CO_COROUTINE:
+                self._run(pending)
 
-                value = self.namespace.pop(LAST_VALUE, None)
-                if value is not None:
-                    self.namespace["_"] = value
-                    display_value(value, detail)
-            except BaseException as error:
-                ok = False
-                interrupted = isinstance(error, KeyboardInterrupt)
-                frames = error.__traceback__
-                while frames and not frames.tb_frame.f_code.co_filename.startswith("<irippybox cell "):
-                    frames = frames.tb_next
-                detail = Capture(DETAIL_LIMIT)
-                traceback.print_exception(type(error), error, frames, limit=20, file=detail)
-            finally:
-                self.namespace.pop(LAST_VALUE, None)
-                linecache.cache.pop(f"<irippybox cell {self.cell_number}>", None)
+            value = self.namespace.pop(LAST_VALUE, None)
+            if value is not None:
+                self.namespace["_"] = value
+                display_value(value, detail)
+        except BaseException as error:
+            ok = False
+            interrupted = isinstance(error, KeyboardInterrupt)
+            exit_code = 1
+            if isinstance(error, SystemExit) and (error.code is None or isinstance(error.code, int)):
+                exit_code = error.code or 0
+            frames = error.__traceback__
+            while frames and not frames.tb_frame.f_code.co_filename.startswith("<irippybox cell "):
+                frames = frames.tb_next
+            detail = Capture(ERROR_HEAD, ERROR_TAIL)
+            traceback.print_exception(type(error), error, frames, limit=20, file=detail)
+        finally:
+            self.namespace.pop(LAST_VALUE, None)
+            sys.stdout, sys.stderr = self.streams
+            if self.channel.forked:
+                # The cell called os.fork() and this is the child. It must not
+                # carry on as a second worker.
+                if exit_code:
+                    self.output.write(2, detail.getvalue())
+                os._exit(exit_code & 0xFF)
+            self.output.end()
 
-        self.history._finish(started, self.cell_number, source,
-                             "interrupted" if interrupted else "ok" if ok else "error")
+        if not self.history._finish(started, self.cell_number, source,
+                                    "interrupted" if interrupted else "ok" if ok else "error"):
+            linecache.cache.pop(cell_filename(self.cell_number), None)
 
         capture = output.getvalue()
         display = detail.getvalue()
-        truncated = output.truncated or detail.truncated
+        truncated = output.truncated or detail.truncated or late.truncated
         if capture and display and not capture.endswith("\n"):
             capture += "\n"
         text = capture + display
-        if truncated:
-            text += "\n[Python output truncated]"
+        if late.characters:
+            text = f"[Printed by background threads since the previous cell]\n{late.getvalue().rstrip()}\n\n{text}"
         if interrupted:
             return reply(False, text, truncated=truncated, interrupted=True)
         return reply(ok, text, truncated=truncated)
@@ -810,7 +1088,8 @@ def dispatch_interruptibly(worker, request):
     try:
         try:
             signal.signal(signal.SIGINT, signal.default_int_handler)
-            can_wake = signal.getsignal(signal.SIGURG) is _wake_for_interrupt
+            can_wake = (signal.getsignal(signal.SIGURG) is _wake_for_interrupt
+                        and signal.getsignal(DEFERRED_INTERRUPT) is _interrupt_later)
             if not worker.channel.rpc("cell_ready", can_wake=can_wake)["proceed"]:
                 raise KeyboardInterrupt
             return worker.dispatch(request)
@@ -827,10 +1106,20 @@ def _wake_for_interrupt(_signum, _frame):
     pass
 
 
+def _interrupt_later(_signum, frame):
+    # This runs as soon as os.system() has returned.
+    handler = signal.getsignal(signal.SIGINT)
+    if callable(handler):
+        handler(signal.SIGINT, frame)
+    elif handler == signal.SIG_DFL:
+        raise KeyboardInterrupt
+
+
 def main():
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     if signal.getsignal(signal.SIGURG) == signal.SIG_DFL:
         signal.signal(signal.SIGURG, _wake_for_interrupt)
+    signal.signal(DEFERRED_INTERRUPT, _interrupt_later)
     if sys.flags.safe_path and not os.environ.get("PYTHONSAFEPATH"):
         # The supervisor starts the worker with -P so that a project file such
         # as token.py cannot replace a standard-library module imported above.
@@ -852,11 +1141,16 @@ def main():
                         response = dispatch_interruptibly(worker, request)
                     except Exception as error:
                         response = reply(False, traceback.format_exception_only(type(error), error)[-1])
+                    finally:
+                        if channel.forked:
+                            os._exit(1)
                     try:
                         channel.send(response)
                     except BrokenPipeError:
                         return
             finally:
+                # Nobody reads the output of cells any more.
+                sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
                 worker.runner.close()
 
 

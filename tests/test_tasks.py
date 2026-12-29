@@ -110,8 +110,13 @@ class TaskTests(unittest.TestCase):
         other = self.session
         self.session = uuid.uuid4().hex
         try:
-            self.assertIn("error", self.rpc("tasks/get", taskId=handle))
-            self.assertIn("error", self.rpc("tasks/cancel", taskId=handle))
+            # The ID names its session, so it works from another one. The bare
+            # handle belongs to the current session, which does not have it.
+            self.assertEqual(self.rpc("tasks/get", taskId=handle)["result"]["status"], "working")
+            bare = handle.split("/", 1)[1]
+            for unknown in (bare, f"{self.session}/{bare}", f"../{bare}"):
+                self.assertIn("error", self.rpc("tasks/get", taskId=unknown))
+                self.assertIn("error", self.rpc("tasks/cancel", taskId=unknown))
         finally:
             self.stop()
             self.session = other
@@ -136,7 +141,7 @@ class TaskTests(unittest.TestCase):
         job_id = task["_meta"]["irippybox/jobId"]
         chunk = self.rpc("tools/call", name="result", arguments={"id": job_id, "offset": 1, "limit": 3})
         self.assertEqual(chunk["result"]["content"][0]["text"], "ead")
-        self.assertEqual(chunk["result"]["structuredContent"]["next_offset"], 4)
+        self.assertEqual(chunk["result"]["_meta"]["irippybox/details"]["next_offset"], 4)
         self.stop()
         task = self.terminal(handle)
         self.assertTrue(task["result"]["isError"])

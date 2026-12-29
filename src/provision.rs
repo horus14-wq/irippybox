@@ -114,7 +114,10 @@ fn discovery() -> Value {
 
 pub fn doctor(name: &str) -> Result<Value> {
     session::validate_name(name)?;
-    let interpreter = probe(crate::profile::command(kernel::python()?)?)?;
+    let interpreter = probe(crate::profile::command(
+        kernel::python()?,
+        crate::profile::Surroundings::default(),
+    )?)?;
     let max_jobs = jobs::retention_limit()?;
     let max_tasks = jobs::task_limit()?;
     let max_output_mb = jobs::output_limit_mb()?;
@@ -161,7 +164,8 @@ pub fn doctor(name: &str) -> Result<Value> {
         Err(err) => (None, format!("off ({err:#})")),
     };
     let text = format!(
-        "Python {} ({}) | session {} | {mode}\nJob results: {} ({capacity}, {expiry})\nCompletion routes: {routes}\n{}",
+        "irippybox {} | Python {} ({}) | session {} | {mode}\nJob results: {} ({capacity}, {expiry})\nCompletion routes: {routes}\n{}",
+        session::version(),
         interpreter.version,
         interpreter.path,
         name,
@@ -169,24 +173,23 @@ pub fn doctor(name: &str) -> Result<Value> {
         clients["text"].as_str().unwrap_or_default()
     );
     Ok(
-        json!({"ok":true,"text":text,"python":interpreter.version,"interpreter":interpreter.path,
+        json!({"ok":true,"text":text,"version":env!("CARGO_PKG_VERSION"),"build":session::build(),"python":interpreter.version,"interpreter":interpreter.path,
         "session":name,"profile":crate::profile::name(),"max_active":crate::profile::max_active(),"state_dir":state,"max_jobs":max_jobs,"max_tasks":max_tasks,"max_output_mb":max_output_mb,"job_ttl_secs":ttl,"mairc":mairc,"clients":clients["clients"]}),
     )
 }
 
 pub fn configure(
     target: ClientTarget,
-    name: &str,
+    session: Option<&str>,
     uninstall: bool,
     provision: bool,
 ) -> Result<Value> {
     let Some(client) = target.client.as_deref() else {
         return Ok(discovery());
     };
-    session::validate_name(name)?;
     let path = target.path.as_deref();
     if uninstall {
-        return setup::apply(client, path, name, None, true, target.apply);
+        return setup::apply(client, path, session, None, true, target.apply);
     }
     let interpreter = match probe(kernel::python()?) {
         Ok(value) => value,
@@ -198,10 +201,10 @@ pub fn configure(
         }
         Err(_) => {
             if let Some(installed) = find_managed()? {
-                return install(client, path, name, &installed.path, target.apply);
+                return install(client, path, session, &installed.path, target.apply);
             }
             // Check the target and ownership before starting a download.
-            let mut plan = install(client, path, name, PREVIEW, false)?;
+            let mut plan = install(client, path, session, PREVIEW, false)?;
             if !target.apply {
                 plan["text"] = json!(format!(
                     "{}\nWould provision managed Python {MANAGED} via uv.",
@@ -213,27 +216,33 @@ pub fn configure(
             managed_python()?
         }
     };
-    install(client, path, name, &interpreter.path, target.apply)
+    install(client, path, session, &interpreter.path, target.apply)
 }
 
 fn install(
     client: &str,
     path: Option<&Path>,
-    name: &str,
+    session: Option<&str>,
     python: &str,
     apply: bool,
 ) -> Result<Value> {
-    let mut result = setup::apply(client, path, name, Some(python), false, apply)?;
+    let mut result = setup::apply(client, path, session, Some(python), false, apply)?;
     result["interpreter"] = json!(python);
     if !apply && result["changed"] == true && result["previous_interpreter"].is_null() {
         let exe = env::current_exe()?;
+        let args = setup::server_args(session);
+        let sharing = match session {
+            Some(name) => format!("every agent starts in the shared session {name}"),
+            None => "each agent gets its own session. Use --session NAME for a shared one".into(),
+        };
         result["text"] = json!(format!(
-            "{}\n+ command: {}\n+ args: --session {name} mcp\n+ Python: {python}\nRepeat with --apply to write.",
+            "{}\n+ command: {}\n+ args: {}\n+ Python: {python}\nSessions: {sharing}.\nRepeat with --apply to write.",
             result["text"].as_str().unwrap_or_default(),
-            exe.display()
+            exe.display(),
+            args.join(" ")
         ));
         result["command"] = json!(exe);
-        result["args"] = json!(["--session", name, "mcp"]);
+        result["args"] = json!(args);
     }
     Ok(result)
 }

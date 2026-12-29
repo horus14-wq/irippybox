@@ -20,3 +20,8 @@ toml_edit = "0.25"
 
 [profile.release]
 strip = true
+
+# A session hashes its own program file, which is large in a dev build. Without
+# optimization that takes longer than `sessions` waits for an answer.
+[profile.dev.package.sha2]
+opt-level = 3

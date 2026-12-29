@@ -4,11 +4,13 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
 import subprocess
 import sys
+import time
 import unittest
 
 
@@ -130,6 +132,29 @@ class WorkerTests(unittest.TestCase):
             "(False, False)",
         )
 
+    def test_long_output_keeps_both_ends_and_counts_what_is_missing(self):
+        rows = "".join(f"row {i}\n" for i in range(3000))
+        reply = self.execute("print('\\n'.join(f'row {i}' for i in range(3000)))")
+        self.assertTrue(reply["truncated"])
+        head, marker, tail = re.split(r"(\[Python output truncated: .*\]\n)", reply["text"])
+        self.assertTrue(rows.startswith(head) and rows.endswith(tail) and head and tail)
+        self.assertTrue(head.endswith("\n") and tail.startswith("row "))
+        omitted = rows[len(head):-len(tail)]
+        self.assertIn(f"{len(omitted):,} of {len(rows):,} characters ({omitted.count(chr(10))} lines)", marker)
+        self.assertIn("bg() job", marker)
+        # Output within the limit is complete, also where the two ends meet.
+        whole = self.execute("print('é' * 23_999)")
+        self.assertEqual((whole["text"], whole["truncated"]), ("é" * 23_999 + "\n", False))
+        # Binary writes follow the same rule, without breaking characters.
+        binary = self.execute("import sys\n_ = sys.stdout.buffer.write(('é' * 200_000 + 'end').encode())")
+        self.assertNotIn("\ufffd", binary["text"])
+        self.assertTrue(binary["text"].endswith("éend"))
+        self.assertIn(" of 200,003 characters left out", binary["text"])
+        # A failure ends with its message, however long that is.
+        failed = self.execute("raise ValueError('x' * 50_000 + ' the reason')")
+        self.assertTrue(failed["text"].startswith("Traceback"))
+        self.assertTrue(failed["text"].rstrip().endswith("the reason"))
+
     def test_errors_keep_state_and_traceback(self):
         reply = self.execute(
             "kept = 17\n"
@@ -157,6 +182,7 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(reply["ok"], reply["text"][:200])
         self.assertTrue(reply["truncated"])
         self.assertTrue(reply["text"].startswith("{'items': [0, 0"))
+        self.assertTrue(reply["text"].endswith("this value is longer than the part shown]"))
         self.assert_text("_ is big", "True")
         self.assert_text("cycle = []; cycle.append(cycle); cycle", "[[...]]")
         self.assert_text("[(1,), {}, set(), frozenset({1})]", "[(1,), {}, set(), frozenset({1})]")
@@ -333,6 +359,123 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(reply["ok"])
         self.assertTrue(reply["interrupted"])
         self.assert_text("6 * 7", "42")
+
+    def test_the_first_cell_has_builtins_like_any_module(self):
+        self.assert_text(
+            "import collections, pickle, time, warnings\n"
+            "warnings.simplefilter('ignore'); warnings.warn('x')\n"
+            "Point = collections.namedtuple('Point', 'x')\n"
+            "time.strptime('2020', '%Y').tm_year, pickle.loads(pickle.dumps(Point(1)))",
+            "(2020, Point(x=1))",
+        )
+
+    def test_streams_kept_by_a_library_work_in_later_cells(self):
+        self.assert_text(
+            "import logging, sys\n"
+            "saved = sys.stdout\n"
+            "logging.basicConfig(format='%(message)s')\n"
+            "logging.warning('first')",
+            "first\n",
+        )
+        self.assert_text("logging.warning('second'); print('third', file=saved)", "second\nthird\n")
+        self.assert_text("saved is sys.stdout", "True")
+
+    def test_streams_have_what_libraries_expect_of_a_file(self):
+        self.assert_text(
+            "import faulthandler, subprocess, sys\n"
+            "sys.stdout.reconfigure(line_buffering=True)\n"
+            "faulthandler.enable()\n"
+            "subprocess.run(['true'], stdout=sys.stdout, stderr=sys.stderr, check=True)\n"
+            "sys.stdout.fileno(), sys.stderr.fileno()",
+            "(1, 2)",
+        )
+        self.assert_text(
+            "for byte in 'é€'.encode():\n    _ = sys.stdout.buffer.write(bytes([byte]))", "é€"
+        )
+
+    def test_output_between_cells_comes_with_the_next_reply(self):
+        self.assert_text(
+            "import threading, time\n"
+            "go, done = threading.Event(), threading.Event()\n"
+            "def work():\n"
+            "    go.wait(5); time.sleep(0.2); print('late'); done.set()\n"
+            "threading.Thread(target=work).start()",
+            "",
+        )
+        self.assert_text("go.set()", "")
+        time.sleep(0.6)
+        reply = self.execute("done.is_set()")
+        self.assertRegex(reply["text"], r"(?s)^\[Printed by background threads.*\]\nlate\n.*True$")
+        self.assert_text("1", "1")
+
+    def test_exit_ends_the_cell_and_keeps_the_session(self):
+        self.assert_text("kept = 7", "")
+        for code in ("exit()", "quit()", "import sys; sys.exit(3)"):
+            with self.subTest(code=code):
+                self.execute(code)
+                self.assert_text("kept", "7")
+
+    def test_a_forked_child_ends_with_its_cell(self):
+        reply = self.execute(
+            "import os\n"
+            "child = os.fork()\n"
+            "if child == 0:\n    raise ValueError('in the child')\n"
+            "os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) != 0"
+        )
+        self.assertEqual(reply["text"], "True")
+        self.assert_text("child > 0", "True")
+
+    def test_tracebacks_show_source_from_earlier_cells(self):
+        self.assertTrue(self.execute("history.enable(limit=2)")["ok"])
+        self.assert_text("import inspect\ndef broken():\n    return 1 / 0  # marker", "")
+        self.assertIn("return 1 / 0  # marker", self.execute("broken()")["text"])
+        self.assert_text("print(inspect.getsource(broken))", "def broken():\n    return 1 / 0  # marker\n")
+        # The defining cell has now left the history.
+        self.assertNotIn("# marker", self.execute("broken()")["text"])
+
+    def test_sigint_cancels_an_await_and_stops_running_code(self):
+        self.send({"op": "execute", "code": (
+            "import asyncio, os\n"
+            "cleaned = False\n"
+            "try:\n"
+            "    os.write(1, b'waiting\\n')\n"
+            "    await asyncio.sleep(30)\n"
+            "finally:\n"
+            "    await asyncio.sleep(0)\n"
+            "    cleaned = True"
+        )})
+        self.assert_worker_ready(b"waiting")
+        time.sleep(0.1)
+        self.process.send_signal(signal.SIGINT)
+        self.assertTrue(self.receive()["interrupted"])
+        self.assert_text("cleaned", "True")
+        self.send({"op": "execute", "code": (
+            "await asyncio.sleep(0)\nos.write(1, b'busy\\n')\nwhile True: pass"
+        )})
+        self.assert_worker_ready(b"busy")
+        self.process.send_signal(signal.SIGINT)
+        self.assertTrue(self.receive()["interrupted"])
+        self.assert_text("6 * 7", "42")
+
+    def test_jobs_get_the_directory_environment_and_exact_bytes_of_the_cell(self):
+        self.assert_text("import os\nstart = os.getcwd()", "")
+        self.send({"op": "execute", "code": (
+            "os.chdir('/'); os.environ['ADDED'] = 'yes'\nsh(['printf', b'\\xff']).id"
+        )})
+        call = self.receive()["rpc"]
+        self.assertEqual(call["cwd"], "/")
+        self.assertEqual(call["env"], [["ADDED", "yes"]])
+        self.assertIn({"base64": "/w=="}, call["command"])
+        self.send({"ok": True, "text": "", "id": 1, "status": "completed"})
+        self.assertEqual(self.receive()["text"], "1")
+        self.send({"op": "execute", "code": (
+            "os.chdir(start); del os.environ['ADDED']\nsh('example').id"
+        )})
+        call = self.receive()["rpc"]
+        self.assertNotIn("cwd", call)
+        self.assertNotIn("env", call)
+        self.send({"ok": True, "text": "", "id": 2, "status": "completed"})
+        self.assertEqual(self.receive()["text"], "2")
 
 
 if __name__ == "__main__":

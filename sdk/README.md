@@ -62,7 +62,7 @@ Set `IRIPPYBOX_BIN` to the absolute path of a matching build. These checks run a
 local sessions. Use a fresh checkout for the npm install.
 
 ```sh
-test "$("$IRIPPYBOX_BIN" --version)" = "irippybox 0.9.0-rc2" || exit 1
+test "$("$IRIPPYBOX_BIN" --version | cut -d' ' -f2)" = "0.9.0-rc2" || exit 1
 PYTHONPATH=tests python3 -B -m unittest test_sdk
 (cd sdk/typescript && npm ci --ignore-scripts && npm run typecheck && npm test && npm run build)
 (cd sdk/rust && cargo test --locked)

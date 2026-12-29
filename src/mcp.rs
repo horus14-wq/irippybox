@@ -1,12 +1,12 @@
 //! Minimal MCP stdio transport for the local execution tools.
 //!
-//! Cells from one client are FIFO. Interrupts and job queries bypass the
+//! Cells from one client are FIFO within a session. Interrupts and job queries bypass the
 //! queue so a busy interpreter cannot make its controls unreachable.
 
-use crate::session::Cancellation;
+use crate::session::{self, Cancellation};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -56,77 +56,158 @@ impl Protocol {
     }
 }
 
+type Cell = (Value, Value, Protocol);
+
+/// The cells of one session, in order.
 #[derive(Default)]
-struct Cells {
-    pending: VecDeque<(Value, Value, Protocol)>,
+struct Lane {
+    pending: VecDeque<Cell>,
     active: Option<(Value, Arc<Mutex<Cancellation>>)>,
 }
 
-impl Cells {
-    fn enqueue(&mut self, id: &Value, call: Value, protocol: Protocol) -> Result<(), &'static str> {
-        if self.active.as_ref().is_some_and(|(key, _)| key == id)
-            || self.pending.iter().any(|(key, ..)| key == id)
-        {
+/// A lane exists while its session has work. A slow cell in one session does
+/// not hold up the others.
+#[derive(Default)]
+struct Lanes(HashMap<String, Lane>);
+
+impl Lanes {
+    /// Queue a cell. Returns true if its lane is new and needs a thread.
+    fn enqueue(
+        &mut self,
+        session: &str,
+        id: &Value,
+        call: Value,
+        protocol: Protocol,
+    ) -> Result<bool, &'static str> {
+        if self.0.values().any(|lane| {
+            lane.active.as_ref().is_some_and(|(key, _)| key == id)
+                || lane.pending.iter().any(|(key, ..)| key == id)
+        }) {
             return Err("duplicate in-flight request ID");
         }
-        if self.pending.len() >= 8 {
+        let new = !self.0.contains_key(session);
+        if new && self.0.len() >= 8 {
+            return Err("cells already run in 8 sessions");
+        }
+        let lane = self.0.entry(session.to_owned()).or_default();
+        if lane.pending.len() >= 8 {
             return Err("Python queue full");
         }
-        self.pending.push_back((id.clone(), call, protocol));
-        Ok(())
+        lane.pending.push_back((id.clone(), call, protocol));
+        Ok(new)
+    }
+
+    /// Start the next cell of a session, or remove its lane if none is left.
+    fn next(&mut self, session: &str, token: &Arc<Mutex<Cancellation>>) -> Option<Cell> {
+        let lane = self.0.get_mut(session)?;
+        let Some(cell) = lane.pending.pop_front() else {
+            self.0.remove(session);
+            return None;
+        };
+        lane.active = Some((cell.0.clone(), Arc::clone(token)));
+        Some(cell)
+    }
+
+    /// Free the request ID before its reply is sent, so a client can reuse it.
+    fn finish(&mut self, session: &str) {
+        if let Some(lane) = self.0.get_mut(session) {
+            lane.active = None;
+        }
     }
 
     fn cancel(&mut self, id: &Value) {
-        if let Some((key, token)) = &self.active
-            && key == id
-        {
-            token.lock().unwrap().cancel();
+        for lane in self.0.values_mut() {
+            if let Some((key, token)) = &lane.active
+                && key == id
+            {
+                token.lock().unwrap().cancel();
+            }
+            lane.pending.retain(|(key, ..)| key != id);
         }
-        self.pending.retain(|(key, ..)| key != id);
     }
 }
 
-/// Serve MCP JSON-RPC over newline-delimited stdin/stdout.
+fn run_lane(session: &str, lanes: &Mutex<Lanes>, dispatch: &Dispatch, output: &Mutex<io::Stdout>) {
+    loop {
+        let token = Arc::new(Mutex::new(Cancellation::Pending));
+        let Some((id, call, protocol)) = lanes.lock().unwrap().next(session, &token) else {
+            return;
+        };
+        let shape = Shape::of(&call);
+        let value = dispatch(call, Some(&token));
+        lanes.lock().unwrap().finish(session);
+        if matches!(*token.lock().unwrap(), Cancellation::Cancelled) {
+            continue;
+        }
+        if write_value(output, &tool_response(id, value, protocol, shape)).is_err() {
+            lanes.lock().unwrap().0.remove(session);
+            return;
+        }
+    }
+}
+
+const INSTRUCTIONS: &str = "Run only trusted code. Python and shell commands use your permissions. \
+Variables and jobs live in a session. You start in your own, unless your setup names a shared one. \
+Call sessions to see who uses which session here and to move between your own and shared ones. \
+Any tool takes session=\"NAME\" to use another session for one call.";
+
+/// The sessions this connection's calls go to.
+struct Place {
+    own: String,
+    current: String,
+}
+
+impl Place {
+    fn resolve(&self, asked: Option<&Value>) -> Result<String, String> {
+        let Some(asked) = asked else {
+            return Ok(self.current.clone());
+        };
+        match asked.as_str() {
+            Some(session::OWN) => Ok(self.own.clone()),
+            Some(name) => session::validate_name(name)
+                .map(|()| name.to_owned())
+                .map_err(|error| error.to_string()),
+            None => Err("a session name must be a string".into()),
+        }
+    }
+
+    /// List the sessions here, or make another one current.
+    fn sessions(&mut self, target: Option<&Value>) -> Result<Value, String> {
+        if target.is_some() {
+            self.current = self.resolve(target)?;
+            return Ok(session::entered(&self.current, &self.own));
+        }
+        let mut reply =
+            session::overview(Some(&self.own), &self.current).unwrap_or_else(session::error);
+        if reply["ok"] == true {
+            let text = reply["text"].as_str().unwrap_or_default();
+            reply["text"] = json!(format!(
+                "{text}\nsessions(use=\"NAME\") moves you to a shared session and starts it if needed. sessions(use=\"own\") returns. session=\"NAME\" on any other tool uses a session for that call only."
+            ));
+        }
+        Ok(reply)
+    }
+}
+
+/// Serve MCP JSON-RPC over newline-delimited stdin/stdout. Every dispatched
+/// call names its session.
 pub fn serve(
+    own: String,
+    start: String,
     dispatch: impl Fn(Value, Option<&Mutex<Cancellation>>) -> Value + Send + Sync + 'static,
 ) -> Result<()> {
     let dispatch: Arc<Dispatch> = Arc::new(dispatch);
     let output = Arc::new(Mutex::new(io::stdout()));
-    let cells = Arc::new(Mutex::new(Cells::default()));
+    let lanes = Arc::new(Mutex::new(Lanes::default()));
+    let mut place = Place {
+        own,
+        current: start,
+    };
     let mut streams = events::Streams::default();
     let mut approvals = interactive::Approvals::default();
     let mut legacy_ui = false;
-    // The channel carries only wakeups. Removing a cancelled request from
-    // the deque frees capacity immediately, even with a busy worker.
-    let (wake, ready) = mpsc::sync_channel::<()>(1);
-    let (done, finished) = mpsc::channel();
-    let worker_dispatch = Arc::clone(&dispatch);
-    let worker_output = Arc::clone(&output);
-    let work = Arc::clone(&cells);
-    thread::spawn(move || {
-        'serve: for () in ready {
-            loop {
-                let token = Arc::new(Mutex::new(Cancellation::Pending));
-                let (id, call, protocol) = {
-                    let mut work = work.lock().unwrap();
-                    let Some((id, call, protocol)) = work.pending.pop_front() else {
-                        break;
-                    };
-                    work.active = Some((id.clone(), Arc::clone(&token)));
-                    (id, call, protocol)
-                };
-                let value = worker_dispatch(call, Some(&token));
-                work.lock().unwrap().active = None;
-                if matches!(*token.lock().unwrap(), Cancellation::Cancelled) {
-                    continue;
-                }
-                if write_value(&worker_output, &tool_response(id, value, protocol)).is_err() {
-                    break 'serve;
-                }
-            }
-        }
-        let _ = done.send(());
-    });
+    // Each lane's thread holds a sender, so the channel closes with the last.
+    let (done, finished) = mpsc::channel::<()>();
 
     let mut legacy = Protocol::Structured;
     // Read bytes, so a line that is not UTF-8 gets a parse error like any
@@ -177,7 +258,7 @@ pub fn serve(
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
+        let mut params = object.get("params").cloned().unwrap_or_else(|| json!({}));
         let meta = &params["_meta"];
         // Modern requests are self-contained, including when the client
         // skipped discovery. Keep the legacy handshake independent of them.
@@ -203,7 +284,7 @@ pub fn serve(
                 && let Some(target) = request.pointer("/params/requestId")
                 && (target.is_string() || target.is_number())
             {
-                cells.lock().unwrap().cancel(target);
+                lanes.lock().unwrap().cancel(target);
                 streams.cancel(target);
             }
             continue;
@@ -226,11 +307,31 @@ pub fn serve(
         } else {
             legacy_ui
         };
+        // Resolve the session now, so a later move does not redirect this call.
+        // Three tools act on the connection or on a task that names its session.
+        let takes_session = method.starts_with("events/")
+            || (method == "tools/call"
+                && !matches!(
+                    params["name"].as_str(),
+                    Some("sessions" | "revoke_verification" | "release_task")
+                ));
+        let asked = params
+            .get_mut("arguments")
+            .filter(|_| takes_session)
+            .and_then(Value::as_object_mut)
+            .and_then(|arguments| arguments.remove("session"));
+        let session = match place.resolve(asked.as_ref()) {
+            Ok(session) => session,
+            Err(message) => {
+                write_value(&output, &refused(id, method, &params, protocol, message))?;
+                continue;
+            }
+        };
         match method {
-            "server/discover" => write_value(&output, &protocol.response(id, json!({
+            "server/discover" =>write_value(&output, &protocol.response(id, json!({
                 "supportedVersions":[MODERN],
                 "capabilities":{"tools":{}, "resources":{}, "extensions":tasks::extensions()},
-                "instructions":"Run only trusted code. Python and shell commands use your permissions."
+                "instructions":INSTRUCTIONS
             }), true))?,
             "initialize" if protocol != Protocol::Modern => {
                 legacy_ui = interactive::supports_ui(&params["capabilities"]);
@@ -238,7 +339,8 @@ pub fn serve(
                     .filter(|v| LEGACY.contains(v)).unwrap_or(LEGACY[3]);
                 legacy = if version < LEGACY[2] { Protocol::Text } else { Protocol::Structured };
                 write_value(&output, &legacy.response(id, json!({
-                    "protocolVersion":version, "capabilities":{"tools":{}, "resources":{}}, "serverInfo":server_info()
+                    "protocolVersion":version, "capabilities":{"tools":{}, "resources":{}}, "serverInfo":server_info(),
+                    "instructions":INSTRUCTIONS
                 }), false))?;
             }
             "ping" if protocol != Protocol::Modern => write_value(&output, &json!({"jsonrpc":"2.0","id":id,"result":{}}))?,
@@ -253,15 +355,15 @@ pub fn serve(
                 write_value(&output, &interactive::resources(id, method, &params, protocol))?;
             }
             "tasks/get" | "tasks/update" | "tasks/cancel" if protocol == Protocol::Modern && tasks::available() => {
-                write_value(&output, &tasks::handle(id, method, &params, &*dispatch))?;
+                write_value(&output, &tasks::handle(id, method, &params, &session, &*dispatch))?;
             }
             "events/list" | "events/poll" | "events/stream" if protocol == Protocol::Modern => {
-                streams.handle(id, method, &params, &dispatch, &output)?;
+                streams.handle(id, method, &params, &session, &dispatch, &output)?;
             }
             "tools/call" => {
                 if params["name"] == "run_task" {
                     let reply = if protocol == Protocol::Modern && tasks::available() {
-                        tasks::handle(id, method, &params, &*dispatch)
+                        tasks::handle(id, method, &params, &session, &*dispatch)
                     } else {
                         error_response(id, -32602, "run_task requires modern MCP and durable storage. Use bg() instead.", None)
                     };
@@ -270,7 +372,7 @@ pub fn serve(
                 }
                 if params["name"] == "release_task" {
                     let reply = if protocol == Protocol::Modern && tasks::available() {
-                        tasks::release(id, &params, &*dispatch)
+                        tasks::release(id, &params, &session, &*dispatch)
                     } else {
                         error_response(id, -32602, "release_task requires modern MCP and durable storage.", None)
                     };
@@ -280,18 +382,25 @@ pub fn serve(
                 let mut call = match parse_call(&params) {
                     Ok(call) => call,
                     Err(message) => {
-                        write_value(
-                            &output,
-                            &error_response(id, -32602, "Invalid params", Some(message)),
-                        )?;
+                        write_value(&output, &refused(id, method, &params, protocol, message))?;
                         continue;
                     }
                 };
-                if call["op"] == "revoke_verification" {
-                    let revoked = approvals.revoke(call["name"].as_str().unwrap_or_default());
-                    write_value(&output, &tool_response(id, revoked, protocol))?;
+                let shape = Shape::of(&call);
+                if call["op"] == "sessions" {
+                    let reply = match place.sessions(call.get("use")) {
+                        Ok(reply) => tool_response(id, reply, protocol, shape),
+                        Err(message) => refused(id, method, &params, protocol, message),
+                    };
+                    write_value(&output, &reply)?;
                     continue;
                 }
+                if call["op"] == "revoke_verification" {
+                    let revoked = approvals.revoke(call["name"].as_str().unwrap_or_default());
+                    write_value(&output, &tool_response(id, revoked, protocol, shape))?;
+                    continue;
+                }
+                call["session"] = json!(session);
                 if call["op"] == "verify"
                     && let Some(reply) = approvals.check(id.clone(), protocol, &params, &mut call, &*dispatch)
                 {
@@ -301,14 +410,25 @@ pub fn serve(
                 if call["op"] == "verify" && protocol == Protocol::Modern && tasks::available() && tasks::enabled(&params) {
                     write_value(&output, &tasks::start(id, call, &*dispatch))?;
                 } else if matches!(call["op"].as_str(), Some("execute" | "inspect" | "reset")) {
-                    let queued = cells.lock().unwrap().enqueue(&id, call, protocol);
-                    if let Err(message) = queued {
-                        write_value(&output, &error_response(id, -32000, message, None))?;
-                    } else if let Err(mpsc::TrySendError::Disconnected(())) = wake.try_send(()) {
-                        anyhow::bail!("Python queue unavailable");
+                    let queued = lanes.lock().unwrap().enqueue(&session, &id, call, protocol);
+                    match queued {
+                        Err(message) => {
+                            write_value(&output, &error_response(id, -32000, message, None))?;
+                        }
+                        Ok(false) => {}
+                        Ok(true) => {
+                            let lanes = Arc::clone(&lanes);
+                            let dispatch = Arc::clone(&dispatch);
+                            let output = Arc::clone(&output);
+                            let done = done.clone();
+                            thread::spawn(move || {
+                                run_lane(&session, &lanes, &*dispatch, &output);
+                                drop(done);
+                            });
+                        }
                     }
                 } else {
-                    write_value(&output, &tool_response(id, dispatch(call, None), protocol))?;
+                    write_value(&output, &tool_response(id, dispatch(call, None), protocol, shape))?;
                 }
             }
             _ => write_value(
@@ -318,7 +438,7 @@ pub fn serve(
         }
     }
 
-    drop(wake);
+    drop(done);
     drop(streams);
     // Let short piped requests finish, but never pin an abandoned stdio
     // connection to a slow cell. The session remains accessible over the CLI.
@@ -337,11 +457,28 @@ fn write_value(output: &Mutex<io::Stdout>, value: &Value) -> Result<()> {
 }
 
 fn error_response(id: Value, code: i64, message: &str, detail: Option<String>) -> Value {
-    let mut error = json!({"code":code,"message":message});
-    if let Some(detail) = detail {
-        error["data"] = Value::String(detail);
+    // Some clients show only the message, so it has to hold the reason.
+    let message = match detail {
+        Some(detail) => format!("{message}: {detail}"),
+        None => message.to_owned(),
+    };
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+/// Answer arguments that a tool does not accept. MCP reports them as a result
+/// of the tool, which a model can read and correct. A call to an unknown tool
+/// and other malformed requests are protocol errors.
+fn refused(id: Value, method: &str, params: &Value, protocol: Protocol, message: String) -> Value {
+    let known = method == "tools/call"
+        && tool_catalog(true, false)
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == params["name"]));
+    if known {
+        let reply = json!({"ok":false,"text":message,"error_code":"invalid_arguments"});
+        tool_response(id, reply, protocol, Shape::Text)
+    } else {
+        error_response(id, -32602, "Invalid params", Some(message))
     }
-    json!({"jsonrpc":"2.0","id":id,"error":error})
 }
 
 fn parse_call(params: &Value) -> std::result::Result<Value, String> {
@@ -405,7 +542,17 @@ fn parse_call(params: &Value) -> std::result::Result<Value, String> {
             only_keys(&args, &["name"])?;
             optional_string(&args, "name")?;
         }
-        "jobs" | "interrupt" | "reset" => only_keys(&args, &[])?,
+        "jobs" => only_keys(&args, &[])?,
+        "sessions" => only_keys(&args, &["use"])?,
+        "interrupt" | "reset" => {
+            only_keys(&args, &["force"])?;
+            // Others can share the session, so ask before disturbing them.
+            let force = match args.remove("force") {
+                None => false,
+                Some(force) => force.as_bool().ok_or("force must be a boolean")?,
+            };
+            call.insert("guard".into(), json!(!force));
+        }
         "cancel" => {
             only_keys(&args, &["id", "run_id"])?;
             job_selector(&mut args)?;
@@ -472,6 +619,9 @@ fn parse_call(params: &Value) -> std::result::Result<Value, String> {
             {
                 return Err("stream must be stdout or stderr".into());
             }
+            if args.contains_key("stream") && !args.contains_key("action") {
+                args.insert("action".into(), json!("tail"));
+            }
         }
         _ => return Err(format!("unknown tool: {name}")),
     }
@@ -525,7 +675,91 @@ fn required_integer(args: &Map<String, Value>, key: &str) -> std::result::Result
     }
 }
 
-fn tool_response(id: Value, value: Value, protocol: Protocol) -> Value {
+/// How a tool's reply is split between text and fields. Some clients show the
+/// model only `structuredContent` when it is present, others only the text, so
+/// each part must make sense without the other.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Shape {
+    /// The text is the result. Sending it twice would double long excerpts, so
+    /// there is no `structuredContent`. A last line has the fields that matter
+    /// for the next call, and `_meta` has all of them for programs.
+    Text,
+    /// The fields are the result. They include the text, which can carry
+    /// errors and notices.
+    Fields,
+}
+
+const DETAILS: &str = "irippybox/details";
+
+impl Shape {
+    fn of(call: &Value) -> Self {
+        match call["op"].as_str() {
+            Some("result") if call["action"] == "receipt" => Self::Fields,
+            Some("execute" | "result" | "inspect" | "sessions") => Self::Text,
+            _ => Self::Fields,
+        }
+    }
+}
+
+/// State the fields of a text reply that a model needs to go on.
+fn footer(text: &str, fields: &Map<String, Value>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(session) = fields.get("session").and_then(Value::as_str) {
+        parts.push(format!("session {session}"));
+    }
+    if let Some(code) = fields.get("error_code").and_then(Value::as_str) {
+        parts.push(format!("error_code {code}"));
+    }
+    if let (Some(id), Some(run)) = (
+        fields.get("id").and_then(Value::as_u64),
+        fields.get("run_id").and_then(Value::as_str),
+    ) {
+        // A job summary says all of this but the run_id in its text.
+        if !text.starts_with(&format!("job {id}: ")) {
+            let status = fields.get("status").and_then(Value::as_str);
+            parts.push(format!("job {id} {}", status.unwrap_or("unknown")));
+            if let Some(code) = fields.get("returncode").and_then(Value::as_i64) {
+                parts.push(format!("exit {code}"));
+            }
+            for stream in ["stdout", "stderr"] {
+                let cut = fields.get(&format!("{stream}_truncated")) == Some(&json!(true));
+                if let Some(lines) = fields.get(&format!("{stream}_lines")) {
+                    let cut = if cut { " (capture truncated)" } else { "" };
+                    parts.push(format!("{lines} {stream} lines{cut}"));
+                }
+            }
+        }
+        parts.push(format!("run_id {run}"));
+    }
+    if let (Some(offset), Some(next), Some(total)) = (
+        fields.get("offset"),
+        fields.get("next_offset"),
+        fields.get("total_bytes"),
+    ) {
+        parts.push(format!("bytes {offset}-{next} of {total}"));
+        for (key, words) in [
+            ("gap", "bytes missing before this page"),
+            ("partial_line", "partial line"),
+            ("eof", "end of output"),
+        ] {
+            if fields.get(key) == Some(&json!(true)) {
+                parts.push(words.to_owned());
+            }
+        }
+        if fields.get("eof") != Some(&json!(true)) {
+            parts.push(format!("next_offset {next}"));
+        }
+    }
+    if fields.get("selection_truncated") == Some(&json!(true)) {
+        parts.push("selection truncated".to_owned());
+    }
+    if let Some(watching) = fields.get("watching").and_then(Value::as_bool) {
+        parts.push(if watching { "watching" } else { "not watching" }.to_owned());
+    }
+    (!parts.is_empty()).then(|| format!("[{}]", parts.join(" · ")))
+}
+
+fn tool_response(id: Value, value: Value, protocol: Protocol, shape: Shape) -> Value {
     let Value::Object(mut structured) = value else {
         return error_response(
             id,
@@ -567,10 +801,31 @@ fn tool_response(id: Value, value: Value, protocol: Protocol) -> Value {
         numbered.push_str(rest);
         text = numbered;
     }
-    let mut result = json!({"content":[{"type":"text","text":text}],"isError":!ok});
-    if !structured.is_empty() {
-        result["structuredContent"] = Value::Object(structured);
+    if let Some(Value::String(note)) = structured.remove("note") {
+        text = if text.is_empty() {
+            note
+        } else {
+            format!("{note}\n{text}")
+        };
     }
+    let mut content = vec![json!({"type":"text","text":text})];
+    let mut result = json!({"isError":!ok});
+    match shape {
+        Shape::Text => {
+            // Keep the footer apart, so the first item is exactly the output.
+            if let Some(footer) = footer(&text, &structured) {
+                content.push(json!({"type":"text","text":footer}));
+            }
+            if !structured.is_empty() {
+                result["_meta"][DETAILS] = Value::Object(structured);
+            }
+        }
+        Shape::Fields => {
+            structured.insert("text".into(), json!(text));
+            result["structuredContent"] = Value::Object(structured);
+        }
+    }
+    result["content"] = json!(content);
     protocol.response(id, result, false)
 }
 
@@ -585,7 +840,7 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
     let mut tools = vec![
         (
             "execute",
-            "Execute trusted Python with user permissions. Variables persist. Use sh(command), bg(command), jobs[id], workspace(), preview(value) and top-level await. Return small excerpts.",
+            "Execute trusted Python with user permissions. Variables persist. Use sh(command), bg(command), jobs[id], workspace(), preview(value) and top-level await. Start servers and long commands with bg, because sh waits until the command and its background children end. Return small excerpts.",
             json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         ),
         (
@@ -620,21 +875,29 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
         ),
         (
             "result",
-            "Read bytes or numbered lines. Set watch=true for one private completion on this MCP connection, false to revoke.",
+            "Read a job's status, or its output as numbered lines or bytes. Set watch=true for one private completion on this MCP connection, false to revoke.",
             job_schema(
-                json!({"watch":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"tail":{"type":"integer","minimum":0},"grep":{"type":"string"},"start":{"type":"integer","minimum":1},"end":{"type":"integer","minimum":1},"stream":{"type":"string","enum":["stdout","stderr"]}}),
+                json!({"watch":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"tail":{"type":"integer","minimum":0},
+                    "grep":{"type":"string","description":"Plain text to find, not a regular expression."},
+                    "start":{"type":"integer","minimum":1},"end":{"type":"integer","minimum":1},
+                    "stream":{"type":"string","enum":["stdout","stderr"],"description":"Default stdout. Alone, it shows the last 20 lines."}}),
             ),
         ),
         ("cancel", "Cancel a background job.", job_schema(json!({}))),
         (
             "interrupt",
-            "Interrupt current execution.",
-            json!({"type":"object","properties":{},"additionalProperties":false}),
+            "Interrupt your running cell. In a shared session, force=true also stops another agent's cell.",
+            json!({"type":"object","properties":{"force":{"type":"boolean"}},"additionalProperties":false}),
         ),
         (
             "reset",
-            "Reset the persistent environment.",
-            json!({"type":"object","properties":{},"additionalProperties":false}),
+            "Clear all Python variables. Jobs stay. In a shared session, force=true also clears what other agents made.",
+            json!({"type":"object","properties":{"force":{"type":"boolean"}},"additionalProperties":false}),
+        ),
+        (
+            "sessions",
+            "List the sessions in this directory: your own, shared ones, who uses each and what runs there. use=\"NAME\" moves you to a shared session, which starts if it is new. use=\"own\" returns you to your own. Agents in one session share variables and jobs.",
+            json!({"type":"object","properties":{"use":{"type":"string","minLength":1}},"additionalProperties":false}),
         ),
     ];
     if interactive::rules_enabled() {
@@ -658,6 +921,15 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
     }
     let mut catalog: Vec<_> = tools.into_iter().map(|(name, description, input_schema)| json!({"name":name,"description":description,"inputSchema":input_schema})).collect();
     catalog.push(interactive::dashboard(ui));
+    for tool in &mut catalog {
+        if !matches!(
+            tool["name"].as_str(),
+            Some("sessions" | "revoke_verification" | "release_task")
+        ) {
+            tool["inputSchema"]["properties"]["session"] =
+                json!({"type":"string","description":"Another session, for this call only."});
+        }
+    }
     Value::Array(catalog)
 }
 
@@ -713,26 +985,63 @@ mod tests {
                 "selection_truncated":true
             }),
             Protocol::Modern,
+            Shape::Text,
         );
         assert_eq!(
-            reply["result"]["content"][0]["text"],
-            "3: needle\n99: second\n[Output truncated]\n[irippybox] ready"
+            reply["result"]["content"],
+            json!([
+                {"type":"text","text":"3: needle\n99: second\n[Output truncated]\n[irippybox] ready"},
+                {"type":"text","text":"[selection truncated]"}
+            ])
         );
+        assert!(reply["result"].get("structuredContent").is_none());
         assert_eq!(
-            reply["result"]["structuredContent"],
+            reply["result"]["_meta"][DETAILS],
             json!({"selection_truncated":true})
         );
     }
 
     #[test]
-    fn emits_compact_tool_result_and_structured_fields() {
-        let response = tool_response(
-            json!(3),
-            json!({"ok":true,"text":"done","job_id":9}),
-            Protocol::Structured,
-        );
-        assert_eq!(response["result"]["content"][0]["text"], "done");
-        assert_eq!(response["result"]["isError"], false);
-        assert_eq!(response["result"]["structuredContent"]["job_id"], 9);
+    fn a_client_that_shows_only_one_part_still_gets_the_text() {
+        for op in ["execute", "result", "inspect", "sessions"] {
+            let shape = Shape::of(&json!({"op":op}));
+            let value = json!({"ok":true,"text":"done","truncated":false});
+            let reply = tool_response(json!(3), value, Protocol::Structured, shape);
+            assert!(reply["result"].get("structuredContent").is_none(), "{op}");
+            assert_eq!(
+                reply["result"]["content"],
+                json!([{"type":"text","text":"done"}])
+            );
+        }
+        let receipt = Shape::of(&json!({"op":"result","action":"receipt"}));
+        for shape in [receipt, Shape::of(&json!({"op":"jobs"}))] {
+            let value = json!({"ok":true,"text":"done","job_id":9});
+            let reply = tool_response(json!(3), value, Protocol::Structured, shape);
+            assert_eq!(reply["result"]["content"][0]["text"], "done");
+            assert_eq!(
+                reply["result"]["structuredContent"],
+                json!({"text":"done","job_id":9})
+            );
+        }
+    }
+
+    #[test]
+    fn lanes_keep_order_within_a_session_and_ids_unique_across_them() {
+        let mut lanes = Lanes::default();
+        let token = Arc::new(Mutex::new(Cancellation::Pending));
+        let add = |lanes: &mut Lanes, session: &str, id: u64| {
+            lanes.enqueue(session, &json!(id), json!({}), Protocol::Modern)
+        };
+        assert_eq!(add(&mut lanes, "a", 1), Ok(true));
+        assert_eq!(add(&mut lanes, "a", 2), Ok(false));
+        assert_eq!(add(&mut lanes, "b", 3), Ok(true));
+        assert!(add(&mut lanes, "b", 1).is_err());
+        assert_eq!(lanes.next("a", &token).unwrap().0, 1);
+        assert!(add(&mut lanes, "b", 1).is_err());
+        lanes.finish("a");
+        assert_eq!(add(&mut lanes, "b", 1), Ok(false));
+        lanes.cancel(&json!(2));
+        assert!(lanes.next("a", &token).is_none());
+        assert_eq!(add(&mut lanes, "a", 4), Ok(true));
     }
 }

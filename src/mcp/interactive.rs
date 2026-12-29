@@ -1,6 +1,6 @@
 //! Optional human-facing features. Approval is a confirmation for MCP verify
 //! only. The trusted Python and shell interfaces still have user permissions.
-use super::{CLIENT_CAPS, Dispatch, Protocol, error_response, tool_response};
+use super::{CLIENT_CAPS, Dispatch, Protocol, Shape, error_response, tool_response};
 use crate::setup::skill::BUNDLED;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -86,6 +86,7 @@ impl Approvals {
                     id,
                     json!({"ok":false,"text":"Verification not approved"}),
                     protocol,
+                    Shape::Fields,
                 ));
             }
             if answer["content"]["remember"] == true && may_remember(&name) {
@@ -98,11 +99,11 @@ impl Approvals {
             return Some(error_response(id, -32025, "Too many pending reviews", None));
         }
         let recipe = dispatch(
-            json!({"op":"verify","name":call["name"],"describe":true}),
+            json!({"op":"verify","session":call["session"],"name":call["name"],"describe":true}),
             None,
         );
         if recipe["ok"] != true {
-            return Some(tool_response(id, recipe, protocol));
+            return Some(tool_response(id, recipe, protocol, Shape::Fields));
         }
         if let Some(digest) = self.grants.get(&name) {
             if *digest == recipe["recipe"]["digest"] && may_remember(&name) {
@@ -196,8 +197,14 @@ pub(super) fn supports_ui(capabilities: &Value) -> bool {
 }
 
 pub(super) fn dashboard(ui: bool) -> Value {
+    // Only the page shows logs and names. Other clients get the text of resume.
+    let description = if ui {
+        "Review live jobs, logs, Python names and the handoff."
+    } else {
+        "Review job state, progress and the current handoff, like resume. Use inspect for Python names and result for logs."
+    };
     let mut tool = json!({
-        "name":"dashboard","description":"Review live jobs, logs, Python names and the handoff.",
+        "name":"dashboard","description":description,
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
     });
     if ui {

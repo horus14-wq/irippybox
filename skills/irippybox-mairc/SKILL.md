@@ -11,11 +11,11 @@ Use irippybox for work and MAIRC for communication. A routine local job needs ne
 
 - **Local note** — in an irippybox cell use `handoff.write("Tests reviewed", evidence=[f"job:{job.id}"], next_action="Check skipped tests")`. This sends nothing. Use `resume()` later. To survive session shutdown, configure `IRIPPYBOX_STATE_DIR` before starting.
 - **Status update** — prefer the host’s existing MAIRC connection. Check `irc_name` once per connection, confirm the intended recipient via `irc_who`, then use `irc_send(to=peer, text=summary)` only when authorized. Omitting `to` can broadcast. Keep logs, paths, keys and private details out of chat. Never widen the audience on failure.
-- **Evidence** — if two trusted agents use separate live sessions in the same local workspace, share a short-lived receipt as below. Everyone in a single shared session already has access to its state.
+- **Evidence** — if two trusted agents use separate live sessions in the same local workspace, share a short-lived receipt as below. Everyone in a single shared session already has access to its state. To work on the same live data instead, agree on a session name and have each agent call `sessions(use="NAME")`.
 
 ## Send a receipt privately
 
-Distinguish the recipient’s **session name** (`reader_session`) from their **MAIRC identity** (`peer`). Get both from the intended recipient. Keep the job owner and reader sessions alive. The recipient’s session must already exist.
+Distinguish the recipient’s **session name** (`reader_session`) from their **MAIRC identity** (`peer`). Get both from the intended recipient, who finds the session name with the `sessions` tool. Keep the job owner and reader sessions alive. The recipient’s session must already exist.
 
 Use these cells in the owner’s personal irippybox session. Start with `mcp.servers()`. If `mairc` is configured downstream, verify its identity. It can differ from the host’s.
 

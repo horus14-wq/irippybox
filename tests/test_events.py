@@ -69,7 +69,7 @@ class EventTests(unittest.TestCase):
             self.send("tools/call", name=name, arguments=args)
             reply = self.receive()["result"]
             self.assertFalse(reply["isError"], reply)
-            return reply["structuredContent"]
+            return reply["_meta"]["irippybox/details"] if name == "result" else reply["structuredContent"]
 
         job = self.cli("bg", "until test -e ready; do sleep 0.02; done")
         origin = self.process

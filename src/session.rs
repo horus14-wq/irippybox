@@ -5,15 +5,20 @@ use crate::kernel::{Kernel, read_frame, write_frame};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufReader, ErrorKind, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -87,24 +92,668 @@ fn address(name: &str) -> Result<SocketAddr> {
     ))?)
 }
 
-pub fn list() -> Result<Value> {
-    let marker = format!("@{}", prefix()?);
-    let table = std::fs::read_to_string("/proc/net/unix")?;
+/// Selects an agent's own session wherever a session name is accepted.
+pub const OWN: &str = "own";
+/// The session of a plain terminal, which belongs to no known agent.
+const TERMINAL: &str = "default";
+/// Conversation IDs that agent hosts give to the processes they start.
+const HOSTS: [(&str, &str); 3] = [
+    ("CLAUDE_CODE_SESSION_ID", "claude"),
+    ("GEMINI_SESSION_ID", "gemini"),
+    ("GROK_SESSION_ID", "grok"),
+];
+
+fn agent_name(label: &str, key: &str) -> String {
+    // Hash the whole ID, since time-ordered IDs of agents that began together
+    // share their first digits. The name must also survive an upgrade.
+    let digest = format!("{:x}", Sha256::digest(key));
+    format!("{label}-{}", &digest[..8])
+}
+
+/// Name a session after its agent's conversation. An agent that restarts in
+/// the same conversation then finds the same session.
+fn conversation(inherited: &[u8]) -> Option<String> {
+    HOSTS.iter().find_map(|(variable, label)| {
+        let id = std::env::var(variable).ok().filter(|id| !id.is_empty())?;
+        let entry = format!("{variable}={id}");
+        let passed_on = inherited
+            .split(|byte| *byte == 0)
+            .any(|other| other == entry.as_bytes());
+        (!passed_on).then(|| agent_name(label, &id))
+    })
+}
+
+/// Find the own session of the agent at the other end of this MCP connection.
+/// The listener, if any, reserves that name for as long as the caller holds it.
+pub fn own_connection() -> (String, Option<UnixListener>) {
+    // SAFETY: getppid has no preconditions.
+    let parent = unsafe { libc::getppid() };
+    // A host sets its variable for its children only. If the host itself has
+    // the same value, it came from an outer agent that started this host.
+    let inherited = std::fs::read(format!("/proc/{parent}/environ")).unwrap_or_default();
+    if let Some(name) = conversation(&inherited) {
+        return (name, None);
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{parent}/stat")).unwrap_or_default();
+    let (label, started) = host_process(&stat);
+    let base = agent_name(&label, &format!("{parent}.{started}"));
+    // One host process can hold several conversations, each with a connection
+    // of its own. A bad setting in the scope is reported by the first call.
+    let scope = prefix().unwrap_or_default();
+    let mut name = base.clone();
+    let mut n = 1;
+    loop {
+        let claim = SocketAddr::from_abstract_name(format!("claim.{scope}{name}"))
+            .and_then(|address| UnixListener::bind_addr(&address));
+        match claim {
+            Ok(listener) => return (name, Some(listener)),
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {
+                n += 1;
+                name = format!("{base}-{n}");
+            }
+            Err(_) => return (name, None),
+        }
+    }
+}
+
+/// Read a label for the program and its start time from /proc/PID/stat.
+fn host_process(stat: &str) -> (String, &str) {
+    let (command, fields) = stat
+        .split_once('(')
+        .and_then(|(_, rest)| rest.rsplit_once(')'))
+        .unwrap_or_default();
+    let label: String = command
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    // Interpreters, shells and bare version numbers do not name an agent.
+    let generic = label.starts_with(|c: char| c.is_ascii_digit())
+        || label.starts_with("python")
+        || matches!(
+            label.as_str(),
+            "" | "node" | "bun" | "deno" | "sh" | "bash" | "zsh" | "dash" | "fish" | "env" | "uv"
+        );
+    let label = if generic { "agent".into() } else { label };
+    (label, fields.split_whitespace().nth(19).unwrap_or_default())
+}
+
+/// Tells the cells and jobs of a session which one they run in, followed by
+/// the own session of the agent that started it, if known.
+const INSIDE: &str = "IRIPPYBOX_INSIDE";
+
+/// Read `INSIDE`. The session's processes also inherit the conversation ID of
+/// the agent that started it, which says nothing about the agent whose cell
+/// runs now. An agent started in here has an ID of its own, and is no part of
+/// this session.
+fn enclosing(inside: Option<&str>, own: Option<&str>) -> Option<String> {
+    let (session, starter) = inside?.split_once(' ')?;
+    (validate_name(session).is_ok() && starter == own.unwrap_or_default())
+        .then(|| session.to_owned())
+}
+
+/// The session this CLI runs in, and the own session of its agent.
+fn cli_place() -> (Option<String>, Option<String>) {
+    let own = conversation(&[]);
+    let inside = std::env::var(INSIDE).ok();
+    let inside = enclosing(inside.as_deref(), own.as_deref());
+    // In a session of another name anyone could have started this command.
+    let own = own.filter(|own| inside.as_ref().is_none_or(|session| session == own));
+    (inside, own)
+}
+
+/// Resolve the session of a CLI command. An agent's shell commands reach the
+/// same session as its MCP tools. In a cell or job it is the session around it.
+pub fn cli_name(asked: Option<&str>) -> Result<String> {
+    let (inside, own) = cli_place();
+    match (asked, inside) {
+        (Some(OWN), Some(session)) => own.with_context(|| {
+            format!("this command runs in session '{session}', which any agent can use. Name the session you want with --session NAME")
+        }),
+        (Some(OWN), None) => own.context(
+            "cannot tell which agent runs this terminal. Name its session with --session NAME",
+        ),
+        (Some(name), _) => Ok(name.to_owned()),
+        (None, Some(session)) => Ok(session),
+        (None, None) => Ok(own.unwrap_or_else(|| TERMINAL.to_owned())),
+    }
+}
+
+/// The own session of the agent that runs this CLI, if its host is known.
+pub fn cli_own() -> Option<String> {
+    cli_place().1
+}
+
+#[test]
+fn a_command_in_a_session_knows_it_from_a_nested_agent() {
+    let team = || Some("team".to_owned());
+    assert_eq!(enclosing(Some("team claude-1"), Some("claude-1")), team());
+    assert_eq!(enclosing(Some("team "), None), team());
+    assert_eq!(enclosing(Some("team claude-1"), Some("claude-2")), None);
+    assert_eq!(enclosing(Some("team "), Some("claude-2")), None);
+    assert_eq!(enclosing(Some("bad/name "), None), None);
+    assert_eq!(enclosing(None, None), None);
+}
+
+/// The addresses in a /proc/net/unix table on which this user's sessions
+/// listen. Connections to a session show the same address, also for a moment
+/// after it has stopped, but without the flag of a listener.
+fn listeners(table: &str) -> Vec<String> {
+    let marker = format!("@irippybox.{}.", uid());
     let mut names: Vec<_> = table
         .lines()
         .filter_map(|line| {
-            let name = line.split_whitespace().nth(7)?.strip_prefix(&marker)?;
-            address(name).ok().map(|_| name)
+            let mut columns = line.split_whitespace();
+            (columns.nth(3)? == "00010000").then_some(())?;
+            let name = columns.nth(3)?;
+            name.starts_with(&marker).then(|| name[1..].to_owned())
         })
         .collect();
     names.sort_unstable();
     names.dedup();
-    let text = if names.is_empty() {
-        "No sessions in this directory.".into()
-    } else {
-        names.join("\n")
+    names
+}
+
+#[test]
+fn only_listening_sockets_are_sessions() {
+    let uid = uid();
+    let row = |flags: &str, name: &str| {
+        format!("0000000000000000: 00000002 00000000 {flags} 0001 01 12345 {name}\n")
     };
-    Ok(json!({"ok":true, "text":text, "sessions":names}))
+    let table = [
+        "Num       RefCount Protocol Flags    Type St Inode Path\n".to_owned(),
+        row("00010000", &format!("@irippybox.{uid}.0123.live")),
+        row("00000000", &format!("@irippybox.{uid}.0123.gone")),
+        row("00010000", "@irippybox.9.0123.other"),
+        row("00010000", ""),
+    ]
+    .concat();
+    assert_eq!(listeners(&table), [format!("irippybox.{uid}.0123.live")]);
+}
+
+fn live() -> Result<Vec<String>> {
+    let marker = prefix()?;
+    let table = std::fs::read_to_string("/proc/net/unix")?;
+    Ok(listeners(&table)
+        .iter()
+        .filter_map(|address| address.strip_prefix(&marker))
+        .filter(|name| validate_name(name).is_ok())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// A session of any folder, found without knowing the path it started in.
+struct Found {
+    name: String,
+    /// Tells apart sessions of the same name.
+    id: String,
+    address: SocketAddr,
+    folder: PathBuf,
+    /// Device and inode of the folder, unless it was removed.
+    identity: Option<String>,
+}
+
+fn folder_identity(path: &std::path::Path) -> Option<String> {
+    let data = std::fs::metadata(path).ok()?;
+    Some(format!("{}:{}", data.dev(), data.ino()))
+}
+
+/// Find the running sessions of this user in all folders.
+fn everywhere() -> Result<Vec<Found>> {
+    let table = std::fs::read_to_string("/proc/net/unix")?;
+    let marker = format!("irippybox.{}.", uid());
+    Ok(listeners(&table)
+        .iter()
+        .filter_map(|full| {
+            let (id, name) = full.strip_prefix(&marker)?.split_once('.')?;
+            validate_name(name).ok()?;
+            let address = SocketAddr::from_abstract_name(full).ok()?;
+            let pid = check_peer(&UnixStream::connect_addr(&address).ok()?).ok()?;
+            // The daemon stays in its folder, so this follows a rename. A
+            // removed folder keeps its last path with a remark.
+            let link = PathBuf::from(format!("/proc/{pid}/cwd"));
+            let folder = std::fs::read_link(&link).ok()?;
+            let identity = folder_identity(&link)
+                .filter(|_| !folder.as_os_str().as_bytes().ends_with(b" (deleted)"));
+            Some(Found {
+                name: name.to_owned(),
+                id: id.to_owned(),
+                address,
+                folder,
+                identity,
+            })
+        })
+        .collect())
+}
+
+/// List the sessions of all folders. A session keeps running when its folder
+/// is renamed or removed, and is then out of reach by its old path.
+pub fn overview_all(own: Option<&str>) -> Result<Value> {
+    let mut lines = Vec::new();
+    let mut details = Vec::new();
+    for found in everywhere()? {
+        let state = peek_address(&found.address);
+        let what = match &state {
+            Ok(state) => activity(state, own),
+            Err(silence) => silence.text().into(),
+        };
+        lines.push(format!(
+            "{} in {} [{}]: {what}",
+            found.name,
+            found.folder.display(),
+            found.id
+        ));
+        let mut row = state.unwrap_or_else(|_| json!({}));
+        row["name"] = json!(found.name);
+        row["folder"] = json!(found.folder.to_string_lossy());
+        row["folder_exists"] = json!(found.identity.is_some());
+        row["id"] = json!(found.id);
+        details.push(row);
+    }
+    let text = if lines.is_empty() {
+        "No sessions".to_owned()
+    } else {
+        lines.join("\n")
+    };
+    Ok(json!({"ok":true,"text":text,"details":details}))
+}
+
+/// Stop a session of another folder, given by path or by the ID that
+/// `overview_all` shows.
+pub fn stop_elsewhere(name: &str, folder: &str) -> Result<Value> {
+    let path = std::path::absolute(folder)?;
+    let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+    let deleted = PathBuf::from(format!("{} (deleted)", path.display()));
+    let mut found = everywhere()?;
+    found.retain(|session| {
+        session.name == name
+            && (session.id == folder || [&path, &real, &deleted].contains(&&session.folder))
+    });
+    match found.as_slice() {
+        [] => Err(refuse(
+            "no_session",
+            format!("no active session '{name}' in {folder}. List all with sessions --all"),
+        )),
+        [session] => exchange(
+            UnixStream::connect_addr(&session.address)?,
+            &json!({"op":"stop"}),
+            None,
+        ),
+        several => {
+            let ids: Vec<_> = several.iter().map(|session| session.id.as_str()).collect();
+            Err(refuse(
+                "ambiguous",
+                format!(
+                    "{} sessions named '{name}' run in {folder}. Stop one with --folder ID, where ID is one of {}",
+                    ids.len(),
+                    ids.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+/// Mention sessions that started in this same folder under an earlier path.
+fn earlier_path() -> Option<String> {
+    let here = folder_identity(std::path::Path::new("."))?;
+    let known = live().ok()?;
+    let marker = prefix().ok()?;
+    let id = marker.trim_end_matches('.').rsplit('.').next()?;
+    let left: Vec<_> = everywhere()
+        .ok()?
+        .into_iter()
+        .filter(|session| session.identity.as_ref() == Some(&here) && session.id != id)
+        // A session with other settings has another ID too, but this path.
+        .filter(|session| !known.contains(&session.name))
+        .map(|session| format!("'{}' [{}]", session.name, session.id))
+        .collect();
+    (!left.is_empty()).then(|| {
+        format!(
+            "This folder also has sessions that started under an earlier path or with other settings: {}. End one with stop --session NAME --folder ID",
+            left.join(", ")
+        )
+    })
+}
+
+/// Identify the executable of this process. Builds from different sources can
+/// have the same version number, and a session outlives an upgrade. These are
+/// the first digits that sha256sum prints for the file.
+pub fn build() -> &'static str {
+    static BUILD: LazyLock<String> = LazyLock::new(|| {
+        std::fs::read("/proc/self/exe").map_or_else(
+            |_| "unknown".to_owned(),
+            |file| format!("{:x}", Sha256::digest(file))[..8].to_owned(),
+        )
+    });
+    &BUILD
+}
+
+pub fn version() -> String {
+    format!("{} (build {})", env!("CARGO_PKG_VERSION"), build())
+}
+
+/// Why a session gives no details.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Silence {
+    Absent,
+    Older,
+    Busy,
+}
+
+impl Silence {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Absent => "not started, its first cell or job starts it",
+            Self::Older => "no details, it runs an older irippybox version",
+            Self::Busy => "no details, it did not answer in time and may be busy",
+        }
+    }
+}
+
+/// Ask a live session who uses it. This never starts one or waits for long.
+fn peek(name: &str) -> std::result::Result<Value, Silence> {
+    peek_address(&address(name).map_err(|_| Silence::Absent)?)
+}
+
+fn peek_address(address: &SocketAddr) -> std::result::Result<Value, Silence> {
+    let ask = || -> Result<Value> {
+        let mut conn = UnixStream::connect_addr(address)?;
+        check_peer(&conn)?;
+        let limit = Some(Duration::from_millis(500));
+        conn.set_read_timeout(limit)?;
+        conn.set_write_timeout(limit)?;
+        write_frame(&mut conn, &json!({"op":"peek"}))?;
+        read_frame(&mut BufReader::new(conn))
+    };
+    let mut reply = ask().map_err(|error| {
+        let kind = error.downcast_ref::<std::io::Error>().map(|e| e.kind());
+        if kind == Some(ErrorKind::ConnectionRefused) {
+            Silence::Absent
+        } else {
+            Silence::Busy
+        }
+    })?;
+    // A session that predates this question refuses it.
+    if reply["ok"] != true {
+        return Err(Silence::Older);
+    }
+    if let Some(fields) = reply.as_object_mut() {
+        fields.remove("ok");
+        fields.remove("text");
+    }
+    Ok(reply)
+}
+
+fn users(state: &Value) -> impl Iterator<Item = (&str, u64)> {
+    let agents = state["agents"].as_array().into_iter().flatten();
+    agents.filter_map(|agent| Some((agent["name"].as_str()?, agent["last_used"].as_u64()?)))
+}
+
+fn ago(ms: u64) -> String {
+    match ms / 1000 {
+        0..60 => "just now".into(),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s => format!("{} h ago", s / 3600),
+    }
+}
+
+/// Describe a session's users and current work in one line.
+fn activity(state: &Value, own: Option<&str>) -> String {
+    let now = crate::events::now();
+    let users: Vec<_> = users(state)
+        .map(|(name, last)| {
+            let who = if Some(name) == own { "you" } else { name };
+            format!("{who} ({})", ago(now.saturating_sub(last)))
+        })
+        .collect();
+    let mut parts = vec![if users.is_empty() {
+        "no cells or jobs yet".into()
+    } else {
+        format!("used by {}", users.join(", "))
+    }];
+    if state["busy"] == true {
+        parts.push(match state["busy_agent"].as_str() {
+            Some(name) if Some(name) == own => "running your cell".into(),
+            Some(name) => format!("running a cell for {name}"),
+            None => "running a cell".into(),
+        });
+    }
+    if let Some(n) = state["running_jobs"].as_u64().filter(|n| *n > 0) {
+        parts.push(format!("{n} running job{}", if n == 1 { "" } else { "s" }));
+    }
+    if let Some(summary) = state["handoff"].as_str() {
+        parts.push(format!("handoff: {summary}"));
+    }
+    if state["build"] != build() {
+        // Without the field it is a build from before builds were reported.
+        let other = state["build"].as_str().unwrap_or("older");
+        parts.push(format!(
+            "runs another irippybox build ({other}, this one is {})",
+            build()
+        ));
+    }
+    parts.join("; ")
+}
+
+/// List the sessions of this directory, who uses each and what runs there.
+/// The caller's own and current sessions appear even before they start.
+pub fn overview(own: Option<&str>, current: &str) -> Result<Value> {
+    let live = live()?;
+    let mut details = Vec::new();
+    let mut lines = Vec::new();
+    let expected = [Some(current), own].into_iter().flatten();
+    let all: BTreeSet<&str> = live.iter().map(String::as_str).chain(expected).collect();
+    for name in all {
+        let state = peek(name);
+        let what = match &state {
+            Ok(state) => activity(state, own),
+            Err(silence) => silence.text().into(),
+        };
+        let role = match (Some(name) == own, name == current) {
+            (true, true) => " (your own, current)",
+            (true, false) => " (your own)",
+            (false, true) => " (current)",
+            (false, false) => "",
+        };
+        lines.push(format!("{name}{role}: {what}"));
+        let mut row = state.unwrap_or_else(|_| json!({}));
+        row["name"] = json!(name);
+        details.push(row);
+    }
+    Ok(
+        json!({"ok":true,"text":lines.join("\n"),"sessions":live,"details":details,
+            "own":own,"current":current}),
+    )
+}
+
+/// Explain what moving to a session means before any code runs there.
+pub fn entered(name: &str, own: &str) -> Value {
+    let state = peek(name);
+    let mut text = if name == own {
+        format!("You are now in your own session, {name}.")
+    } else if state != Err(Silence::Absent) {
+        format!("You are now in {name}. Everyone who uses it shares its variables and jobs.")
+    } else {
+        format!(
+            "You are now in {name}, a new session. Other agents can join you there with sessions(use=\"{name}\")."
+        )
+    };
+    let others: Vec<_> = state
+        .iter()
+        .flat_map(users)
+        .map(|(agent, _)| agent)
+        .filter(|agent| *agent != own)
+        .collect();
+    if !others.is_empty() {
+        text.push_str(&format!(" Also used by {}.", others.join(", ")));
+    }
+    if name != own {
+        text.push_str(" Return with sessions(use=\"own\").");
+    }
+    json!({"ok":true,"text":text,"current":name,"own":own,"others":others})
+}
+
+/// An agent that ran a cell or job here since this session started.
+#[derive(Default)]
+struct Member {
+    last_used: u64,
+    /// It ran Python since the last reset, so it can have variables here.
+    has_state: bool,
+    /// Why its variables are gone, until it has been told.
+    lost: Option<String>,
+    /// The other members it has been told about.
+    met: HashSet<String>,
+}
+
+#[derive(Default)]
+struct Members(BTreeMap<String, Member>, Unnamed);
+
+/// All clients that give no agent name, such as commands in a terminal.
+#[derive(Default)]
+struct Unnamed {
+    has_state: bool,
+    lost: Option<String>,
+}
+
+impl Members {
+    fn record_cell(&mut self, agent: Option<&str>) {
+        match agent {
+            Some(agent) => self.record(agent, true),
+            None => self.1.has_state = true,
+        }
+    }
+
+    /// Python ended together with everyone's variables.
+    fn lose(&mut self, reason: &str) {
+        let unnamed = &mut self.1;
+        let states = self
+            .0
+            .values_mut()
+            .map(|member| (&mut member.has_state, &mut member.lost));
+        for (has_state, lost) in states.chain([(&mut unnamed.has_state, &mut unnamed.lost)]) {
+            if std::mem::take(has_state) {
+                *lost = Some(reason.to_owned());
+            }
+        }
+    }
+
+    /// Say once why an agent's variables are gone.
+    fn loss(&mut self, agent: Option<&str>) -> Option<String> {
+        match agent {
+            Some(agent) => self.0.get_mut(agent)?.lost.take(),
+            None => self.1.lost.take(),
+        }
+    }
+
+    fn record(&mut self, agent: &str, ran_python: bool) {
+        if self.0.len() >= 64
+            && !self.0.contains_key(agent)
+            && let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, member)| member.last_used)
+                .map(|(name, _)| name.clone())
+        {
+            self.0.remove(&oldest);
+        }
+        let member = self.0.entry(agent.to_owned()).or_default();
+        member.last_used = crate::events::now();
+        member.has_state |= ran_python;
+    }
+
+    fn others_with_state(&self, agent: &str) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|(name, member)| member.has_state && *name != agent)
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    fn reset(&mut self, by: Option<&str>) {
+        let who = by.unwrap_or("another client");
+        self.lose(&format!(
+            "{who} reset this session, your variables are gone"
+        ));
+        self.loss(by);
+    }
+
+    /// Tell an agent once about each other user and about a lost workspace.
+    fn news(&mut self, agent: &str) -> Vec<String> {
+        let mut others: Vec<_> = self
+            .0
+            .keys()
+            .filter(|name| *name != agent)
+            .cloned()
+            .collect();
+        let Some(member) = self.0.get_mut(agent) else {
+            return Vec::new();
+        };
+        others.retain(|other| member.met.insert(other.clone()));
+        let mut news = Vec::new();
+        news.extend(member.lost.take());
+        if !others.is_empty() {
+            news.push(format!(
+                "you share this session's variables and jobs with {}",
+                others.join(", ")
+            ));
+        }
+        news
+    }
+}
+
+#[test]
+fn members_learn_once_about_each_other_and_about_a_reset() {
+    let mut members = Members::default();
+    members.record("a", true);
+    assert!(members.news("a").is_empty());
+    members.record("b", false);
+    assert_eq!(members.others_with_state("b"), ["a"]);
+    assert!(members.others_with_state("a").is_empty());
+    assert!(members.news("b")[0].ends_with("with a"));
+    assert!(members.news("b").is_empty());
+    assert!(members.news("a")[0].ends_with("with b"));
+    members.reset(Some("b"));
+    assert!(members.others_with_state("b").is_empty());
+    assert_eq!(
+        members.news("a"),
+        ["b reset this session, your variables are gone"]
+    );
+    assert!(members.news("a").is_empty() && members.news("b").is_empty());
+}
+
+#[test]
+fn everyone_with_variables_learns_once_that_they_are_gone() {
+    let mut members = Members::default();
+    members.record("a", true);
+    members.record("b", false);
+    members.record_cell(None);
+    members.lose("gone");
+    assert_eq!(members.news("a")[0], "gone");
+    assert_eq!(members.loss(Some("a")), None);
+    assert_eq!(members.loss(Some("b")), None);
+    assert_eq!(members.loss(None).as_deref(), Some("gone"));
+    members.lose("again");
+    assert_eq!(members.loss(None), None);
+    members.record_cell(None);
+    members.reset(None);
+    assert_eq!(members.loss(None), None);
+}
+
+#[test]
+fn host_labels_come_from_agent_programs_only() {
+    let fields = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 4242 99";
+    for (command, label) in [
+        ("codex", "codex"),
+        ("agy-real", "agy"),
+        ("odd) (name", "odd"),
+        ("2.1.358", "agent"),
+        ("python3.13", "agent"),
+        ("node", "agent"),
+    ] {
+        let stat = format!("77 ({command}) {fields}");
+        assert_eq!(host_process(&stat), (label.to_owned(), "4242"));
+    }
+    assert_eq!(host_process(""), ("agent".to_owned(), ""));
 }
 
 /// A stable classification for clients, independent of the human-readable detail.
@@ -139,22 +788,48 @@ pub fn error(err: impl Into<anyhow::Error>) -> Value {
     reply
 }
 
+/// An upgrade replaces the file this process runs from, and then its recorded
+/// path no longer exists. The running image stays reachable through /proc, and
+/// a daemon of the same version as its client is the right one to start.
+fn executable() -> Result<PathBuf> {
+    let path = std::env::current_exe().context("cannot locate the irippybox executable")?;
+    Ok(if path.exists() {
+        path
+    } else {
+        "/proc/self/exe".into()
+    })
+}
+
 fn launch(name: &str) -> Result<()> {
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let executable = executable()?;
+    let mut cmd = Command::new(&executable);
     cmd.args(["--session", name, "daemon"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // SAFETY: setsid is async-signal-safe and runs only in the child.
+    // SAFETY: these calls are async-signal-safe and run only in the child.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // The daemon outlives its caller. It must not keep a lock or the
+            // end of a pipe that the caller passed on by accident.
+            if libc::close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) != 0 {
+                let limit = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 65536);
+                for fd in 3..limit as i32 {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
             Ok(())
         });
     }
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "cannot start a session daemon from {}",
+            executable.display()
+        )
+    })?;
     let stdout = child.stdout.take().unwrap();
     thread::spawn(move || {
         let _ = child.wait();
@@ -194,7 +869,8 @@ pub fn call_cancellable(
     cancellation: Option<&Mutex<Cancellation>>,
 ) -> Result<Value> {
     let addr = address(name)?;
-    let mut conn = match UnixStream::connect_addr(&addr) {
+    let mut started = false;
+    let conn = match UnixStream::connect_addr(&addr) {
         Ok(c) => c,
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
             let op = request["op"].as_str();
@@ -210,16 +886,47 @@ pub fn call_cancellable(
                     )
                 ))
             {
-                return Err(refuse(
-                    "no_session",
-                    format!("no active session '{name}' in this directory. Run exec or bg first"),
-                ));
+                let mut detail =
+                    format!("no active session '{name}' in this directory. Run exec or bg first");
+                let others = live().unwrap_or_default();
+                if !others.is_empty() {
+                    detail.push_str(&format!(". Active here: {}", others.join(", ")));
+                }
+                if let Some(hint) = earlier_path() {
+                    detail.push_str(&format!(". {hint}"));
+                }
+                return Err(refuse("no_session", detail));
             }
             launch(name)?;
+            started = true;
             UnixStream::connect_addr(&addr)?
         }
         Err(e) => return Err(e.into()),
     };
+    // The session compares these with its own, which are fixed at its start.
+    let mut request = request.clone();
+    if matches!(request["op"].as_str(), Some("execute" | "run" | "verify")) {
+        request["folder"] = json!(folder_identity(std::path::Path::new(".")));
+        if let Some(python) = std::env::var_os("IRIPPYBOX_PYTHON") {
+            request["python"] = json!(python.to_string_lossy());
+        }
+    }
+    let mut reply = exchange(conn, &request, cancellation)?;
+    if started && request["op"] == "execute" {
+        let mut note = format!("Started session '{name}' with a fresh Python");
+        if let Some(hint) = earlier_path() {
+            note.push_str(&format!(". {hint}"));
+        }
+        reply["session_note"] = json!(note);
+    }
+    Ok(reply)
+}
+
+fn exchange(
+    mut conn: UnixStream,
+    request: &Value,
+    cancellation: Option<&Mutex<Cancellation>>,
+) -> Result<Value> {
     check_peer(&conn)?;
     if let Some(token) = cancellation {
         let mut state = token.lock().unwrap();
@@ -293,21 +1000,146 @@ struct Service {
     kernel: Kernel,
     jobs: Jobs,
     workspace: Workspace,
+    members: Mutex<Members>,
     stop_reply: Mutex<Option<UnixStream>>,
+    name: String,
+    /// When this session began. A new session of the same name differs.
+    began: u64,
+    folder: Option<String>,
+}
+
+/// The interpreter of this process, which its session keeps for good.
+fn interpreter() -> String {
+    std::env::var_os("IRIPPYBOX_PYTHON")
+        .or_else(|| {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .map(|folder| folder.join("python3"))
+                .find(|file| file.is_file())
+                .map(Into::into)
+        })
+        .unwrap_or_else(|| "python3".into())
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl Service {
-    fn handle(&self, req: &Value, client: &UnixStream) -> Result<Value> {
-        match req["op"].as_str() {
-            Some("execute" | "inspect" | "workspace" | "reset") => {
-                let response = self
-                    .kernel
-                    .request(req, &self.jobs, client, &self.workspace)?;
-                if req["op"] == "reset" {
-                    crate::events::publish("session.reset", json!({}));
-                }
-                Ok(response)
+    /// Refuse to run anything where the client does not expect it. Its path
+    /// leads here, but the folder at that path can have been replaced, and
+    /// this session still works in the old one.
+    fn check_place(&self, req: &Value) -> Result<()> {
+        let name = &self.name;
+        if let (Some(theirs), Some(ours)) = (req["folder"].as_str(), &self.folder)
+            && theirs != ours
+        {
+            let old = std::env::current_dir().map_or_else(
+                |_| "a removed folder".to_owned(),
+                |path| path.display().to_string(),
+            );
+            return Err(refuse(
+                "folder_replaced",
+                format!(
+                    "session '{name}' started before this folder was replaced and still works in the old one ({old}). Save what you need from it, end it with irippybox stop --session {name} and repeat this"
+                ),
+            ));
+        }
+        if req["op"] == "execute"
+            && let Some(theirs) = req["python"].as_str()
+            && let ours = interpreter()
+            && theirs != ours
+        {
+            return Err(refuse(
+                "python_differs",
+                format!(
+                    "session '{name}' runs {ours}, but IRIPPYBOX_PYTHON now asks for {theirs}. A session keeps the interpreter and environment it started with. Use another session, or end this one with irippybox stop --session {name} and repeat this"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run a cell and remember who can lose variables with this Python.
+    fn execute(&self, req: &Value, agent: Option<&str>, client: &UnixStream) -> Result<Value> {
+        let reply = self
+            .kernel
+            .request(req, &self.jobs, client, &self.workspace);
+        if let Err(error) = &reply
+            && let Some(refusal) = error.downcast_ref::<Refusal>()
+            && refusal.code == "worker_lost"
+        {
+            let mut members = self.members.lock().unwrap();
+            members
+                .lose("Python ended unexpectedly or was stopped by force, your variables are gone");
+            // This reply already tells its reader, if it still has one.
+            if !crate::kernel::disconnected(client).unwrap_or(true) {
+                members.loss(agent);
             }
+        }
+        reply
+    }
+
+    fn peek(&self) -> Value {
+        let members = self.members.lock().unwrap();
+        let agents: Vec<_> = members
+            .0
+            .iter()
+            .map(|(name, member)| json!({"name":name,"last_used":member.last_used}))
+            .collect();
+        drop(members);
+        let running = self.kernel.running();
+        let jobs = self.jobs.snapshot();
+        json!({"ok":true,"text":"","build":build(),"agents":agents,"busy":running.is_some(),
+            "busy_agent":running.flatten(),"jobs":jobs.len(),
+            "running_jobs":jobs.iter().filter(|job| job["status"] == "running").count(),
+            "handoff":self.workspace.handoff_line()})
+    }
+
+    fn reset(&self, req: &Value, agent: Option<&str>, client: &UnixStream) -> Result<Value> {
+        // A cell records its agent before it reaches Python. Holding the lock
+        // keeps an agent that starts now from losing state it was not asked about.
+        let mut members = self.members.lock().unwrap();
+        if req["guard"] == true
+            && let others = members.others_with_state(agent.unwrap_or_default())
+            && !others.is_empty()
+        {
+            return Err(refuse(
+                "others_present",
+                format!(
+                    "{} also ran Python in this session since the last reset, and would lose those variables. Ask first, then repeat with force=true, or use another session",
+                    others.join(", ")
+                ),
+            ));
+        }
+        let response = self
+            .kernel
+            .request(req, &self.jobs, client, &self.workspace)?;
+        members.reset(agent);
+        crate::events::publish("session.reset", json!({}));
+        Ok(response)
+    }
+
+    fn handle(&self, req: &Value, client: &UnixStream) -> Result<Value> {
+        let agent = req["agent"]
+            .as_str()
+            .filter(|name| validate_name(name).is_ok());
+        let op = req["op"].as_str();
+        if matches!(op, Some("execute" | "run" | "verify")) && req["describe"] != true {
+            self.check_place(req)?;
+            let mut members = self.members.lock().unwrap();
+            if op == Some("execute") {
+                members.record_cell(agent);
+            } else if let Some(agent) = agent {
+                members.record(agent, false);
+            }
+        }
+        match op {
+            Some("execute") => self.execute(req, agent, client),
+            Some("inspect" | "workspace") => {
+                self.kernel
+                    .request(req, &self.jobs, client, &self.workspace)
+            }
+            Some("reset") => self.reset(req, agent, client),
+            Some("peek") => Ok(self.peek()),
             Some("events") => crate::events::poll(req),
             Some("shared_receipt") => {
                 self.workspace
@@ -318,7 +1150,12 @@ impl Service {
             // Python cells: a cell can use a route but never registers one.
             Some("route") => Ok(self.jobs.route(req)),
             Some("interrupt") => {
-                let interrupted = self.kernel.interrupt(false, &self.jobs);
+                let interrupted = if req["guard"] == true {
+                    self.kernel
+                        .interrupt_own(agent.unwrap_or_default(), &self.jobs)?
+                } else {
+                    self.kernel.interrupt(false, &self.jobs)
+                };
                 Ok(
                     json!({"ok":true,"text":if interrupted {"Interrupt sent"} else {"No running cell"}}),
                 )
@@ -342,8 +1179,19 @@ impl Service {
         if request["run_id_guard"] == true && response["run_id"].is_string() {
             response["run_id_guard"] = json!(true);
         }
+        // Notices are given once. Keep them if the reader of this reply left.
+        if crate::kernel::disconnected(&socket).unwrap_or(true) {
+            return write_frame(&mut socket, &response);
+        }
         if request["notices"] == true {
-            let notices = self.jobs.take_notices();
+            let mut notices = self.jobs.take_notices();
+            // Only replies the agent itself reads carry these. A dashboard
+            // refresh must not use them up.
+            if let Some(agent) = request["agent"].as_str()
+                && matches!(request["op"].as_str(), Some("execute" | "run" | "verify"))
+            {
+                notices.extend(self.members.lock().unwrap().news(agent));
+            }
             if !notices.is_empty() {
                 response["text"] = json!(format!(
                     "{}\n[irippybox] {}",
@@ -351,12 +1199,43 @@ impl Service {
                     notices.join("; ")
                 ));
             }
+            response["session_began"] = json!(self.began);
+        } else if request["op"] == "execute"
+            && let Some(loss) = self.members.lock().unwrap().loss(request["agent"].as_str())
+        {
+            response["session_note"] = json!(loss);
         }
         write_frame(&mut socket, &response)
     }
 }
 
+/// Undo ignored and blocked signals, which programs inherit from whoever
+/// started them. Otherwise no job or cell could be interrupted.
+fn restore_signals() {
+    // SAFETY: the structures are plain data for which zero is valid, and all
+    // calls get live pointers. No other thread runs yet.
+    unsafe {
+        // Rust itself ignores SIGPIPE and restores it in each child.
+        for signal in (1..=64).filter(|signal| *signal != libc::SIGPIPE) {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &raw mut action) == 0
+                && action.sa_sigaction == libc::SIG_IGN
+            {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
+    }
+}
+
 pub fn daemon(name: &str) -> Result<()> {
+    restore_signals();
+    let starter = conversation(&[]).unwrap_or_default();
+    // SAFETY: the daemon has not started any thread that could read the
+    // environment at the same time.
+    unsafe { std::env::set_var(INSIDE, format!("{name} {starter}")) };
     let listener = match UnixListener::bind_addr(&address(name)?) {
         Ok(listener) => listener,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
@@ -379,7 +1258,11 @@ pub fn daemon(name: &str) -> Result<()> {
         kernel: Kernel::default(),
         jobs,
         workspace,
+        members: Mutex::default(),
         stop_reply: Mutex::new(None),
+        name: name.to_owned(),
+        began: crate::events::now(),
+        folder: folder_identity(std::path::Path::new(".")),
     });
     write_frame(std::io::stdout(), &json!({"ok":true}))?;
     std::io::stdout().flush()?;
@@ -387,8 +1270,10 @@ pub fn daemon(name: &str) -> Result<()> {
     let mut last = Instant::now();
     let outcome: Result<()> = loop {
         if let Some(reply) = service.stop_reply.lock().unwrap().take() {
-            service.kernel.interrupt(true, &service.jobs);
-            let result = service.jobs.shutdown();
+            // Other threads can still hold the service, so dropping it would
+            // not end Python and the processes of its cells in time.
+            service.kernel.shutdown(&service.jobs);
+            let result = service.jobs.shutdown(true);
             drop(listener);
             let response = match result {
                 Ok(()) => json!({"ok":true,"text":"Session stopped"}),
@@ -455,7 +1340,7 @@ pub fn daemon(name: &str) -> Result<()> {
             let _ = shared.serve(socket, &addr);
         });
     };
-    service.kernel.interrupt(true, &service.jobs);
-    service.jobs.shutdown()?;
+    service.kernel.shutdown(&service.jobs);
+    service.jobs.shutdown(false)?;
     outcome
 }

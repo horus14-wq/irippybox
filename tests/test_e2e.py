@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import select
+import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -277,6 +282,14 @@ class IrippyboxE2E(unittest.TestCase):
         self.assertEqual(selected["text"], "needle: found")
         self.assertEqual(selected["lines"][0]["line"], 2)
 
+        # Scripts read stdout, so an empty search explains itself on stderr.
+        empty = self.cli("result", str(job_id), "--grep", "^needle")
+        self.assertEqual(empty.stdout.strip(), "")
+        self.assertIn('No stdout line contains "^needle"', empty.stderr)
+        self.assertEqual(self.cli("result", str(job_id), "--stderr").stdout, "warning\n")
+        cell = self.cli("exec", f"hits = jobs[{job_id}].grep('^needle'); print(bool(hits)); hits")
+        self.assertTrue(cell.stdout.startswith("False\n<No stdout line contains"), cell.stdout)
+
         jobs = self.cli_json("jobs")
         listed = next(job for job in jobs["jobs"] if job["id"] == job_id)
         self.assertEqual(listed["status"], "completed")
@@ -437,6 +450,500 @@ class IrippyboxE2E(unittest.TestCase):
         self.assertTrue(stopped["ok"])
         absent = self.cli("jobs", check=False)
         self.assertNotEqual(absent.returncode, 0)
+
+
+class Agent:
+    """One MCP connection, as an agent host opens it for a conversation."""
+
+    def __init__(self, argv, cwd, env):
+        self.process = subprocess.Popen([*map(str, argv)], cwd=cwd, env=env, text=True,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.index = 0
+        self.replies = {}
+
+    def send(self, name, **arguments):
+        self.index += 1
+        assert self.process.stdin
+        self.process.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": self.index, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}) + "\n")
+        self.process.stdin.flush()
+        return self.index
+
+    def receive(self, index):
+        assert self.process.stdout
+        while index not in self.replies:
+            if not select.select([self.process.stdout], [], [], 15)[0]:
+                raise AssertionError(f"no reply to call {index}")
+            reply = json.loads(self.process.stdout.readline())
+            self.replies[reply["id"]] = reply
+        return self.replies.pop(index)
+
+    def call(self, name, **arguments):
+        return self.receive(self.send(name, **arguments))["result"]
+
+    def run(self, code, **arguments):
+        return self.call("execute", code=code, **arguments)["content"][0]["text"]
+
+    def sessions(self, **arguments):
+        return self.call("sessions", **arguments)["_meta"]["irippybox/details"]
+
+    def close(self):
+        assert self.process.stdin and self.process.stdout
+        self.process.stdin.close()
+        try:
+            self.process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.process.stdout.close()
+
+
+class SessionCase(unittest.TestCase):
+    """A folder whose sessions end with the test."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="irippybox-sessions-")
+        self.addCleanup(directory.cleanup)
+        self.cwd = Path(directory.name)
+        self.binary = executable()
+        hosts = ("CLAUDE_CODE_SESSION_ID", "GEMINI_SESSION_ID", "GROK_SESSION_ID")
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith("IRIPPYBOX_") and key not in hosts}
+        self.addCleanup(self.stop_all)
+
+    def cli(self, *args, chat=None, check=True):
+        env = {**self.env, **({"CLAUDE_CODE_SESSION_ID": chat} if chat else {})}
+        result = subprocess.run([self.binary, "--json", *args], cwd=self.cwd, env=env, text=True,
+                                capture_output=True, timeout=15, check=check)
+        return json.loads(result.stdout)
+
+    def stop_all(self):
+        for name in self.cli("sessions")["sessions"]:
+            self.cli(f"--session={name}", "stop", check=False)
+
+    def agent(self, chat=None, *args, binary=None, **env):
+        if chat:
+            env["CLAUDE_CODE_SESSION_ID"] = chat
+        agent = Agent([binary or self.binary, *args, "mcp"], self.cwd, {**self.env, **env})
+        self.addCleanup(agent.close)
+        return agent
+
+    def until(self, condition, message, seconds=8):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, message)
+            time.sleep(0.02)
+
+
+def running(marker):
+    """The processes whose command line has this marker, without their shells."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if argv[0] == b"sleep" and marker.encode() in argv:
+                found.append(int(entry.name))
+    return found
+
+
+class LifetimeTests(SessionCase):
+    """What a session starts with, what it ends and what it says about it."""
+
+    def marker(self):
+        # A sleep of this length is ours, and it ends by itself.
+        return f"60.{uuid.uuid4().int % 10**12:012}"
+
+    def test_stop_ends_the_session_and_its_processes_before_it_returns(self):
+        marker = self.marker()
+        for turn in range(12):
+            self.cli("--session=loop", "exec",
+                     f"import subprocess; child = subprocess.Popen(['sleep', '{marker}'])\nkept = {turn}")
+            self.cli("--session=loop", "stop")
+            self.assertEqual(self.cli("sessions")["sessions"], [], turn)
+            self.until(lambda: not running(marker), "stop left a subprocess", 1)
+        self.assertEqual(self.cli("--session=loop", "exec", "'kept' in globals()")["text"], "False")
+
+    def test_stop_ends_what_a_finished_job_left_running(self):
+        marker = self.marker()
+        self.cli("--session=left", "exec", f"sh('sleep {marker} >/dev/null 2>&1 & echo done').id")
+        self.until(lambda: running(marker), "the child did not start")
+        jobs = self.cli("--session=left", "jobs")
+        self.assertIn("1 background process of it still runs", jobs["text"])
+        self.cli("--session=left", "cancel", "1")
+        self.until(lambda: not running(marker), "cancel left the child")
+        self.cli("--session=left", "exec", f"sh('sleep {marker} >/dev/null 2>&1 & echo done').id")
+        self.until(lambda: running(marker), "the second child did not start")
+        self.cli("--session=left", "stop")
+        self.until(lambda: not running(marker), "stop left the child")
+
+    def test_a_moved_or_deleted_folder_keeps_its_session_within_reach(self):
+        top, folder = self.cwd, self.cwd / "project"
+        folder.mkdir()
+        self.cwd = folder
+        self.cli("--session=moved", "exec", "kept = 1")
+        folder.rename(top / "renamed")
+        folder.mkdir()
+        try:
+            refused = self.cli("--session=moved", "exec", "1", check=False)
+            self.assertFalse(refused["ok"])
+            self.assertEqual(refused["error_code"], "folder_replaced")
+            self.assertRegex(self.cli("sessions", "--all")["text"], rf"(?m)^moved in {top}/")
+            self.cli("--session=moved", "stop")
+            self.cli("--session=moved", "exec", "1")
+            shutil.rmtree(folder)
+            self.cwd = top
+            rows = [row for row in self.cli("sessions", "--all")["details"] if str(top) in row["folder"]]
+            self.assertEqual([(row["name"], row["folder_exists"]) for row in rows], [("moved", False)])
+            missing = self.cli("--session=other", "stop", "--folder", str(folder), check=False)
+            self.assertEqual(missing["error_code"], "no_session")
+            self.cli("--session=moved", "stop", "--folder", str(folder))
+            self.assertNotIn(str(top), self.cli("sessions", "--all")["text"])
+        finally:
+            self.cwd = top
+
+    def test_a_session_keeps_its_interpreter_and_says_so(self):
+        self.cli("--session=python", "exec", "kept = 1")
+        other = self.cwd / "python3"
+        other.symlink_to(os.path.realpath(sys.executable))
+        self.env["IRIPPYBOX_PYTHON"] = str(other)
+        refused = self.cli("--session=python", "exec", "kept", check=False)
+        self.assertEqual(refused["error_code"], "python_differs")
+        self.assertIn(str(other), refused["text"])
+        del self.env["IRIPPYBOX_PYTHON"]
+        self.assertEqual(self.cli("--session=python", "exec", "kept")["text"], "1")
+
+    def test_a_command_inside_a_shared_session_uses_that_session(self):
+        first, second = self.agent("chat-one"), self.agent("chat-two")
+        first.run("where = 'shared'", session="team")
+        first.run("where = 'own session of the first'")
+        command = f"{self.binary} exec 'print(1)'; {self.binary} --json jobs"
+        inside = second.run(f"job = bg({command!r}); 0", session="team")
+        self.assertIn("0", inside)
+        self.until(lambda: self.cli("--session=team", "result", "1").get("status") != "running", "job hangs")
+        text = second.run("print(jobs[1].stdout)", session="team")
+        self.assertIn('"text":"job 1: running"', text)
+        # The shared session has this job, and the first agent's own has none.
+        own = second.run(f"job = bg({f'{self.binary} --session=own jobs'!r}); 0", session="team")
+        self.assertIn("0", own)
+        self.until(lambda: self.cli("--session=team", "result", "2").get("status") != "running", "job hangs")
+        self.assertIn("any agent can use", second.run("print(jobs[2].stderr)", session="team"))
+
+    def test_the_session_does_not_hold_descriptors_of_its_starter(self):
+        lock = self.cwd / "lock"
+        subprocess.run(["flock", lock, self.binary, "--session=fds", "exec", "1"], cwd=self.cwd,
+                       env=self.env, capture_output=True, timeout=15, check=True)
+        subprocess.run(["flock", "--nonblock", lock, "true"], timeout=5, check=True)
+        self.cli("--session=fds", "stop")
+        piped = subprocess.run(["sh", "-c", '"$1" --session=fds exec 1 3>&1 | cat', "sh", self.binary],
+                               cwd=self.cwd, env=self.env, capture_output=True, timeout=10, check=True)
+        self.assertEqual(piped.stdout, b"1\n")
+
+    def test_the_session_does_not_inherit_ignored_or_blocked_signals(self):
+        launcher = ("import os, signal, sys\n"
+                    "for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP):\n"
+                    "    signal.signal(number, signal.SIG_IGN)\n"
+                    "signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT, signal.SIGTERM])\n"
+                    "os.execv(sys.argv[1], sys.argv[1:])")
+        subprocess.run([sys.executable, "-c", launcher, self.binary, "--session=signals", "exec", "1"],
+                       cwd=self.cwd, env=self.env, capture_output=True, timeout=15, check=True)
+        state = self.cli("--session=signals", "exec",
+                         "print(sh(['grep', '-E', 'Sig(Blk|Ign)', '/proc/self/status']).stdout)")["text"]
+        masks = dict(line.split(":\t") for line in state.split("\n") if ":\t" in line)
+        # Signals 1 to 3 and 15 are neither ignored nor blocked.
+        for name in ("SigBlk", "SigIgn"):
+            self.assertEqual(int(masks[name], 16) & 0b100_0000_0000_0111, 0, state)
+        agent = self.agent(None, "--session=signals")
+        call = agent.send("execute", code="open('started', 'w').close()\nimport time; time.sleep(30)")
+        self.until((self.cwd / "started").exists, "the cell did not start")
+        self.cli("--session=signals", "interrupt")
+        self.assertIn("KeyboardInterrupt", agent.receive(call)["result"]["content"][0]["text"])
+
+    def test_an_interrupt_ends_the_programs_of_the_cell(self):
+        marker, earlier = self.marker(), self.marker()
+        agent = self.agent(None, "--session=programs")
+        agent.run(f"import asyncio, os, subprocess\nother = subprocess.Popen(['sleep', '{earlier}'])")
+        for start in (f"subprocess.run('sleep {marker}; true', shell=True)",
+                      f"os.system('sleep {marker}; true')",
+                      f"await (await asyncio.create_subprocess_shell('sleep {marker}; true')).wait()"):
+            with self.subTest(start=start):
+                call = agent.send("execute", code=f"after = False\n{start}\nafter = True")
+                self.until(lambda: running(marker), "the program did not start")
+                self.cli("--session=programs", "interrupt")
+                self.assertIn("KeyboardInterrupt", agent.receive(call)["result"]["content"][0]["text"])
+                self.until(lambda: not running(marker), "the program still runs")
+                self.assertEqual(agent.run("after").strip(), "False")
+        self.assertTrue(running(earlier), "an earlier program was stopped too")
+
+    def test_the_end_of_python_is_noticed_at_once_and_explained(self):
+        cases = (("import os, time\nif os.fork() == 0: time.sleep(12)\ntime.sleep(0.2); os.kill(os.getpid(), 9)",
+                  "SIGKILL"),
+                 # A core limit of 1 keeps the crash reporter of the system out.
+                 ("import os, resource; resource.setrlimit(resource.RLIMIT_CORE, (1, 1)); os.kill(os.getpid(), 11)",
+                  "SIGSEGV"),
+                 ("import os; os.write(2, b'last words\\n'); os._exit(3)", "exited with code 3"))
+        lost = {}
+        for code, reason in cases:
+            with self.subTest(reason=reason):
+                before = time.monotonic()
+                lost = self.cli("--session=lost", "exec", code, check=False)
+                self.assertLess(time.monotonic() - before, 6)
+                self.assertEqual(lost["error_code"], "worker_lost")
+                self.assertIn(reason, lost["text"])
+        self.assertIn("last words", lost["text"])
+
+    def test_the_next_caller_hears_that_python_was_replaced(self):
+        code = "import signal\nkept = 1\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nwhile True: pass"
+        with self.assertRaises(subprocess.TimeoutExpired):
+            subprocess.run([self.binary, "--session=forced", "exec", code], cwd=self.cwd, env=self.env,
+                           capture_output=True, timeout=2)
+        # An abandoned cell gets a second to end by itself.
+        self.until(lambda: "running" not in self.cli("sessions")["text"], "the cell still runs")
+        after = subprocess.run([self.binary, "--session=forced", "exec", "'kept' in globals()"], cwd=self.cwd,
+                               env=self.env, text=True, capture_output=True, timeout=20, check=True)
+        self.assertEqual(after.stdout, "False\n")
+        self.assertIn("variables", after.stderr)
+
+    def test_an_agent_hears_that_its_session_is_a_new_one(self):
+        agent = self.agent("chat-one")
+        self.assertNotIn("ended", agent.run("kept = 1"))
+        self.cli(f"--session={agent.sessions()['own']}", "stop")
+        self.assertIn("ended after your last cell", agent.run("print('back')"))
+        self.assertNotIn("ended", agent.run("print('again')"))
+
+    def test_native_output_belongs_to_the_reply(self):
+        reply = self.cli("--session=native", "exec",
+                         "import subprocess\nprint('python')\n_ = subprocess.run('echo child; echo error >&2', shell=True)")
+        self.assertEqual(reply["text"],
+                         "python\n[Output of subprocesses and native code]\nchild\nerror")
+        self.assertEqual(self.cli("--session=native", "exec", "print('next')")["text"].strip(), "next")
+
+    def test_input_has_nobody_to_ask_and_exit_changes_nothing(self):
+        for _ in range(2):
+            asked = self.cli("--session=input", "exec", "input()", check=False)
+            self.assertIn("EOFError", asked["text"])
+            self.cli("--session=input", "exec", "exit()", check=False)
+
+    def test_a_closed_output_pipe_is_no_failure(self):
+        for command in (["exec", "print('é€' * 100000)"], ["sessions"]):
+            process = subprocess.Popen([self.binary, "--session=pipe", *command], cwd=self.cwd, env=self.env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            process.stdout.close()
+            errors = process.stderr.read().decode()
+            process.stderr.close()
+            self.assertEqual(process.wait(timeout=15), 0, errors)
+            self.assertNotIn("panicked", errors)
+
+    def test_a_byte_order_mark_does_not_break_source(self):
+        shown = subprocess.run([self.binary, "--session=mark", "exec", "-"], cwd=self.cwd, env=self.env,
+                               input=b"\xef\xbb\xbf6 * 7", capture_output=True, timeout=15, check=True)
+        self.assertEqual(shown.stdout, b"42\n")
+        folder = self.cwd / ".irippybox" / "recipes"
+        folder.mkdir(parents=True)
+        (folder / "marked.py").write_bytes(b"\xef\xbb\xbfprint('marked')")
+        self.assertEqual(self.cli("--session=mark", "run", "marked")["text"].strip(), "marked")
+
+    def test_a_job_cannot_wait_for_an_editor(self):
+        self.env.update(EDITOR="cat", GIT_EDITOR="cat", PAGER="less")
+        text = self.cli("--session=editor", "exec",
+                        "print(sh('echo $EDITOR $GIT_EDITOR $PAGER $GIT_TERMINAL_PROMPT; PAGER=mine; echo $PAGER').stdout)")
+        self.assertEqual(text["text"].split(), ["true", "true", "cat", "0", "mine"])
+        chosen = self.cli("--session=editor", "exec",
+                          "import os; os.environ['EDITOR'] = 'ed'\nprint(sh('echo $EDITOR').stdout)")
+        self.assertEqual(chosen["text"].strip(), "ed")
+
+    def test_cancel_ends_a_job_whose_descendant_left_its_group(self):
+        marker = self.marker()
+        self.cli("--session=group", "bg", f"setsid sleep {marker} & sleep {marker}")
+        self.until(lambda: len(running(marker)) == 2, "the job did not start")
+        try:
+            self.cli("--session=group", "cancel", "1")
+            self.until(lambda: self.cli("--session=group", "result", "1")["status"] != "running",
+                       "the job is still running", 4)
+        finally:
+            for pid in running(marker):
+                os.kill(pid, 9)
+
+    def test_a_search_shows_the_match_in_a_very_long_line(self):
+        self.cli("--session=long", "exec",
+                 "sh(['python3', '-c', 'print(\"a\" * 100000 + \"NEEDLE ERROR: x\" + \"b\" * 100000)']).id")
+        self.assertIn("NEEDLE ERROR: x", self.cli("--session=long", "result", "1", "--grep", "NEEDLE")["text"])
+
+
+class SessionChoiceTests(SessionCase):
+    """Agents have their own session by default and share one on purpose."""
+
+    def test_two_agents_of_one_client_are_separate_and_a_restart_finds_its_session(self):
+        first, second = self.agent("chat-one"), self.agent("chat-two")
+        first.run("value = 'first'")
+        second.run("value = 'second'")
+        self.assertEqual(first.run("print(value)").strip(), "first")
+        own = first.sessions()["own"]
+        self.assertRegex(own, r"^claude-[0-9a-f]{8}$")
+        self.assertNotEqual(own, second.sessions()["own"])
+        restarted = self.agent("chat-one")
+        self.assertEqual(restarted.run("print(value)").strip(), "first")
+        # The agent's shell commands reach the same session as its MCP tools.
+        self.assertEqual(self.cli("exec", "print(value)", chat="chat-one")["text"].strip(), "first")
+        self.assertEqual(self.cli("--session=own", "exec", "print(value)", chat="chat-two")["text"].strip(), "second")
+        unknown = self.cli("--session=own", "jobs", check=False)
+        self.assertIn("cannot tell which agent", unknown["text"])
+
+    def test_hosts_without_a_conversation_id_still_get_one_session_per_connection(self):
+        # One host process can hold several chats, and a nested host inherits
+        # the ID of the agent that started it.
+        first, second = self.agent(), self.agent()
+        # Both start at once, so either can be the first to take the plain name.
+        names = sorted(agent.sessions()["own"] for agent in (first, second))
+        self.assertEqual(names[1], names[0] + "-2")
+        inherited = {**self.env, "CLAUDE_CODE_SESSION_ID": "outer"}
+        probe = ("import json,subprocess,sys;call={'jsonrpc':'2.0','id':1,'method':'tools/call',"
+                 "'params':{'name':'sessions','arguments':{}}};"
+                 "print(subprocess.run(sys.argv[1:],input=json.dumps(call)+chr(10),text=True,"
+                 "capture_output=True).stdout)")
+        nested = subprocess.run([sys.executable, "-c", probe, str(self.binary), "mcp"], cwd=self.cwd,
+                                env=inherited, text=True, capture_output=True, timeout=15, check=True)
+        own = json.loads(nested.stdout)["result"]["_meta"]["irippybox/details"]["own"]
+        self.assertNotEqual(own, self.agent("outer").sessions()["own"])
+
+    def test_agents_join_a_shared_session_and_return(self):
+        first, second = self.agent("one"), self.agent("two")
+        mine = first.sessions()["own"]
+        first.run("value = 'private'")
+        moved = first.call("sessions", use="team")["content"][0]["text"]
+        self.assertIn("now in team, a new session", moved)
+        first.run("value = 'shared'")
+        joined = second.call("sessions", use="team")["content"][0]["text"]
+        self.assertIn(f"Also used by {mine}", joined)
+        reply = second.call("execute", code="print(value)")
+        self.assertIn("shared", reply["content"][0]["text"])
+        self.assertIn(f"you share this session's variables and jobs with {mine}", reply["content"][0]["text"])
+        self.assertEqual(reply["content"][1]["text"], "[session team]")
+        self.assertNotIn("you share", second.run("print(value)"))
+        listed = first.call("sessions")["content"][0]["text"]
+        self.assertIn("team (current): used by ", listed)
+        self.assertIn(f"{mine} (your own): used by you", listed)
+        first.call("sessions", use="own")
+        self.assertEqual(first.run("print(value)").strip(), "private")
+        self.assertTrue(first.call("sessions", use="../bad")["isError"])
+        self.assertEqual(first.sessions()["current"], mine)
+
+    def test_one_call_can_use_another_session_without_moving(self):
+        agent = self.agent("one")
+        agent.run("value = 1")
+        agent.run("value = 2", session="review")
+        self.assertEqual(agent.run("print(value)").strip(), "1")
+        self.assertEqual(agent.run("print(value)", session="review").strip(), "2")
+        self.assertEqual(agent.run("print(value)", session="own").strip(), "1")
+        agent.run("job = bg('echo there')", session="review")
+        self.assertEqual(agent.call("jobs")["structuredContent"]["jobs"], [])
+        there = agent.call("jobs", session="review")["structuredContent"]
+        self.assertEqual((len(there["jobs"]), there["session"]), (1, "review"))
+
+    def test_a_slow_cell_holds_up_only_its_own_session(self):
+        agent = self.agent("one")
+        gate = self.cwd / "gate"
+        slow = agent.send("execute", code=f"import os, time\nwhile not os.path.exists({str(gate)!r}): time.sleep(0.02)\nprint('slow')")
+        self.assertEqual(agent.run("print('quick')", session="other").strip(), "quick")
+        self.assertNotIn(slow, agent.replies)
+        gate.touch()
+        self.assertEqual(agent.receive(slow)["result"]["content"][0]["text"].strip(), "slow")
+
+    def test_an_agent_must_insist_before_it_disturbs_another(self):
+        first = self.agent("one", "--session", "team")
+        second = self.agent("two", IRIPPYBOX_SESSION="team")
+        mine = first.sessions()
+        self.assertEqual(mine["current"], "team")
+        gate = self.cwd / "gate"
+        running = first.send("execute", code=f"kept = 1\nimport os, time\nwhile not os.path.exists({str(gate)!r}): time.sleep(0.02)")
+        deadline = time.monotonic() + 10
+        while "running a cell for" not in second.call("sessions")["content"][0]["text"]:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        busy = second.call("execute", code="1")
+        self.assertIn(f"busy with a cell from {mine['own']}", busy["content"][0]["text"])
+        refused = second.call("interrupt")
+        self.assertEqual(refused["structuredContent"]["error_code"], "others_present")
+        gate.touch()
+        self.assertFalse(first.receive(running)["result"]["isError"])
+        refused = second.call("reset")
+        self.assertTrue(refused["isError"])
+        self.assertIn(mine["own"], refused["structuredContent"]["text"])
+        self.assertIn("1", first.run("print(kept)"))
+        self.assertFalse(second.call("reset", force=True)["isError"])
+        lost = first.call("execute", code="print('kept' in globals())")["content"][0]["text"]
+        self.assertIn("False", lost)
+        self.assertIn("reset this session, your variables are gone", lost)
+        # With nobody else's variables at stake, no force is needed.
+        first.run("alone = 1", session="own")
+        self.assertFalse(first.call("reset", session="own")["isError"])
+
+    def test_a_watch_stays_with_the_session_of_its_job(self):
+        agent = self.agent("one")
+        gate = self.cwd / "gate"
+        agent.run(f"job = bg('until test -e {gate}; do sleep 0.02; done')")
+        watched = agent.call("result", id=1, watch=True)
+        self.assertIn("watching", watched["content"][1]["text"])
+        agent.call("sessions", use="team")
+        agent.run("job = bg('true')")
+        gate.touch()
+        deadline = time.monotonic() + 10
+        while agent.call("jobs", session="own")["structuredContent"]["jobs"][0]["status"] == "running":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        self.assertNotIn("completions", agent.call("jobs")["structuredContent"])
+
+    def test_builds_with_the_same_version_can_be_told_apart(self):
+        other = self.cwd / "irippybox"
+        shutil.copy2(self.binary, other)
+        # Bytes after the program do not change how it runs, only its identity.
+        with other.open("ab") as file:
+            file.write(b"another build")
+        builds = [hashlib.sha256(path.read_bytes()).hexdigest()[:8] for path in (self.binary, other)]
+        for path, build in zip((self.binary, other), builds, strict=True):
+            shown = subprocess.run([path, "--version"], text=True, capture_output=True, timeout=10, check=True)
+            self.assertRegex(shown.stdout, rf"^irippybox \S+ \(build {build}\)\n$")
+        self.assertEqual(self.cli("doctor")["build"], builds[0])
+        subprocess.run([other, "--session=theirs", "exec", "1"], cwd=self.cwd, env=self.env,
+                       capture_output=True, timeout=15, check=True)
+        self.cli("--session=mine", "exec", "1")
+        lines = {line.split(":")[0]: line for line in self.cli("sessions")["text"].splitlines()}
+        self.assertIn(f"runs another irippybox build ({builds[1]}, this one is {builds[0]})", lines["theirs"])
+        self.assertNotIn("build", lines["mine"])
+
+    def test_a_session_without_details_says_whether_it_is_old_or_slow(self):
+        probe = "probe_" + uuid.uuid4().hex
+        self.cli(f"--session={probe}", "exec", "1")
+        sockets = Path("/proc/net/unix").read_text().split()
+        prefix = next(word for word in sockets if word.endswith(probe))[1:].removesuffix(probe)
+        for name, answer, expected in (("old", b'{"ok":false,"text":"unknown operation"}\n', "older irippybox version"),
+                                       ("slow", None, "did not answer in time")):
+            with self.subTest(session=name), socket.socket(socket.AF_UNIX) as listener:
+                listener.bind("\0" + prefix + name)
+                listener.listen()
+                process = subprocess.Popen([self.binary, "sessions"], cwd=self.cwd, env=self.env,
+                                           text=True, stdout=subprocess.PIPE)
+                connection, _ = listener.accept()
+                with connection:
+                    if answer:
+                        connection.recv(4096)
+                        connection.sendall(answer)
+                    text, _ = process.communicate(timeout=15)
+                line = next(line for line in text.splitlines() if line.startswith(name))
+                self.assertIn(expected, line)
+
+    def test_a_server_survives_an_upgrade_of_its_executable(self):
+        installed = self.cwd / "irippybox"
+        shutil.copy2(self.binary, installed)
+        agent = self.agent("one", binary=installed)
+        self.assertTrue(agent.sessions()["own"])
+        newer = self.cwd / "irippybox.new"
+        shutil.copy2(self.binary, newer)
+        os.replace(newer, installed)
+        self.assertEqual(agent.run("print(6 * 7)").strip(), "42")
 
 
 if __name__ == "__main__":

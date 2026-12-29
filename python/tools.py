@@ -4,12 +4,14 @@ import asyncio
 import atexit
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import ContextVar
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar, copy_context
 from copy import deepcopy
 import json
 import os
 import re
 import select
+import signal
 import subprocess
 import threading
 import time
@@ -19,6 +21,9 @@ _MAX_MESSAGE = 1024 * 1024
 _MAX_CONFIG = 256 * 1024
 _STDERR_LIMIT = 2048
 _TIMEOUT = 30.0
+_MAX_TIMEOUT = 86400
+_STRAY_LINES = 200
+_STRAY_LIMIT = 512
 _DISCOVER_TIMEOUT = 2.0
 _MODERN_VERSIONS = ("2026-07-28",)
 _LEGACY_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -33,7 +38,8 @@ _POLL_FLOOR = 1.0
 _STREAM_NOTICE = "notifications/events/"
 _SUBSCRIPTION_ID = _META_PREFIX + "subscriptionId"
 _WAIT_DELIVERY = ContextVar("irippybox_wait_delivery", default=None)
-_CHAT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,23}")
+_CALL_LIMIT = ContextVar("irippybox_mcp_timeout", default=None)
+_CHAT_NAME =re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,23}")
 _HANDOFF_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 _CLIENT_INFO = {"name": "irippybox", "version": globals().get("IRIPPYBOX_VERSION", "0.0.0")}
 
@@ -91,6 +97,37 @@ def _task_state(result, *, detailed, task_id=None):
             if type(error.get("code")) is not int or not isinstance(error.get("message"), str):
                 raise RuntimeError("MCP server returned an invalid task error")
     return result
+
+
+class _Unanswered(TimeoutError):
+    """The time for a request ran out, with the connection still in order."""
+
+
+def _encode(message):
+    try:
+        return json.dumps(message, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    except UnicodeEncodeError:
+        raise ValueError("MCP arguments cannot contain lone surrogates") from None
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"MCP arguments must be valid JSON ({error})") from None
+    except TypeError as error:
+        raise TypeError(f"MCP arguments must be JSON values ({error})") from None
+
+
+def _limit(seconds):
+    if type(seconds) not in (int, float) or not 0 < seconds <= _MAX_TIMEOUT:
+        raise ValueError(f"MCP time limit must be a number of seconds above 0 and up to {_MAX_TIMEOUT}")
+    return seconds
+
+
+def _exited(process):
+    """Check without reaping, which keeps the ID of its process group taken."""
+    if process.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
 
 
 class _StderrTail:
@@ -177,17 +214,26 @@ class _Connection:
         self.streams = {}
         self.closed_streams = deque(maxlen=128)
         self.identity_revision = 0
+        self.stray = b""
+        self.stray_lines = 0
+        # Set once nobody waits for the request in progress any more.
+        self.abandoned = threading.Event()
 
     @property
     def identity(self):
         return self.process, self.identity_revision
 
+    def _deadline(self):
+        return time.monotonic() + (_CALL_LIMIT.get() or self.config.get("timeout_seconds", _TIMEOUT))
+
     def _start(self, deadline):
         previous_stderr = ""
         if self.process is not None:
-            if self.process.poll() is None:
+            if not _exited(self.process):
                 return
             previous_stderr = self._stop()
+        # A longer limit is meant for calls that take long, not for the start.
+        deadline = min(deadline, time.monotonic() + _TIMEOUT)
         try:
             self._spawn()
             probe_deadline = min(deadline, time.monotonic() + _DISCOVER_TIMEOUT)
@@ -213,7 +259,7 @@ class _Connection:
                 self._use_modern(result)
                 return
 
-            if self.process.poll() is not None:
+            if _exited(self.process):
                 previous_stderr = self._stop() or previous_stderr
                 self._spawn()
             result = self._request(
@@ -239,6 +285,8 @@ class _Connection:
                 [self.config["command"], *self.config.get("args", [])],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=env, bufsize=0,
+                # A wrapper such as npx or sh has the real server as its child.
+                process_group=0,
             )
         except OSError as error:
             raise RuntimeError(f"MCP server {self.name!r} could not start ({error.strerror})") from None
@@ -300,7 +348,7 @@ class _Connection:
         return time.monotonic_ns() + max(ttl, 0) * 1_000_000, scope
 
     def _write(self, message, deadline):
-        data = (json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+        data = _encode(message) + b"\n"
         if len(data) > _MAX_MESSAGE:
             raise RuntimeError("MCP request exceeds size limit")
         fd = self.process.stdin.fileno()
@@ -327,9 +375,18 @@ class _Connection:
                 try:
                     value = json.loads(raw)
                 except (ValueError, UnicodeError) as exc:
-                    raise RuntimeError(f"invalid MCP message from {self.name!r}") from exc
+                    if raw.lstrip().startswith(b"{"):
+                        raise RuntimeError(f"invalid MCP message from {self.name!r}") from exc
+                    # Many servers print a banner or a log line here, which
+                    # belongs on stderr but does no harm.
+                    self.stray = (self.stray + raw + b"\n")[-_STRAY_LIMIT:]
+                    self.stray_lines += 1
+                    if self.stray_lines > _STRAY_LINES:
+                        raise RuntimeError(f"MCP server {self.name!r} prints text instead of messages") from None
+                    continue
                 if not isinstance(value, dict) or value.get("jsonrpc") != "2.0":
                     raise RuntimeError(f"invalid MCP message from {self.name!r}")
+                self.stray_lines = 0
                 return value
             if len(self.buffer) >= _MAX_MESSAGE:
                 raise RuntimeError("MCP response exceeds size limit")
@@ -394,10 +451,16 @@ class _Connection:
         self.next_id += 1
         request_id = self.next_id
         self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}, deadline)
+        # An interrupted cell must not block the server for a long limit.
+        patience = time.monotonic() + _TIMEOUT
         while True:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"MCP server {self.name!r} timed out reading")
-            message = self._read(deadline)
+            now = time.monotonic()
+            if now >= deadline or (now >= patience and self.abandoned.is_set()):
+                raise _Unanswered(f"MCP server {self.name!r} timed out reading")
+            try:
+                message = self._read(min(deadline, max(patience, now + 1)))
+            except TimeoutError:
+                continue
             if self._notice(message, deadline):
                 continue
             reply_id = message.get("id")
@@ -428,8 +491,21 @@ class _Connection:
             if error.code in (-32601, -32602):
                 self.catalogue = None
             raise
+        except _Unanswered as error:
+            # The server may still be at work and keeps its state. Its late
+            # reply is recognized by the request ID and skipped.
+            self.closed_streams.append(self.next_id)
+            cancel = {"requestId": self.next_id, "reason": "Time limit reached"}
+            if modern:
+                cancel = _modern_params(cancel, self.protocol, extension)
+            with suppress(Exception):
+                self._stream_write({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": cancel},
+                                   time.monotonic() + 1)
+                error.add_note("The server was asked to cancel and keeps running. Allow more time with "
+                               "mcp.timeout(seconds), or start it anew with mcp.refresh().")
+            raise
         except Exception as error:
-            # A timed-out or malformed stream cannot safely be reused.
+            # A malformed or partly written stream cannot safely be reused.
             self._note_failure(error)
             raise
         if extension == _TASKS and method == "tools/call" and isinstance(result, dict):
@@ -444,7 +520,7 @@ class _Connection:
             return False
         if self.retired.is_set():
             raise RuntimeError("MCP configuration changed before request dispatch")
-        if identity is not None and (self.identity != identity or identity[0].poll() is not None):
+        if identity is not None and (self.identity != identity or _exited(identity[0])):
             raise RuntimeError("MCP helper identity changed before request dispatch")
         self._start(deadline)
         if cancelled.is_set():
@@ -461,7 +537,8 @@ class _Connection:
         return True
 
     def _dispatch(self, method, params, extension, identity, cancelled):
-        deadline = time.monotonic() + _TIMEOUT
+        self.abandoned = cancelled
+        deadline = self._deadline()
         if not self._ready(deadline, extension, cancelled, identity):
             return
         if (
@@ -475,7 +552,7 @@ class _Connection:
         return result, self.identity
 
     def _open_stream(self, stream, params, identity, cancelled):
-        deadline = time.monotonic() + _TIMEOUT
+        deadline = self._deadline()
         if not self._ready(deadline, _EVENTS, cancelled, identity):
             return
         if len(self.streams) >= 8:
@@ -532,7 +609,7 @@ class _Connection:
     def _wait(self, operation, *args, cancelled=None):
         future = None
         try:
-            future = self.executor.submit(operation, *args)
+            future = self.executor.submit(copy_context().run, operation, *args)
             return future.result()
         except KeyboardInterrupt:
             if cancelled is not None:
@@ -545,7 +622,7 @@ class _Connection:
         return self._wait(self._metadata)
 
     def _metadata(self):
-        self._start(time.monotonic() + _TIMEOUT)
+        self._start(self._deadline())
         return self.protocol, deepcopy(self.server_capabilities)
 
     def tools(self):
@@ -568,7 +645,8 @@ class _Connection:
             raise
 
     def _discover(self, cancelled):
-        deadline = time.monotonic() + _TIMEOUT
+        self.abandoned = cancelled
+        deadline = self._deadline()
         self._start(deadline)
         if self.retired.is_set():
             raise RuntimeError("MCP configuration changed before tool discovery")
@@ -593,7 +671,7 @@ class _Connection:
             if self.retired.is_set():
                 raise RuntimeError("MCP configuration changed during tool discovery")
             params = {"cursor": cursor} if cursor is not None else {}
-            page = self._operation("tools/list", params, time.monotonic() + _TIMEOUT, extension)
+            page = self._operation("tools/list", params, self._deadline(), extension)
             if cancelled.is_set():
                 return
             page_expiry, page_scope = self._cache_hint(page, modern=modern)
@@ -629,9 +707,12 @@ class _Connection:
         raise RuntimeError(f"too many tools/list pages from {self.name!r}")
 
     def _note_failure(self, error, previous=""):
+        stray = self.stray.decode("utf-8", errors="replace").strip()
         stderr = self._stop() or previous
         if stderr:
             error.add_note(f"MCP helper stderr\n{stderr}")
+        if stray:
+            error.add_note(f"Text among the MCP messages on the helper's stdout\n{stray}")
 
     def _stop(self):
         process, self.process = self.process, None
@@ -642,15 +723,23 @@ class _Connection:
         self.catalogue = None
         self.streams.clear()
         self.closed_streams.clear()
+        self.stray = b""
+        self.stray_lines = 0
         if process is None:
             return ""
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        # The group ID stays taken until wait() below reaps its leader.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGTERM)
+        # A hangup means that no process of the server has stdout open.
+        end = time.monotonic() + 0.5
+        poller = select.poll()
+        poller.register(process.stdout, 0)
+        poller.poll(500)
+        while not _exited(process) and time.monotonic() < end:
+            time.sleep(0.005)
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
         for pipe in (process.stdin, process.stdout):
             if pipe is not None:
                 pipe.close()
@@ -730,6 +819,10 @@ class _MCP:
                     not isinstance(entry.get("env", {}), dict) or
                     not all(isinstance(k, str) and isinstance(v, str) for k, v in entry.get("env", {}).items())):
                     raise ValueError(f"invalid MCP server configuration: {name!r}")
+                try:
+                    _limit(entry.get("timeout_seconds", _TIMEOUT))
+                except ValueError as error:
+                    raise ValueError(f"invalid timeout_seconds for MCP server {name!r}: {error}") from None
                 connections[name] = _Connection(name, entry)
             self._connections = connections
             self._config = snapshot
@@ -755,6 +848,15 @@ class _MCP:
             return True
         extensions = capabilities.get("extensions", {})
         return any(isinstance(extensions.get(key), dict) for key in (feature, _META_PREFIX + feature))
+
+    @contextmanager
+    def timeout(self, seconds):
+        """Give each call inside this with block its own time limit instead of 30 s."""
+        token = _CALL_LIMIT.set(_limit(seconds))
+        try:
+            yield
+        finally:
+            _CALL_LIMIT.reset(token)
 
     def refresh(self):
         """Reload configuration and discard the previous connections and catalogues."""
@@ -803,9 +905,13 @@ class _MCP:
     async def _submit(self, server, operation, *args):
         if self._servers().get(server.name) is not server:
             raise RuntimeError("MCP configuration changed. Open a new handle.")
+        # Refuse bad arguments here, before they can disturb the connection.
+        for argument in args:
+            if isinstance(argument, dict) and len(_encode(argument)) > _MAX_MESSAGE - 4096:
+                raise ValueError("MCP request exceeds size limit")
         cancelled = threading.Event()
         try:
-            future = server.executor.submit(operation, *args, cancelled)
+            future = server.executor.submit(copy_context().run, operation, *args, cancelled)
             return await asyncio.wrap_future(future)
         except (asyncio.CancelledError, KeyboardInterrupt):
             cancelled.set()
@@ -978,7 +1084,7 @@ class _Subscription:
         if self._client._servers().get(self._server.name) is not self._server:
             raise RuntimeError("MCP configuration changed. Open a new subscription.")
         if self._identity is not None and (
-            self._server.identity != self._identity or self._identity[0].poll() is not None
+            self._server.identity != self._identity or _exited(self._identity[0])
         ):
             raise RuntimeError("MCP helper identity changed. Open a new subscription.")
 
@@ -1333,7 +1439,7 @@ class _Chat:
         if self._identity is not None:
             server, identity, _ = self._identity
             if (mcp._servers().get("mairc") is server and server.identity == identity
-                    and identity[0].poll() is None):
+                    and not _exited(identity[0])):
                 return server, identity
         raise RuntimeError("Confirm your mairc identity on this connection with irc.name()")
 

@@ -114,9 +114,15 @@ fn source(name: &str, extension: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Some editors start a file with a byte order mark, which no parser expects.
+fn without_mark(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
 pub fn load(name: &str, args: &[String]) -> Result<Value> {
-    let source = String::from_utf8(source(name, "py")?).context("recipe is not UTF-8")?;
-    execution(name, &source, args)
+    let bytes = source(name, "py")?;
+    let source = std::str::from_utf8(without_mark(&bytes)).context("recipe is not UTF-8")?;
+    execution(name, source, args)
 }
 
 #[derive(Deserialize)]
@@ -228,7 +234,8 @@ pub fn verification(req: &Value) -> Result<Value> {
             error
         }
     })?;
-    let mut spec: Check = serde_json::from_slice(&bytes).context("invalid verification recipe")?;
+    let mut spec: Check =
+        serde_json::from_slice(without_mark(&bytes)).context("invalid verification recipe")?;
     let digest = format!("{:x}", Sha256::digest(&bytes));
     if let Some(expected) = req.get("digest") {
         ensure!(expected == &digest, "recipe changed since review");
@@ -340,7 +347,8 @@ pub fn prepare(spec: &mut Value) -> Result<()> {
         );
         let args = spec["command"].as_array_mut().unwrap();
         for (name, bytes) in check.inputs.iter().zip(files) {
-            let valid = serde_json::from_slice::<&serde_json::value::RawValue>(&bytes).is_ok();
+            let text = without_mark(&bytes);
+            let valid = serde_json::from_slice::<&serde_json::value::RawValue>(text).is_ok();
             args.push(json!(format!(
                 "{} {name}",
                 if valid { "ok" } else { "fail" }

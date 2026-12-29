@@ -73,9 +73,9 @@ class InteractiveTests(unittest.TestCase):
 rows = [{"n": i, "unknown": Trap()} for i in range(50)]
 """
         self.assertFalse(self.call("execute", {"code": code})["result"]["isError"])
-        listed = self.call("inspect", {})["result"]["structuredContent"]["symbols"]
+        listed = self.call("inspect", {})["result"]["_meta"]["irippybox/details"]["symbols"]
         self.assertIn({"name": "rows", "type": "list", "size": 50}, listed)
-        table = self.call("inspect", {"name": "rows"})["result"]["structuredContent"]["table"]
+        table = self.call("inspect", {"name": "rows"})["result"]["_meta"]["irippybox/details"]["table"]
         self.assertEqual(table["columns"], ["n", "unknown"])
         self.assertEqual(len(table["rows"]), 20)
         self.assertEqual(table["rows"][0], [0, "<Trap>"])
