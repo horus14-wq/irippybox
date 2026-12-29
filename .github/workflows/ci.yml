@@ -168,6 +168,27 @@ jobs:
           python3 scripts/verify_release.py "dist/$archive" "$VERSION"
           cd dist
           shasum -a 256 "$archive" > "$archive.sha256"
+      - name: Follow the quickstart of the guide with the archive
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          unset IRIPPYBOX_BIN
+          mkdir "$RUNNER_TEMP/quickstart"
+          cp dist/* "$RUNNER_TEMP/quickstart"
+          cd "$RUNNER_TEMP/quickstart"
+          archive="irippybox_darwin_${ARCH}.tar.gz"
+          shasum -a 256 --check "$archive.sha256"
+          tar -xzf "$archive" --keep-old-files
+          cd irippybox
+          export PATH="$PWD/bin:$PATH"
+          test "$(command -v irippybox)" = "$PWD/bin/irippybox"
+          irippybox doctor
+          irippybox exec 'numbers = [1, 2, 3]'
+          test "$(irippybox exec 'sum(numbers)')" = 6
+          irippybox inspect numbers
+          irippybox stop
+          sleep 1
+          if pgrep -fl 'irippybox.* (daemon|guard)'; then exit 1; fi
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         if: matrix.arch == 'arm64'
         with:
