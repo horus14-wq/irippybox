@@ -9,9 +9,9 @@ const debug = resolve(import.meta.dirname, "../../../target/debug/irippybox");
 const binary = process.env.IRIPPYBOX_BIN || (existsSync(debug) ? debug : "irippybox");
 
 function workspace(t: TestContext) {
-  const cwd = mkdtempSync(join(tmpdir(), "irippybox-node-"));
-  // On Windows a stopped session can hold its folder for a moment longer.
-  t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  // The name is short because the path of a socket has a limit.
+  const cwd = mkdtempSync(join(tmpdir(), "node-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
   // Do not inherit any routes, storage, client configuration or MCP settings.
   const env = { HOME: cwd, PATH: process.env.PATH, IRIPPYBOX_PYTHON: process.env.IRIPPYBOX_PYTHON };
   const data = join(cwd, "AppData");

@@ -19,7 +19,16 @@ import (
 
 func workspace(t *testing.T) (irippybox.Options, context.Context) {
 	t.Helper()
-	dir := t.TempDir()
+	// The path of a socket has a limit, and t.TempDir puts the name of the test into it.
+	dir, err := os.MkdirTemp("", "go-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
 	binary := os.Getenv("IRIPPYBOX_BIN")
 	if binary == "" {
 		const debug = "../../target/debug/irippybox"
@@ -29,9 +38,7 @@ func workspace(t *testing.T) (irippybox.Options, context.Context) {
 	}
 	python := os.Getenv("IRIPPYBOX_PYTHON")
 	if python == "" {
-		var err error
-		python, err = exec.LookPath("python3")
-		if err != nil {
+		if python, err = exec.LookPath("python3"); err != nil {
 			t.Fatal(err)
 		}
 	}
