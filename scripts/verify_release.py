@@ -63,9 +63,9 @@ def verify(archive, version):
         "README.md", "GUIDE.md", "COOLIDEAS.md", "SECURITY.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
         "Cargo.lock", "DEPENDENCIES.json",
     }
-    # The name is short because the path of a socket has a limit. On Windows a
-    # stopped session can hold its folder for a moment longer.
-    with tempfile.TemporaryDirectory(prefix="release-", ignore_cleanup_errors=WINDOWS) as tmp:
+    # The names are short because the path of a socket has a limit. On Windows the
+    # program in this folder is in use for a moment after its session has stopped.
+    with tempfile.TemporaryDirectory(prefix="r-", ignore_cleanup_errors=WINDOWS) as tmp:
         root = Path(tmp).resolve()
         files = {}
         for entry, regular, mode, size, read in entries(archive):
@@ -110,7 +110,7 @@ def verify(archive, version):
             path.write_bytes(data)
             path.chmod(0o755 if name == PROGRAM else 0o644)
         binary = root / "archive" / PROGRAM
-        home = root / "home"
+        home = root / "h"
         home.mkdir()
         work = root / "work"
         work.mkdir()

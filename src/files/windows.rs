@@ -473,9 +473,12 @@ pub fn settle() {
 }
 
 /// Leave the working directory, which nobody can remove as long as a process
-/// works in it.
+/// works in it. The folder for temporary files can be the same one, but the
+/// root of the drive with this program is in use anyway.
 pub fn leave() {
-    let _ = std::env::set_current_dir(std::env::temp_dir());
+    if let Some(root) = crate::process::image().ancestors().last() {
+        let _ = std::env::set_current_dir(root);
+    }
 }
 
 /// The bytes that stand for a path in the archive.

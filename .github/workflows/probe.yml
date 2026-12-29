@@ -12,22 +12,5 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  folder:
-    runs-on: windows-2025
-    timeout-minutes: 12
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
-      - run: cargo +1.100.1 build --locked --release
-      - run: python -m pip install --quiet psutil
-      - run: |
-          export IRIPPYBOX_BIN="$(cygpath -m "$PWD")/target/release/irippybox.exe"
-          python -X utf8 probes/folder.py
-
   all:
     uses: ./.github/workflows/ci.yml
