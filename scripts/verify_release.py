@@ -28,7 +28,7 @@ def verify(archive, version):
     required = {
         "bin/irippybox", "python/irippybox/__init__.py", "python/irippybox/py.typed",
         "skills/irippybox/SKILL.md", "skills/irippybox-mairc/SKILL.md",
-        "README.md", "GUIDE.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
+        "README.md", "GUIDE.md", "COOLIDEAS.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
         "Cargo.lock", "DEPENDENCIES.json",
     }
     with tempfile.TemporaryDirectory(prefix="irippybox-release-") as tmp:
