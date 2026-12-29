@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections.abc import AsyncIterator, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Coroutine, Sequence
 from contextlib import asynccontextmanager, suppress
 import json
 import math
@@ -21,7 +21,21 @@ from typing import Any, Generic, Literal, Self, TypedDict, TypeVar, cast
 JobStatus = Literal["running", "completed", "failed", "cancelled", "interrupted"]
 
 
+class JobNotice(TypedDict):
+    """Delivery of a job's optional completion report to a MAIRC route."""
+
+    route: str
+    state: Literal["waiting", "pending", "delivered", "gone", "conflict", "rejected", "expired"]
+    update: str
+    report: str | None
+    attempts: int
+    at: int | None
+    deadline_ms: int
+
+
 class _JobDetails(TypedDict, total=False):
+    """Optional timing, capture limits and notification state in a job snapshot."""
+
     max_wait_ms: int
     run_id_guard: bool
     started_at: int
@@ -32,7 +46,7 @@ class _JobDetails(TypedDict, total=False):
     stderr_lines: int
     stdout_truncated: bool
     stderr_truncated: bool
-    notice: dict[str, Any]
+    notice: JobNotice
 
 
 class JobInfo(_JobDetails):
@@ -45,6 +59,8 @@ class JobInfo(_JobDetails):
 
 
 class _Outcome(TypedDict):
+    """Fields common to CLI replies."""
+
     ok: bool
     text: str
 
@@ -54,11 +70,15 @@ class JobReply(_Outcome, JobInfo):
 
 
 class JobLine(TypedDict):
+    """A selected log line with its one-based position in the original stream."""
+
     line: int
     text: str
 
 
 class Checks(TypedDict, total=False):
+    """Observed test counts and a recipe's coverage verdict."""
+
     expected: list[str] | None
     run: int | None
     passed: int | None
@@ -161,7 +181,7 @@ class IrippyboxError(RuntimeError):
 
     def __init__(self, message: str, reply: Reply) -> None:
         code = reply.get("error_code")
-        self.error_code = code if isinstance(code, str) else None
+        self.error_code: str | None = code if isinstance(code, str) else None
         if self.error_code in _SAFE_ERROR_CODES:
             message = f"{message} ({self.error_code})"
         super().__init__(message)
@@ -182,13 +202,14 @@ def _resolve_binary(binary: str | os.PathLike[str] | None) -> str:
 
 def _decode(command: str, stdout: str, stderr: str, returncode: int = 0) -> Reply:
     try:
-        response = json.loads(stdout)
+        decoded: object = json.loads(stdout)
     except json.JSONDecodeError:
         if command == "route":
             raise RuntimeError("irippybox returned no JSON reply for route registration") from None
         raise RuntimeError("irippybox returned no JSON reply") from None
-    if not isinstance(response, dict):
+    if not isinstance(decoded, dict):
         raise RuntimeError("irippybox JSON reply must be an object")
+    response = cast(dict[str, object], decoded)
     if command != "config" and (
         type(response.get("ok")) is not bool or not isinstance(response.get("text"), str)
     ):
@@ -264,9 +285,13 @@ def _result_options(tail: int | None, grep: str | None, start: int | None,
     return arguments
 
 
+def _require_string(value: object, field: str) -> None:
+    if not isinstance(value, str):
+        raise TypeError(f"{field} must be a string")
+
+
 def _check_route_label(label: str) -> None:
-    if not isinstance(label, str):
-        raise TypeError("route label must be a string")
+    _require_string(label, "route label")
     # The CLI refuses grant-shaped labels, but its arguments are already visible by then.
     candidate = label.strip()
     if len(candidate) == 64 and all(char in "0123456789abcdefABCDEF" for char in candidate):
@@ -277,16 +302,16 @@ def _check_route_label(label: str) -> None:
         raise ValueError("route label must be 1-64 ASCII letters, digits, '-', '_', '.' or ':'")
 
 
-def _handoff_items(value: str | Sequence[str], field: str) -> Sequence[str]:
+def _handoff_items(value: object, field: str) -> Sequence[str]:
     if isinstance(value, str):
         return (value,)
     if (
         not isinstance(value, Sequence)
         or isinstance(value, (bytes, bytearray, memoryview))
-        or any(not isinstance(item, str) for item in value)
+        or any(not isinstance(item, str) for item in cast(Sequence[object], value))
     ):
         raise TypeError(f"{field} must be a string or a sequence of strings")
-    return value
+    return cast(Sequence[str], value)
 
 
 class _Commands(ABC, Generic[_Response]):
@@ -302,15 +327,15 @@ class _Commands(ABC, Generic[_Response]):
         timeout: float | None = 30.0,
     ) -> None:
         generated = name is None
-        self.name = name if name is not None else f"sdk_{secrets.token_hex(8)}"
+        self.name: str = name if name is not None else f"sdk_{secrets.token_hex(8)}"
         if not 1 <= len(self.name) <= 48 or not all(
             char.isascii() and (char.isalnum() or char in "-_.")
             for char in self.name
         ):
             raise ValueError("session name must be 1-48 ASCII letters, digits, '.', '_' or '-'")
-        self.cwd = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd()
-        self.binary = _resolve_binary(binary)
-        self.auto_stop = generated if auto_stop is None else auto_stop
+        self.cwd: Path = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd()
+        self.binary: str = _resolve_binary(binary)
+        self.auto_stop: bool = generated if auto_stop is None else auto_stop
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("CLI timeout must be positive and finite or None")
         self.timeout = timeout
@@ -332,19 +357,21 @@ class _Commands(ABC, Generic[_Response]):
 
     def execute_result(self, code: str) -> _Response:
         """Return the full reply for a cell, including status and truncation metadata."""
-        if not isinstance(code, str):
-            raise TypeError("code must be a string")
+        _require_string(code, "code")
         if len(code.encode("utf-8")) >= 8 * 1024 * 1024:
             raise ValueError("Python source must be smaller than 8 MiB")
         return self.request("exec", "-", stdin=code)
 
     def inspect(self, name: str | None = None) -> _Response:
+        """Preview one Python variable or list the session's variables."""
         return self.request("inspect", *(("--", name) if name is not None else ()))
 
     def doctor(self) -> _Response:
+        """Check whether the CLI can run the configured Python interpreter."""
         return self.request("doctor")
 
     def sessions(self) -> _Response:
+        """List available local sessions."""
         return self.request("sessions")
 
     def run(self, recipe: str, *args: str) -> _Response:
@@ -352,12 +379,12 @@ class _Commands(ABC, Generic[_Response]):
         return self.request("run", "--", recipe, *args)
 
     def jobs(self) -> _Response:
+        """List this session's retained jobs, including running commands."""
         return self.request("jobs")
 
     def route(self, label: str, grant: str) -> _Response:
         """Register a producer grant using standard input."""
-        if not isinstance(grant, str):
-            raise TypeError("grant must be a string")
+        _require_string(grant, "grant")
         _check_route_label(label)
         return self.request("route", "--", label, stdin=grant)
 
@@ -367,7 +394,7 @@ class _Commands(ABC, Generic[_Response]):
         Use result() to check completion or start() to get a job handle.
         """
         # The separator keeps a command that starts with a hyphen from being read as an option.
-        args = []
+        args: list[str] = []
         if route is not None:
             _check_route_label(route)
             args.append(f"--route={route}")
@@ -388,22 +415,24 @@ class _Commands(ABC, Generic[_Response]):
         return self.verify(recipe, show=True)
 
     def receipt(self, job_id: int) -> _Response:
+        """Read the receipt for the current job at this number."""
         return self.request("receipt", str(_job_id(job_id)))
 
     def resume(self) -> _Response:
+        """Summarize this session's jobs, notes and handoffs."""
         return self.request("resume")
 
     def progress(self, message: str) -> _Response:
+        """Record a progress note in this session."""
         return self.request("progress", "--", message)
 
     def handoff(self, summary: str, *, next_action: str | None = None,
                 evidence: str | Sequence[str] = (), decisions: str | Sequence[str] = (),
                 open_questions: str | Sequence[str] = ()) -> _Response:
         """Record a handoff. Each list field accepts one string or several strings."""
-        if not isinstance(summary, str):
-            raise TypeError("summary must be a string")
-        if next_action is not None and not isinstance(next_action, str):
-            raise TypeError("next_action must be a string")
+        _require_string(summary, "summary")
+        if next_action is not None:
+            _require_string(next_action, "next_action")
         args = [] if next_action is None else [f"--next={next_action}"]
         args.extend(f"--evidence={ref}" for ref in _handoff_items(evidence, "evidence"))
         args.extend(f"--decision={text}" for text in _handoff_items(decisions, "decisions"))
@@ -414,12 +443,15 @@ class _Commands(ABC, Generic[_Response]):
         return self.request("share", str(_job_id(job_id)), f"--to={to}", "--ttl", str(ttl))
 
     def open_result(self, reference: str) -> _Response:
+        """Read a receipt shared with this session using its temporary reference."""
         return self.request("open", "--", reference)
 
     def revoke(self, reference: str) -> _Response:
+        """End access granted by a reference this session created."""
         return self.request("revoke", "--", reference)
 
     def audit(self) -> _Response:
+        """Inspect receipt sharing activity for this session."""
         return self.request("audit")
 
     def result(
@@ -434,16 +466,20 @@ class _Commands(ABC, Generic[_Response]):
         limit: int | None = None,
         stderr: bool = False,
     ) -> _Response:
+        """Read status or select output for the current job at this number."""
         args = _result_options(tail, grep, start, end, offset, limit, stderr)
         return self.request("result", str(_job_id(job_id)), *args)
 
     def cancel(self, job_id: int) -> _Response:
+        """Cancel the current job at this number. Use a bound handle after reconnecting."""
         return self.request("cancel", str(_job_id(job_id)))
 
     def interrupt(self) -> _Response:
+        """Interrupt the session's active Python cell, whoever submitted it."""
         return self.request("interrupt")
 
     def reset(self) -> _Response:
+        """Restart the session's Python interpreter, discarding its variables."""
         return self.request("reset")
 
 
@@ -512,6 +548,7 @@ class Session(_Commands[Reply]):
         return _cell_text(self.execute_result(code))
 
     def share(self, job_id: int, to: str, *, ttl: int = 600) -> str:
+        """Grant a live session access to the current job's receipt for ttl seconds."""
         return _reference(self._share(job_id, to, ttl))
 
     def start(self, command: str, *, route: str | None = None) -> Job:
@@ -524,6 +561,7 @@ class Session(_Commands[Reply]):
         return Job(self, job_id, run_id=run_id)
 
     def stop(self) -> Reply:
+        """Stop the session and its running jobs for all participants."""
         if self._stopped:
             return {"ok": True, "text": "Session already stopped"}
         response = self.request("stop")
@@ -642,7 +680,7 @@ class AsyncSession(_Commands[_AsyncReply]):
             exc.add_note(f"Session cleanup also failed ({type(error).__name__})")
 
     @asynccontextmanager
-    async def _drain(self) -> AsyncIterator[None]:
+    async def _drain(self) -> AsyncGenerator[None, None]:
         # Give calls scheduled by create_task just before close a chance to
         # register. Otherwise a late exec could start a session after stop.
         await asyncio.sleep(0)
@@ -696,6 +734,7 @@ class AsyncSession(_Commands[_AsyncReply]):
         return _cell_text(await self.execute_result(code))
 
     async def share(self, job_id: int, to: str, *, ttl: int = 600) -> str:
+        """Grant a live session access to the current job's receipt for ttl seconds."""
         return _reference(await self._share(job_id, to, ttl))
 
     async def start(self, command: str, *, route: str | None = None) -> AsyncJob:
@@ -722,10 +761,12 @@ class AsyncSession(_Commands[_AsyncReply]):
 
 
 class _Job(ABC, Generic[_Response]):
+    """Keep one job's identity across result, cancellation and sharing calls."""
+
     def __init__(self, session: _Commands[_Response], job_id: int, *,
                  run_id: str | None = None, launch: Reply | None = None) -> None:
         self._session = session
-        self.id = _job_id(job_id)
+        self.id: int = _job_id(job_id)
         if run_id is not None and not _valid_run_id(run_id):
             raise ValueError("invalid job run_id")
         self._run_id = run_id
@@ -792,6 +833,7 @@ class _Job(ABC, Generic[_Response]):
         return self._call("result", *args)
 
     def tail(self, n: int = 20, *, stderr: bool = False) -> _Response:
+        """Fetch the final n lines from stdout or stderr."""
         return self.result(tail=n, stderr=stderr)
 
     def grep(self, pattern: str, *, stderr: bool = False) -> _Response:
@@ -807,20 +849,25 @@ class _Job(ABC, Generic[_Response]):
         return self.result(offset=offset, limit=limit, stderr=stderr)
 
     def cancel(self) -> _Response:
+        """Request cancellation of this job and its process group."""
         return self._call("cancel")
 
     def receipt(self) -> _Response:
+        """Fetch this execution's receipt, including any verification verdict."""
         return self._call("receipt")
 
+    def _poll(self, wait: _Wait) -> _Response:
+        options, timeout = wait.poll_args(self._session.timeout)
+        return self._call("result", *options, timeout=timeout)
 
-class _Wait(Generic[_Response]):
+
+class _Wait:
     """Per-wait state. Other calls on this session keep their own deadlines."""
 
-    def __init__(self, job: _Job[_Response], timeout: float | None) -> None:
+    def __init__(self, job_id: int, timeout: float | None) -> None:
         if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
             raise ValueError("timeout must be finite and nonnegative")
-        self.job = job
-        self.id = job.id
+        self.id = job_id
         self.deadline = None if timeout is None else time.monotonic() + timeout
         self.max_wait_ms = 0
         self.backoff = 0.1
@@ -833,15 +880,15 @@ class _Wait(Generic[_Response]):
             raise TimeoutError(f"timed out waiting for job {self.id}")
         return remaining if maximum is None else min(maximum, remaining)
 
-    def poll(self) -> _Response:
-        timeout = self._remaining(self.job._session.timeout)
+    def poll_args(self, maximum: float | None) -> tuple[tuple[str, ...], float | None]:
+        timeout = self._remaining(maximum)
         # Reserve at least half of a short budget for CLI startup and transport.
         wait_ms = self.max_wait_ms
         if timeout is not None and timeout < 10:
             wait_ms = min(wait_ms, int(timeout * 500))
         options = ("--wait-ms", str(wait_ms)) if wait_ms else ()
         self.started = time.monotonic()
-        return self.job._call("result", *options, timeout=timeout)
+        return options, timeout
 
     def delay(self, reply: Reply) -> float | None:
         """Return None on completion or the delay before the next request."""
@@ -884,9 +931,9 @@ class Job(_Job[Reply]):
 
     def wait(self, timeout: float | None = None) -> JobReply:
         """Return terminal status. TimeoutError leaves the job running."""
-        wait = _Wait(self, timeout)
+        wait = _Wait(self.id, timeout)
         while True:
-            reply = wait.poll()
+            reply = self._poll(wait)
             delay = wait.delay(reply)
             if delay is None:
                 return cast(JobReply, reply)
@@ -910,9 +957,9 @@ class AsyncJob(_Job[_AsyncReply]):
 
     async def wait(self, timeout: float | None = None) -> JobReply:
         """Return terminal status. Cancelling this wait leaves the job running."""
-        wait = _Wait(self, timeout)
+        wait = _Wait(self.id, timeout)
         while True:
-            reply = await wait.poll()
+            reply = await self._poll(wait)
             delay = wait.delay(reply)
             if delay is None:
                 return cast(JobReply, reply)

@@ -15,7 +15,7 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("irippybox_cancel_sdk", ROOT / "python/irippybox.py")
+SPEC = importlib.util.spec_from_file_location("irippybox_cancel_sdk", ROOT / "python/irippybox/__init__.py")
 sdk = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sdk)
 

@@ -47,4 +47,4 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
             irippybox_linux_amd64.tar.gz irippybox_linux_arm64.tar.gz *.whl *.tgz SHA256SUMS \
-            --notes 'Run `irippybox sdk` for Python, TypeScript, Rust and Go clients. Linux bundles include the executable, Python SDK, both skills and guide. Python 3.11 or newer is required. A wheel and npm tarball are available separately. Download SHA256SUMS and run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. For private handoffs, preview the optional skill with `irippybox skill --collaboration`.'
+            --notes 'Run `irippybox sdk` for Python, TypeScript, Rust and Go clients. The wheel and Linux archives include the typed Python package. Imports are unchanged. If you copied the old irippybox.py file manually, use the new python/irippybox/ directory. Python 3.11 or newer is required. Download SHA256SUMS and run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. Preview the optional handoff skill with `irippybox skill --collaboration`.'

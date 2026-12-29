@@ -135,7 +135,8 @@ def package(binary, output, target, meta=None, *, rust_docs=None):
     binary_bytes = binary.read_bytes()
     files = [
         ("bin/irippybox", binary_bytes, 0o755),
-        ("python/irippybox.py", (ROOT / "python/irippybox.py").read_bytes(), 0o644),
+        ("python/irippybox/__init__.py", (ROOT / "python/irippybox/__init__.py").read_bytes(), 0o644),
+        ("python/irippybox/py.typed", (ROOT / "python/irippybox/py.typed").read_bytes(), 0o644),
         ("skills/irippybox/SKILL.md", (ROOT / "skills/irippybox/SKILL.md").read_bytes(), 0o644),
         ("skills/irippybox-mairc/SKILL.md", (ROOT / "skills/irippybox-mairc/SKILL.md").read_bytes(), 0o644),
         ("README.md", (ROOT / "README.md").read_bytes(), 0o644),

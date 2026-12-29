@@ -16,7 +16,8 @@ import unittest
 from unittest.mock import patch
 
 
-SDK_PATH = Path(__file__).resolve().parents[1] / "python" / "irippybox.py"
+ROOT = Path(__file__).resolve().parents[1]
+SDK_PATH = ROOT / "python/irippybox/__init__.py"
 SPEC = importlib.util.spec_from_file_location("irippybox_sdk", SDK_PATH)
 sdk = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
@@ -24,7 +25,7 @@ SPEC.loader.exec_module(sdk)
 
 
 def live_binary() -> Path:
-    return Path(os.environ.get("IRIPPYBOX_BIN", SDK_PATH.parents[1] / "target/debug/irippybox")).resolve()
+    return Path(os.environ.get("IRIPPYBOX_BIN", ROOT / "target/debug/irippybox")).resolve()
 
 
 def live_env(cwd: Path) -> dict[str, str]:

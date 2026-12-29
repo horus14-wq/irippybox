@@ -9,13 +9,14 @@ Download the matching executable and wheel from the
 and put the executable on `PATH`, or set `IRIPPYBOX_BIN` to its absolute path.
 
 ```sh
-python3 -m pip install ./irippybox-0.9.0rc1-py3-none-any.whl
+python3 -m pip install ./irippybox-0.9.0rc2-py3-none-any.whl
 irippybox doctor
 ```
 
-The Linux bundle also includes the single module `python/irippybox.py`. To use
-it directly, add the bundle's `python/` directory to `PYTHONPATH`. Pass
-`binary=` to select an executable for one client.
+The wheel and the Linux bundle include type information for both synchronous
+and async clients. To use the bundled package directly, add the bundle's
+`python/` directory to `PYTHONPATH`. Pass `binary=` to select an executable
+for one client.
 
 ## Start a private session
 

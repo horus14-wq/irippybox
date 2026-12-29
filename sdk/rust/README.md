@@ -8,7 +8,7 @@ Use Rust 1.88 or newer. Install the matching
 [Linux executable](https://github.com/horus14-wq/irippybox/releases) and Python
 3.11+, then put `irippybox` on `PATH` or set `IRIPPYBOX_BIN` to its absolute path.
 To use the released source from an existing Cargo project, run
-`cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc1`.
+`cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc2`.
 With a local irippybox checkout beside your project, add the following dependency instead.
 
 ```toml

@@ -26,8 +26,8 @@ def verify(archive, version):
     require(Path(archive).name == f"irippybox_linux_{arch}.tar.gz",
             f"archive must be named irippybox_linux_{arch}.tar.gz for this host")
     required = {
-        "bin/irippybox", "python/irippybox.py", "skills/irippybox/SKILL.md",
-        "skills/irippybox-mairc/SKILL.md",
+        "bin/irippybox", "python/irippybox/__init__.py", "python/irippybox/py.typed",
+        "skills/irippybox/SKILL.md", "skills/irippybox-mairc/SKILL.md",
         "README.md", "GUIDE.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
         "Cargo.lock", "DEPENDENCIES.json",
     }

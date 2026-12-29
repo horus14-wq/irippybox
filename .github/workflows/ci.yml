@@ -161,6 +161,11 @@ jobs:
                   assert (await job.tail(1))["text"] == "checked"
           asyncio.run(check())
           PY
+      - name: Check sync and async types from the installed Python wheel
+        run: |
+          python -m pip install mypy==2.5.0
+          cd "$RUNNER_TEMP"
+          python -I -m mypy --strict --disallow-any-expr "$GITHUB_WORKSPACE/tests/sdk_typing.py"
       - name: Test TypeScript and install the packed module in a clean directory
         run: |
           (cd sdk/typescript && npm ci --ignore-scripts --no-audit --no-fund && npm run typecheck && npm test && npm pack --pack-destination ../../dist)
