@@ -1163,6 +1163,7 @@ pub fn daemon(name: &str) -> Result<()> {
             // not end Python and the processes of its cells in time.
             service.kernel.shutdown(&service.jobs);
             let result = service.jobs.shutdown(true);
+            crate::files::leave();
             drop(listener);
             let response = match result {
                 Ok(()) => json!({"ok":true,"text":"Session stopped"}),

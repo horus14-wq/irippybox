@@ -454,6 +454,24 @@ fn path(file: &File) -> io::Result<PathBuf> {
     }
 }
 
+/// Name the working directory in one way. Windows also accepts short names and
+/// any case, and each of them would lead to a session of its own.
+pub fn settle() {
+    if let Ok(path) = Path::new(".").canonicalize()
+        && let Some(path) = path.to_str().and_then(|path| path.strip_prefix(r"\\?\"))
+        // Some programs refuse to work in a network folder without a drive.
+        && !path.starts_with("UNC")
+    {
+        let _ = std::env::set_current_dir(path);
+    }
+}
+
+/// Leave the working directory, which nobody can remove as long as a process
+/// works in it.
+pub fn leave() {
+    let _ = std::env::set_current_dir(std::env::temp_dir());
+}
+
 /// The bytes that stand for a path in the archive.
 pub fn bytes(path: &OsStr) -> &[u8] {
     path.as_encoded_bytes()

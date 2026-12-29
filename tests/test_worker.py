@@ -85,7 +85,7 @@ class WorkerTests(unittest.TestCase):
     def send(self, message):
         self.send_frame(message)
         if "op" in message:
-            self.respond_to_rpc({"op": "cell_ready", "can_wake": True}, proceed=True)
+            self.respond_to_rpc({"op": "cell_ready", "can_wake": not WINDOWS}, proceed=True)
 
     def receive(self):
         frame = self.reader.readline()
@@ -281,7 +281,7 @@ class WorkerTests(unittest.TestCase):
             self.process.stdin.write(b"x")
             self.process.stdin.flush()
             if marker == b"reading frame":
-                self.respond_to_rpc({"op": "cell_ready", "can_wake": True}, proceed=True)
+                self.respond_to_rpc({"op": "cell_ready", "can_wake": not WINDOWS}, proceed=True)
         self.assertEqual(self.receive()["text"], "'framing_probe'")
         self.assert_text("6 * 7", "42")
 

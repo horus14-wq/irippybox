@@ -628,5 +628,6 @@ fn display(value: Value, as_json: bool) -> Result<ExitCode> {
 }
 
 fn main() -> Result<ExitCode> {
+    files::settle();
     run()
 }

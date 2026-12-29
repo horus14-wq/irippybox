@@ -229,10 +229,11 @@ pub fn restore_signals() {
     unsafe { SetConsoleCtrlHandler(None, 0) };
 }
 
-/// The job objects of the children, by the ID of the child.
-static GROUPS: LazyLock<Mutex<HashMap<Pid, OwnedHandle>>> = LazyLock::new(Mutex::default);
+/// The job objects of the children and their names, by the ID of the child.
+static GROUPS: LazyLock<Mutex<HashMap<Pid, (OwnedHandle, String)>>> = LazyLock::new(Mutex::default);
 
-/// Tells a child the name of its job object.
+/// Tells a child the name of its job object. The worker puts MCP servers into
+/// others inside that one, and tells them all names with semicolons between.
 const GROUP: &str = "IRIPPYBOX_GROUP";
 
 /// Own a job object that was created or opened.
@@ -242,6 +243,12 @@ fn job(handle: HANDLE) -> io::Result<OwnedHandle> {
     }
     // SAFETY: the callers pass a new handle that nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn named(name: &str) -> io::Result<OwnedHandle> {
+    let access = JOB_OBJECT_QUERY | JOB_OBJECT_SET_ATTRIBUTES;
+    // SAFETY: the name ends with zero.
+    job(unsafe { OpenJobObjectW(access, 0, wide(OsStr::new(name)).as_ptr()) })
 }
 
 /// Switch some limits on or off and leave the others.
@@ -278,9 +285,9 @@ pub fn start(mut command: Command) -> io::Result<Child> {
     // SAFETY: the name ends with zero and the access is the default one.
     let group = job(unsafe { CreateJobObjectW(null(), wide(OsStr::new(&name)).as_ptr()) })?;
     limit(&group, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, true)?;
-    command.env(GROUP, name);
+    command.env(GROUP, &name);
     let mut groups = GROUPS.lock().unwrap();
-    groups.retain(|_, group| !members(group).is_empty());
+    groups.retain(|_, (group, _)| !members(group).is_empty());
     // It must not start others before it belongs to the job object.
     let mut child = command
         .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
@@ -296,16 +303,8 @@ pub fn start(mut command: Command) -> io::Result<Child> {
         let _ = child.wait();
         return Err(error);
     }
-    groups.insert(child.id() as Pid, group);
+    groups.insert(child.id() as Pid, (group, name));
     Ok(child)
-}
-
-/// The job object of the session that this process runs in, if any.
-fn enclosing() -> Option<OwnedHandle> {
-    let name = wide(&std::env::var_os(GROUP)?);
-    let access = JOB_OBJECT_QUERY | JOB_OBJECT_SET_ATTRIBUTES;
-    // SAFETY: the name ends with zero.
-    job(unsafe { OpenJobObjectW(access, 0, name.as_ptr()) }).ok()
 }
 
 /// Start a child that outlives this process, the session it runs in and also
@@ -318,9 +317,10 @@ pub fn start_detached(mut command: Command) -> io::Result<Child> {
     }
     command.env_remove(GROUP);
     command.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
-    let group = enclosing();
+    let names = std::env::var(GROUP).unwrap_or_default();
+    let groups: Vec<_> = names.split(';').flat_map(named).collect();
     let allow = |on| {
-        if let Some(group) = &group {
+        for group in &groups {
             let _ = limit(group, JOB_OBJECT_LIMIT_BREAKAWAY_OK, on);
         }
     };
@@ -371,13 +371,18 @@ fn members(group: &OwnedHandle) -> Vec<Pid> {
     }
 }
 
-/// The processes of a group that still run.
+/// The processes of a group that still run, without MCP servers of the worker.
 pub fn in_group(group: Pid) -> Vec<Process> {
     let groups = GROUPS.lock().unwrap();
-    let members = groups.get(&group).map(members).unwrap_or_default();
+    let Some((group, name)) = groups.get(&group) else {
+        return Vec::new();
+    };
+    let all = members(group);
+    let servers =
+        named(&format!("{name}-servers")).map_or_else(|_| Vec::new(), |job| members(&job));
     drop(groups);
-    members
-        .into_iter()
+    all.into_iter()
+        .filter(|pid| !servers.contains(pid))
         // Windows adds this one to programs without a window, and ends it.
         .filter(|pid| program_name(*pid) != "conhost")
         .filter_map(look_up)
@@ -386,7 +391,7 @@ pub fn in_group(group: Pid) -> Vec<Process> {
 
 /// Kill all processes of a group.
 pub fn kill_group(group: Pid) -> io::Result<()> {
-    if let Some(group) = GROUPS.lock().unwrap().get(&group) {
+    if let Some((group, _)) = GROUPS.lock().unwrap().get(&group) {
         // SAFETY: the handle is live.
         if unsafe { TerminateJobObject(group.as_raw_handle(), KILLED) } == 0 {
             return Err(io::Error::last_os_error());
@@ -402,7 +407,7 @@ pub fn kill_session(session: Pid) {
 
 /// Let what is left of a group outlive this process.
 pub fn let_go(group: Pid) {
-    if let Some(group) = GROUPS.lock().unwrap().get(&group) {
+    if let Some((group, _)) = GROUPS.lock().unwrap().get(&group) {
         let _ = limit(group, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, false);
     }
 }

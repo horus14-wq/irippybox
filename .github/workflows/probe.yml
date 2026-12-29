@@ -52,7 +52,9 @@ jobs:
       - name: Test the program
         if: ${{ !cancelled() }}
         timeout-minutes: 10
-        run: |
+        env:
+          TESTS: e2e worker cancel events interactive tasks protocol tools
+        run: &tests |
           for name in $TESTS; do
             (python -B -m unittest discover -s tests -p "test_$name.py" -v > "$name.log" 2>&1; echo "exit $?" >> "$name.log") &
           done
@@ -64,8 +66,12 @@ jobs:
             tail -n 1 "$name.log" | grep -qx 'exit 0' || failed=1
           done
           exit $failed
+      - name: Test the rest
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
         env:
-          TESTS: e2e worker cancel events interactive tasks protocol
+          TESTS: benchmark package profile provision receipts retention route sdk setup workflows workspace
+        run: *tests
 
   mac:
     runs-on: macos-15-intel

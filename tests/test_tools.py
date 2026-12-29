@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 
+WINDOWS = sys.platform == "win32"
 STUB = r'''
 import json, os, socket, subprocess, sys
 gate_method = os.environ.get("IRIPPYBOX_TEST_GATE_METHOD")
@@ -57,8 +58,7 @@ for line in sys.stdin:
     gated = method == gate_method
     if gated:
         gate_method = None
-        with socket.socket(socket.AF_UNIX) as gate:
-            gate.connect(os.environ["IRIPPYBOX_TEST_GATE_SOCKET"])
+        with socket.create_connection(("127.0.0.1", os.environ["IRIPPYBOX_TEST_GATE_PORT"])) as gate:
             gate.sendall(b"S")
             if gate.recv(1) != b"R":
                 raise RuntimeError("test gate closed")
@@ -145,9 +145,8 @@ for line in sys.stdin:
             # Keep stderr open in a descendant while the failed helper exits.
             subprocess.Popen(
                 [sys.executable, "-c",
-                 "import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(5); "
-                 "s.connect(sys.argv[1]); s.sendall(b'S'); "
-                 "assert s.recv(1)==b'R'; s.sendall(b'D')",
+                 "import socket,sys; s=socket.create_connection(('127.0.0.1', sys.argv[1]), 5); "
+                 "s.sendall(b'S'); assert s.recv(1)==b'R'; s.sendall(b'D')",
                  os.environ["TEST_MCP_STDERR_GATE"]],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
             )
@@ -422,22 +421,21 @@ class MCPTests(unittest.TestCase):
 
     def test_stderr_tail_is_bounded_and_does_not_wait_for_descendants(self):
         with self.configured(TEST_MCP_MODE="modern") as (helpers, config, _):
-            gate = config.with_name("stderr.sock")
-            settings = json.loads(config.read_text())
-            settings["mcpServers"]["stub"]["env"]["TEST_MCP_STDERR_GATE"] = str(gate)
-            config.write_text(json.dumps(settings))
-            with socket.socket(socket.AF_UNIX) as listener:
-                listener.bind(str(gate))
-                listener.listen()
+            with socket.create_server(("127.0.0.1", 0)) as listener:
                 listener.settimeout(5)
+                settings = json.loads(config.read_text())
+                settings["mcpServers"]["stub"]["env"]["TEST_MCP_STDERR_GATE"] = str(listener.getsockname()[1])
+                config.write_text(json.dumps(settings))
                 with self.assertRaisesRegex(RuntimeError, "closed stdout") as failed:
                     asyncio.run(helpers.mcp.call("stub.diagnostic"))
-                peer, _ = listener.accept()
-                with peer:
-                    peer.settimeout(5)
-                    self.assertEqual(peer.recv(1), b"S")
-                    peer.sendall(b"R")
-                    self.assertEqual(peer.recv(1), b"D")
+                # On Windows no program can leave the job object of its server.
+                if not WINDOWS:
+                    peer, _ = listener.accept()
+                    with peer:
+                        peer.settimeout(5)
+                        self.assertEqual(peer.recv(1), b"S")
+                        peer.sendall(b"R")
+                        self.assertEqual(peer.recv(1), b"D")
             diagnostic = "\n".join(failed.exception.__notes__)
             self.assertIn("final diagnostic", diagnostic)
             self.assertNotIn("discard-this-marker", diagnostic)
@@ -471,16 +469,13 @@ class MCPTests(unittest.TestCase):
     def test_cancelling_tool_during_handshake_prevents_dispatch(self):
         for method, mode in (("server/discover", "modern"), ("initialize", "legacy"), ("tools/call", "modern")):
             with self.subTest(method=method), self.configured(TEST_MCP_MODE=mode) as (helpers, config, journal):
-                path = config.with_name("gate.sock")
-                settings = json.loads(config.read_text())
-                settings["mcpServers"]["stub"]["env"].update(
-                    IRIPPYBOX_TEST_GATE_METHOD=method, IRIPPYBOX_TEST_GATE_SOCKET=str(path)
-                )
-                config.write_text(json.dumps(settings))
-                with socket.socket(socket.AF_UNIX) as listener:
-                    listener.bind(str(path))
-                    listener.listen()
+                with socket.create_server(("127.0.0.1", 0)) as listener:
                     listener.setblocking(False)
+                    settings = json.loads(config.read_text())
+                    settings["mcpServers"]["stub"]["env"].update(
+                        IRIPPYBOX_TEST_GATE_METHOD=method, IRIPPYBOX_TEST_GATE_PORT=str(listener.getsockname()[1])
+                    )
+                    config.write_text(json.dumps(settings))
 
                     async def run():
                         loop = asyncio.get_running_loop()
@@ -513,23 +508,19 @@ class MCPTests(unittest.TestCase):
 
     def test_interrupted_discovery_keeps_the_process_and_its_frames(self):
         for method in ("initialize", "tools/list"):
-            with self.subTest(method=method), tempfile.TemporaryDirectory() as temp:
-                path = Path(temp) / "gate.sock"
+            with (self.subTest(method=method), tempfile.TemporaryDirectory() as temp,
+                  socket.create_server(("127.0.0.1", 0)) as listener):
+                listener.settimeout(5)
                 config = Path(temp) / "servers.json"
                 config.write_text(json.dumps({"mcpServers": {"stub": {
                     "command": sys.executable,
                     "args": ["-u", "-c", STUB],
                     "env": {
                         "IRIPPYBOX_TEST_GATE_METHOD": method,
-                        "IRIPPYBOX_TEST_GATE_SOCKET": str(path),
+                        "IRIPPYBOX_TEST_GATE_PORT": str(listener.getsockname()[1]),
                     },
                 }}}))
-                with socket.socket(socket.AF_UNIX) as listener, patch.dict(
-                    os.environ, {"IRIPPYBOX_MCP_CONFIG": str(config)}
-                ):
-                    listener.bind(str(path))
-                    listener.listen()
-                    listener.settimeout(5)
+                with patch.dict(os.environ, {"IRIPPYBOX_MCP_CONFIG": str(config)}):
                     helpers = module()
                     helpers._TIMEOUT = 5
                     self.addCleanup(helpers.mcp.close)
@@ -542,7 +533,10 @@ class MCPTests(unittest.TestCase):
                         with peer:
                             peer.settimeout(5)
                             self.assertEqual(peer.recv(1), b"S")
-                            os.kill(os.getpid(), signal.SIGINT)
+                            if WINDOWS:
+                                signal.raise_signal(signal.SIGINT)
+                            else:
+                                os.kill(os.getpid(), signal.SIGINT)
                             if not release.wait(5):
                                 raise TimeoutError("interrupted call did not return")
                             peer.sendall(b"R")

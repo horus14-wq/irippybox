@@ -2320,8 +2320,14 @@ mod tests {
         };
         assert!(text.contains(shown.to_str().unwrap()), "{text}");
         assert_eq!(directory, ".");
+        // Variables are text on Windows.
+        let odd = if cfg!(windows) {
+            "\u{fffd}".as_bytes()
+        } else {
+            b"\xff"
+        };
         let (text, directory) = run(json!({"op":"run","command":show,"cwd":here.join("src"),
-            "env":[["EDITOR","ed"],["HOME",null],["PAGER",{"base64":STANDARD.encode(b"\xff")}]]}));
+            "env":[["EDITOR","ed"],["HOME",null],["PAGER",{"base64":STANDARD.encode(odd)}]]}));
         let text = text.as_str().unwrap().to_owned();
         assert!(
             text.starts_with("true ed true \u{fffd} cat 0 noninteractive\n"),

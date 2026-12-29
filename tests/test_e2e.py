@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import functools
 import hashlib
 import json
 import os
@@ -549,15 +550,28 @@ class SessionCase(unittest.TestCase):
             time.sleep(0.02)
 
 
+@functools.cache
+def lister():
+    """A PowerShell that lists the sleeps for each line it gets. It takes long to start."""
+    script = ("while ($null -ne [Console]::In.ReadLine()) { Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" "
+              "| ForEach-Object { \"$($_.ProcessId) sleep $($_.CommandLine)\" }; '' }")
+    process = subprocess.Popen(["powershell", "-NoProfile", "-Command", script], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True)
+    # This closes its input, which ends it.
+    unittest.addModuleCleanup(process.__exit__, None, None, None)
+    return process
+
+
 def running(marker):
     """The processes whose command line has this marker, without their shells."""
     if WINDOWS:
-        command = ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" "
-                   "| ForEach-Object { \"$($_.ProcessId) sleep $($_.CommandLine)\" }"]
+        lister().stdin.write("\n")
+        lister().stdin.flush()
+        listing = list(iter(lister().stdout.readline, "\n"))
     else:
-        command = ["ps", "-axww", "-o", "pid=,args="]
-    listing = subprocess.run(command, capture_output=True, text=True, check=True)
-    rows = [line.split() for line in listing.stdout.splitlines()]
+        listing = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True,
+                                 check=True).stdout.splitlines()
+    rows = [line.split() for line in listing]
     return [int(pid) for pid, *argv in rows if argv[:1] == ["sleep"] and marker in argv]
 
 

@@ -175,6 +175,12 @@ fn component(parent: &File, name: &str, directory: bool, access: i32) -> io::Res
     }
 }
 
+/// The working directory already has only one name.
+pub fn settle() {}
+
+/// A folder can be removed while a process works in it.
+pub fn leave() {}
+
 /// The bytes that stand for a path in the archive.
 pub fn bytes(path: &OsStr) -> &[u8] {
     path.as_bytes()
