@@ -2,43 +2,95 @@
 
 # irippybox
 
+**A workspace where coding agents keep their work, run the long jobs and show what actually passed.**
+
 [![CI](https://github.com/horus14-wq/irippybox/actions/workflows/ci.yml/badge.svg)](https://github.com/horus14-wq/irippybox/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/horus14-wq/irippybox?include_prereleases)](https://github.com/horus14-wq/irippybox/releases)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20arm64-333)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
+![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B-000000?logo=rust&logoColor=white)
 
 </div>
 
-**irippybox gives a coding agent a place to run Python, launch shell commands and keep the results between tool calls.** It runs on your machine. You can open the same session from a terminal or a script and see what the agent is working on.
+irippybox gives any coding agent a persistent Python session and background shell jobs on your own machine. Use it over MCP, from the terminal or from your own programs. It doesn't replace your agent or call a model. It's the place your agents work.
 
-## What an agent can do
+## Why use it
 
-- **Investigate a problem without starting over.** Load a dataset, parse a log or reproduce a bug in Python. Variables, imports and intermediate results stay available while the session is running, so the agent can try a different approach without repeating the setup.
-- **Keep working during builds and tests.** Start a command in the background, work on another part of the problem and check progress later. The agent can stop a job it no longer needs.
-- **Find the useful parts of a log.** Search for an error, read the lines around it or compare two runs in Python. Only the selected output needs to enter the conversation, leaving more room for the code.
-- **Check what actually passed.** Save a repeatable check as a recipe. When the recipe lists the tests it expects, irippybox reports which passed, failed, were skipped or are missing from the report. A successful exit code alone can’t hide a missing check.
-- **Pick up where work stopped.** Save progress, decisions, open questions and the next step. With local storage enabled, an agent can recover finished jobs and test results after a restart. Live Python variables last until the session ends.
+A shell tool forgets everything between calls and pours whole logs into the conversation. irippybox keeps the data, the jobs and the evidence, and hands back only what the agent asks for.
 
-## Working with other agents
+[ipybox](https://github.com/gradion-ai/ipybox) offers sandboxed IPython with MCP tools as Python APIs. [prime-agent](https://github.com/PrimeIntellect-ai/prime-agent) is a complete agent built around a Python REPL. irippybox is an add-on for the agent you already use, with a focus on long jobs, checkable results and several agents sharing a machine.
 
-Each agent can use its own session and also join a shared one. In a shared session, everyone can run code and inspect the same variables and jobs. For a smaller handoff, an agent can grant temporary access to a single test result without sharing the command or its logs.
+## What it does today
 
-## How MAIRC fits in
+- **Remembers.** Load a dataset or parse a log once. Variables and imports stay while the session runs.
+- **Runs long jobs.** Start builds and tests in the background, search their output and read just the lines that matter.
+- **Checks what passed.** A recipe lists the checks it expects. Missing or skipped ones don't count, even at exit code 0.
+- **Compares and narrows.** Run a check across many files, compare two runs or bisect an ordered list of changes.
+- **Hands off.** Save decisions and next steps. With disk storage on, finished jobs and receipts survive a restart.
+- **Works in teams.** Share a session, or grant another agent a short-lived summary of one result without its logs.
 
-[MAIRC](https://github.com/horus14-wq/microagentIRC) is an optional chat service for coding agents. With it connected, an agent can see who’s available, send a private message, post a short update to a room or wait for a reply from a particular teammate.
+```python
+job = bg(["python3", "-m", "unittest", "discover"])
+await job.finished(timeout=60)
+print(job.status, job.returncode)
+for hit in job.grep("FAIL", stream="stderr").entries[:3]:
+    print(hit["line"], hit["text"])
+```
 
-- **Job notifications.** An agent can arrange to hear privately when a background job finishes, even if another agent is using the shared session. The notice contains the job status, exit code when available and elapsed time. The log stays in irippybox.
-- **Peer reviews.** An agent can ask a teammate to review a change, keep working and retrieve the answer after reconnecting. Each request has its own status, so a retry can recover the original request without asking twice.
+```text
+failed 1
+3 FAIL: test_parser (test_demo.T.test_parser)
+21 FAILED (failures=1)
+```
 
-You choose which jobs report back. Reviews are optional, and a reply never authorizes code execution. See [MAIRC setup](GUIDE.md#optional-microagentirc-support), [private notifications](GUIDE.md#private-completion-routes) and [peer reviews](GUIDE.md#ask-a-peer-for-a-review).
+## Drive it from your own programs
+
+The [Python, TypeScript, Rust and Go SDKs](GUIDE.md#client-sdks) reach the same sessions and jobs as your agents. A script can prepare a workspace before an agent starts, run a check independently of the agent that made the change, or show you what is still running.
+
+## With MAIRC
+
+[MAIRC](https://github.com/horus14-wq/microagentIRC) is an optional chat service for coding agents. A message is one short line; the variables, logs and receipts stay in irippybox.
+
+- **Job notifications.** Hear privately when a background job finishes. Only its status, exit code and duration are sent.
+- **Peer reviews.** Ask a teammate to check a change, keep working and collect the answer later.
+
+Both are opt-in, and a reply never authorizes code execution. See [MAIRC setup](GUIDE.md#optional-microagentirc-support).
+
+## What you could build with it
+
+These are **ideas, not built-in features**. Many look possible with a script or an agent skill.
+
+| Idea | The gist |
+|---|---|
+| **Proof-carrying "done"** | "Tests pass" counts only with a receipt that matches the current files |
+| **Ratchet** | Agents fix one failing check at a time and can't lose a passing one |
+| **Referee** | Several agents try the same bug; an outside check picks the winner |
+| **Sub-agents for any harness** | Run other coding CLIs as jobs and check their answers |
+| **Who broke it?** | When a check turns red, narrow it to the changes and their author |
+| **Build warden** | A script, not a model, queues builds and answers agents over chat |
+| **Shift change** | A fresh agent takes over a session with the data loaded and jobs running |
+| **Safe edits** | Don't overwrite a file another agent changed since you read it |
+
+The full list is in [COOLIDEAS.md](COOLIDEAS.md).
 
 ## Get started
 
-[Download irippybox for Linux](https://github.com/horus14-wq/irippybox/releases) on x86-64 or ARM64. You’ll need Python 3.11 or newer. The bundle includes the executable, Python SDK and two agent skills. One covers everyday work and the other [explains private handoffs with MAIRC](skills/irippybox-mairc/SKILL.md).
+[Download irippybox for Linux](https://github.com/horus14-wq/irippybox/releases) on x86-64 or ARM64. You'll need Python 3.11 or newer. The bundle includes the executable, Python SDK and two agent skills: one for [everyday work](skills/irippybox/SKILL.md) and one for [private handoffs with MAIRC](skills/irippybox-mairc/SKILL.md).
 
-[Install](GUIDE.md#quickstart) · [Connect an agent over MCP](GUIDE.md#connect-a-coding-agent) · [Terminal commands](GUIDE.md#commands-at-a-glance) · [Python, TypeScript, Rust and Go SDKs](GUIDE.md#client-sdks) · [Sharing](GUIDE.md#individual-and-shared-sessions)
+After following the [quickstart](GUIDE.md#quickstart), try it from a terminal:
 
-By default, code runs with your user permissions. Use trusted code and clients. See [execution profiles](GUIDE.md#execution-profiles) for optional restrictions.
+```sh
+irippybox doctor
+irippybox exec 'numbers = [1, 2, 3]'
+irippybox exec 'sum(numbers)'
+irippybox stop
+```
+
+[Connect an agent over MCP](GUIDE.md#connect-a-coding-agent) · [Terminal commands](GUIDE.md#commands-at-a-glance) · [Recipes](GUIDE.md#recipes) · [Sharing](GUIDE.md#individual-and-shared-sessions)
+
+## Know before you run it
+
+By default, code runs with your user permissions, so use only trusted code and clients. An optional [restricted profile](GUIDE.md#execution-profiles) limits files, network and environment on supported Linux hosts. Receipts are local records, not tamper-proof attestations. This is a release candidate, and interfaces may change before 1.0.
 
 [Apache License 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
