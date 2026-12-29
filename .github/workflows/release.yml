@@ -47,13 +47,15 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
             irippybox_*.tar.gz *.whl *.tgz SHA256SUMS \
-            --notes 'Each agent now gets its own session by default and can join or switch to shared ones. This release also fixes 40 reported bugs:
+            --notes 'irippybox now also runs on macOS, on Apple silicon (`darwin_arm64`) and Intel (`darwin_amd64`). The macOS version has only been tested on the macOS 15 machines of GitHub, so please report what does not work.
 
-          - Logging and other saved output streams keep working in later cells. Replies include what subprocesses and threads print.
-          - An interrupt also ends the programs a cell started. `stop` ends everything before it answers.
-          - Shell jobs use the directory and environment of the cell and never wait for an editor.
-          - A reply says when variables are gone, and why Python ended.
-          - `irippybox sessions --all` lists sessions in every folder. `stop --folder` ends those of moved or deleted folders.
-          - The time limit for calls to other MCP servers can be changed. Reaching it no longer ends the server.
+          Differences on macOS:
 
-          After updating, reconnect or restart your MCP clients. Running sessions keep the old build until they stop. Python 3.11 or newer is required. Download SHA256SUMS and run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. Run `irippybox sdk` for the Python, TypeScript, Rust and Go clients. Report security problems privately as described in SECURITY.md.'
+          - The restricted profile and the memory limit are not available. irippybox refuses to start with them.
+          - The program is not signed by Apple. macOS can block a copy downloaded with a browser. The guide shows how to allow it. A download with `curl` is not affected.
+          - The `python3` that comes with the Apple developer tools is too old. Install a newer Python, or use `irippybox install --provision`.
+          - After an update, a server that is already running starts new sessions with the new version.
+
+          On every system, irippybox now names the Python version it found when that is too old.
+
+          After updating, reconnect or restart your MCP clients. Running sessions keep the old build until they stop. Python 3.11 or newer is required. Download SHA256SUMS and check the archive before extracting it, as shown in the guide. Run `irippybox sdk` for the Python, TypeScript, Rust and Go clients. Report security problems privately as described in SECURITY.md.'
