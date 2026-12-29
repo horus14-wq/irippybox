@@ -25,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_CREATE, SHGetKnownFolderPath};
 
 /// What makes a file or folder private, for messages.
 pub const PRIVATE_FILE: &str = "no access for others";
@@ -107,12 +107,18 @@ pub fn user() -> u32 {
 }
 
 /// Agents can change the variables of their commands, which must still find a
-/// session. So this asks Windows.
+/// session. So this asks Windows, for which only `USERPROFILE` matters. Under
+/// another one the folder can be missing, and Windows then creates it.
 pub fn data_folder() -> io::Result<PathBuf> {
     let mut path = null_mut();
     // SAFETY: the result is a text that this has to release in every case.
     unsafe {
-        let status = SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &raw mut path);
+        let status = SHGetKnownFolderPath(
+            &FOLDERID_LocalAppData,
+            KF_FLAG_CREATE as u32,
+            null_mut(),
+            &raw mut path,
+        );
         let folder = (status == 0).then(|| PathBuf::from(from_wide(path)));
         CoTaskMemFree(path.cast());
         Ok(folder

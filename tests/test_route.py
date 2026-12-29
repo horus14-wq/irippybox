@@ -112,8 +112,10 @@ class RouteTests(unittest.TestCase):
         self.fail(f"notice of job {job_id} stayed {notice} instead of {state}")
 
     def stored(self) -> str:
+        # The lock file is empty, and on Windows only its holder can read it.
         return "".join(
-            path.read_text(errors="replace") for path in self.state_dir.rglob("*") if path.is_file()
+            path.read_text(errors="replace")
+            for path in self.state_dir.rglob("*") if path.is_file() and path.name != "lock"
         )
 
     def test_route_is_refused_when_delivery_is_not_configured(self) -> None:

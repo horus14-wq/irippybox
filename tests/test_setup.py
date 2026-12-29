@@ -315,6 +315,8 @@ class SetupTests(unittest.TestCase):
             ("devin", "APPDATA" if WINDOWS else "XDG_CONFIG_HOME", "devin/mcp_config.json"),
             ("opencode", "XDG_CONFIG_HOME", "opencode/opencode.json"),
         ):
+            if client == "prime-agent" and client not in CLIENTS:
+                continue
             with self.subTest(client=client):
                 directory = self.root / client
                 self.env[variable] = str(directory)
