@@ -13,7 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 const WORKER: &str = concat!(
@@ -428,15 +428,15 @@ impl Kernel {
                     worker.take();
                     return;
                 }
-                Err(std::sync::TryLockError::Poisoned(error)) => {
+                Err(TryLockError::Poisoned(error)) => {
                     error.into_inner().take();
                     return;
                 }
                 // The thread of the ended cell still has the worker.
-                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < end => {
+                Err(TryLockError::WouldBlock) if Instant::now() < end => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(std::sync::TryLockError::WouldBlock) => return,
+                Err(TryLockError::WouldBlock) => return,
             }
         }
     }
@@ -454,6 +454,32 @@ impl Kernel {
         Ok(true)
     }
 
+    /// The worker, unless a cell runs. After the end of a cell its thread keeps
+    /// the worker for a moment, longer if it has to remove a killed Python.
+    /// `sessions` already shows no cell then, so wait instead of refusing.
+    fn vacant(&self) -> Result<MutexGuard<'_, Option<Worker>>> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.worker.try_lock() {
+                Ok(slot) => return Ok(slot),
+                Err(TryLockError::WouldBlock) if Instant::now() < end => {}
+                Err(_) => break,
+            }
+            if self.running().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let owner = self.running().flatten();
+        Err(crate::session::refuse(
+            "busy",
+            format!(
+                "Python in this session is busy with a cell from {}. Wait for it, interrupt it or choose another session",
+                owner.as_deref().unwrap_or("another client")
+            ),
+        ))
+    }
+
     pub fn request(
         &self,
         req: &Value,
@@ -461,16 +487,7 @@ impl Kernel {
         client: &UnixStream,
         workspace: &Workspace,
     ) -> Result<Value> {
-        let mut slot = self.worker.try_lock().map_err(|_| {
-            let owner = self.running().flatten();
-            crate::session::refuse(
-                "busy",
-                format!(
-                    "Python in this session is busy with a cell from {}. Wait for it, interrupt it or choose another session",
-                    owner.as_deref().unwrap_or("another client")
-                ),
-            )
-        })?;
+        let mut slot = self.vacant()?;
         ensure!(!disconnected(client)?, "client disconnected");
         ensure!(!self.closed.load(Ordering::Acquire), "session is stopping");
         if req["op"] == "reset" {

@@ -9,7 +9,7 @@ Download the matching executable and wheel from the
 and put the executable on `PATH`, or set `IRIPPYBOX_BIN` to its absolute path.
 
 ```sh
-python3 -m pip install ./irippybox-0.9.0rc2-py3-none-any.whl
+python3 -m pip install ./irippybox-0.9.0rc3-py3-none-any.whl
 irippybox doctor
 ```
 

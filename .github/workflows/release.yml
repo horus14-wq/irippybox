@@ -47,4 +47,13 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
             irippybox_linux_amd64.tar.gz irippybox_linux_arm64.tar.gz *.whl *.tgz SHA256SUMS \
-            --notes 'Run `irippybox sdk` for Python, TypeScript, Rust and Go clients. The wheel and Linux archives include the typed Python package. Imports are unchanged. If you copied the old irippybox.py file manually, use the new python/irippybox/ directory. Python 3.11 or newer is required. Download SHA256SUMS and run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. Preview the optional handoff skill with `irippybox skill --collaboration`.'
+            --notes 'Each agent now gets its own session by default and can join or switch to shared ones. This release also fixes 40 reported bugs:
+
+          - Logging and other saved output streams keep working in later cells. Replies include what subprocesses and threads print.
+          - An interrupt also ends the programs a cell started. `stop` ends everything before it answers.
+          - Shell jobs use the directory and environment of the cell and never wait for an editor.
+          - A reply says when variables are gone, and why Python ended.
+          - `irippybox sessions --all` lists sessions in every folder. `stop --folder` ends those of moved or deleted folders.
+          - The time limit for calls to other MCP servers can be changed. Reaching it no longer ends the server.
+
+          After updating, reconnect or restart your MCP clients. Running sessions keep the old build until they stop. Python 3.11 or newer is required. Download SHA256SUMS and run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. Run `irippybox sdk` for the Python, TypeScript, Rust and Go clients. Report security problems privately as described in SECURITY.md.'

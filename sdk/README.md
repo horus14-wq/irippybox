@@ -5,7 +5,7 @@ inspect the result later. A coding agent that already uses the MCP server can wo
 with its tools. It doesn't need a client library.
 
 All four clients start the local `irippybox` CLI with structured arguments and read JSON.
-They need the [Linux executable](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc2)
+They need the [Linux executable](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc3)
 and Python 3.11 or newer. Put the executable on `PATH` or set `IRIPPYBOX_BIN` to its absolute
 path. Run `irippybox doctor` to check the interpreter. Set `IRIPPYBOX_PYTHON` to choose another.
 
@@ -13,10 +13,10 @@ path. Run `irippybox doctor` to check the interpreter. Set `IRIPPYBOX_PYTHON` to
 
 | Client | Good for | Install from the matching release |
 |---|---|---|
-| [Python 3.11+](python/README.md) | Scripts and asyncio agents | Use the bundled package or `python3 -m pip install ./irippybox-0.9.0rc2-py3-none-any.whl` |
-| [TypeScript and JavaScript](typescript/README.md) | Node.js 22.18+ tools and editor extensions | `npm install ./irippybox-0.9.0-rc.2.tgz` |
-| [Rust 1.88+](rust/README.md) | Synchronous applications that need typed status and errors | `cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc2` |
-| [Go 1.22+](go/README.md) | Command-line tools with context cancellation | `go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc2` |
+| [Python 3.11+](python/README.md) | Scripts and asyncio agents | Use the bundled package or `python3 -m pip install ./irippybox-0.9.0rc3-py3-none-any.whl` |
+| [TypeScript and JavaScript](typescript/README.md) | Node.js 22.18+ tools and editor extensions | `npm install ./irippybox-0.9.0-rc.3.tgz` |
+| [Rust 1.88+](rust/README.md) | Synchronous applications that need typed status and errors | `cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc3` |
+| [Go 1.22+](go/README.md) | Command-line tools with context cancellation | `go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc3` |
 
 Download the wheel or npm tarball and `SHA256SUMS` from the release before running the local
 install command. Check the files with `sha256sum --check --ignore-missing SHA256SUMS` in that
@@ -62,7 +62,7 @@ Set `IRIPPYBOX_BIN` to the absolute path of a matching build. These checks run a
 local sessions. Use a fresh checkout for the npm install.
 
 ```sh
-test "$("$IRIPPYBOX_BIN" --version | cut -d' ' -f2)" = "0.9.0-rc2" || exit 1
+test "$("$IRIPPYBOX_BIN" --version | cut -d' ' -f2)" = "0.9.0-rc3" || exit 1
 PYTHONPATH=tests python3 -B -m unittest test_sdk
 (cd sdk/typescript && npm ci --ignore-scripts && npm run typecheck && npm test && npm run build)
 (cd sdk/rust && cargo test --locked)
@@ -71,6 +71,6 @@ PYTHONPATH=tests python3 -B -m unittest test_sdk
 
 For skill replay and an optional fresh-agent trial, see the [evaluation instructions](../GUIDE.md#test-the-agent-skills).
 
-For releases, tag the same commit with both `v0.9.0-rc2` and `sdk/go/v0.9.0-rc2`,
+For releases, tag the same commit with both `v0.9.0-rc3` and `sdk/go/v0.9.0-rc3`,
 substituting the new version on both tags. Push them together. The release workflow
 checks the nested Go module tag before publishing the archives.

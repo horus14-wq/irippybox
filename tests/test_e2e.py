@@ -529,6 +529,11 @@ class SessionCase(unittest.TestCase):
         self.addCleanup(agent.close)
         return agent
 
+    def idle(self):
+        """The only session answered and runs no cell. A busy computer can make it miss the answer."""
+        text = self.cli("sessions")["text"]
+        return "used by" in text and "running a cell" not in text
+
     def until(self, condition, message, seconds=8):
         deadline = time.monotonic() + seconds
         while not condition():
@@ -701,11 +706,26 @@ class LifetimeTests(SessionCase):
             subprocess.run([self.binary, "--session=forced", "exec", code], cwd=self.cwd, env=self.env,
                            capture_output=True, timeout=2)
         # An abandoned cell gets a second to end by itself.
-        self.until(lambda: "running" not in self.cli("sessions")["text"], "the cell still runs")
+        self.until(self.idle, "the cell still runs")
         after = subprocess.run([self.binary, "--session=forced", "exec", "'kept' in globals()"], cwd=self.cwd,
                                env=self.env, text=True, capture_output=True, timeout=20, check=True)
         self.assertEqual(after.stdout, "False\n")
         self.assertIn("variables", after.stderr)
+
+    def test_a_call_waits_while_an_ended_python_is_removed(self):
+        # The child keeps the output open, which makes the removal take longer.
+        code = ("import os, pathlib, time\nif os.fork() == 0: time.sleep(5)\n"
+                "pathlib.Path('started{}').touch(); time.sleep(0.1); os._exit(3)")
+        for turn in range(8):
+            cell = subprocess.Popen([self.binary, "--session=removed", "exec", code.format(turn)], cwd=self.cwd,
+                                    env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                self.until((self.cwd / f"started{turn}").exists, "the cell does not run")
+                self.until(self.idle, "the cell still runs")
+                self.assertEqual(self.cli("--session=removed", "exec", "6 * 7")["text"].strip(), "42")
+            finally:
+                cell.kill()
+                cell.wait()
 
     def test_an_agent_hears_that_its_session_is_a_new_one(self):
         agent = self.agent("chat-one")

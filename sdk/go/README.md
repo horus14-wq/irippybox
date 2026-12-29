@@ -9,10 +9,10 @@ Set `IRIPPYBOX_BIN` to its path or put it on `PATH`. To select a Python environm
 ## Install
 
 From your application's Go module, use the module version corresponding to the repository
-tag `sdk/go/v0.9.0-rc2`.
+tag `sdk/go/v0.9.0-rc3`.
 
 ```sh
-go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc2
+go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc3
 ```
 
 To try a local checkout before installing from a tag, use a local replacement in your application.
