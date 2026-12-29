@@ -216,22 +216,40 @@ pub(super) fn open(name: &str) -> Result<Restored> {
     let Some(root) = storage_root()? else {
         return Ok((None, BTreeMap::new(), 0, false, Routes::default()));
     };
-    let cwd = STANDARD.encode(std::env::current_dir()?.as_os_str().as_bytes());
-    let (archive, mut jobs, next, recovered, saved) = Archive::open_at(&root, name, cwd)?;
+    let (archive, mut jobs, next, recovered, saved) = Archive::open_at(&root, name, folder()?)?;
     let now = super::unix_millis();
     let (routes, rerouted) = super::route::restore(&mut jobs, saved, now)?;
     Ok((Some(archive), jobs, next, recovered || rerouted, routes))
 }
 
+/// Whether this session ever had an archive here. A problem with the storage
+/// counts as one, because the session then says what is wrong.
+pub(crate) fn has_archive(session: &str) -> bool {
+    let name = crate::profile::storage_name(session);
+    match storage_root() {
+        Ok(Some(root)) => folder().map_or(true, |cwd| bucket(&root, &name, &cwd).exists()),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+fn folder() -> Result<String> {
+    Ok(STANDARD.encode(std::env::current_dir()?.as_os_str().as_bytes()))
+}
+
+/// Stable FNV-1a bucket. The stored full identity is checked on restore.
+fn bucket(root: &Path, name: &str, cwd: &str) -> PathBuf {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in cwd.bytes().chain(std::iter::once(0)).chain(name.bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
+    root.join(format!("session-{hash:016x}"))
+}
+
 impl Archive {
     fn open_at(root: &Path, name: &str, cwd: String) -> Result<Loaded> {
         private_dir(root)?;
-        // Stable FNV-1a bucket; the stored full identity is checked on restore.
-        let mut hash = 0xcbf29ce484222325_u64;
-        for byte in cwd.bytes().chain(std::iter::once(0)).chain(name.bytes()) {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        }
-        let dir = root.join(format!("session-{hash:016x}"));
+        let dir = bucket(root, name, &cwd);
         private_dir(&dir)?;
         let lock = file_options()
             .read(true)

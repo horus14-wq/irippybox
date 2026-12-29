@@ -20,7 +20,7 @@ use crate::profile::Surroundings;
 mod archive;
 #[path = "route.rs"]
 mod route;
-pub(crate) use archive::storage_root;
+pub(crate) use archive::{has_archive, storage_root};
 pub(crate) use route::configured as delivery_binary;
 
 /// Keep one waiting client bounded even if it disconnects during a long build.

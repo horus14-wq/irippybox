@@ -117,6 +117,9 @@ class TaskTests(unittest.TestCase):
             for unknown in (bare, f"{self.session}/{bare}", f"../{bare}"):
                 self.assertIn("error", self.rpc("tasks/get", taskId=unknown))
                 self.assertIn("error", self.rpc("tasks/cancel", taskId=unknown))
+            sessions = subprocess.run([self.binary, "--json", "sessions"], env=self.env, cwd=self.cwd,
+                                      timeout=5, capture_output=True, check=True)
+            self.assertEqual(json.loads(sessions.stdout)["sessions"], [other], "a wrong ID started a session")
         finally:
             self.stop()
             self.session = other

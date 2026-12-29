@@ -1,6 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import importlib.util
 import json
 import os
@@ -407,9 +407,11 @@ class MCPTests(unittest.TestCase):
             self.assertTrue(child.read_bytes())
             helpers.mcp.close()
             deadline = time.monotonic() + 5
-            while child.exists() and child.read_bytes():
-                self.assertLess(time.monotonic(), deadline, "the child still runs")
-                time.sleep(0.02)
+            # The file can go at any moment. It is empty while the child waits to be reaped.
+            with suppress(FileNotFoundError, ProcessLookupError):
+                while child.read_bytes():
+                    self.assertLess(time.monotonic(), deadline, "the child still runs")
+                    time.sleep(0.02)
 
     def test_startup_failure_includes_helper_stderr(self):
         with self.configured(TEST_MCP_MODE="startup_failure") as (helpers, _, _):

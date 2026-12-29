@@ -876,10 +876,14 @@ pub fn call_cancellable(
         Ok(c) => c,
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
             let op = request["op"].as_str();
-            let archived_query = matches!(
-                op,
-                Some("jobs" | "result" | "task_get" | "task_cancel" | "task_release" | "resume")
-            ) && std::env::var_os("IRIPPYBOX_STATE_DIR").is_some();
+            let archived_query = match op {
+                Some("jobs" | "result" | "resume") => {
+                    std::env::var_os("IRIPPYBOX_STATE_DIR").is_some()
+                }
+                // A task ID can name any session. A wrong one must not start it.
+                Some("task_get" | "task_cancel" | "task_release") => crate::jobs::has_archive(name),
+                _ => false,
+            };
             if !(archived_query
                 || matches!(
                     op,
