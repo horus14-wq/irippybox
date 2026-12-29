@@ -12,6 +12,8 @@ import unittest
 import uuid
 from pathlib import Path
 
+from support import WINDOWS
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -130,19 +132,28 @@ class JobRetentionTests(unittest.TestCase):
         self.call(self.cwd_a, name, "stop")
         recovered = self.call(self.cwd_a, name, "result", str(job_id))
         self.assertEqual(recovered["status"], "interrupted")
-        self.assertEqual(recovered["returncode"], -signal.SIGKILL)
+        self.assertEqual(recovered["returncode"], 137 if WINDOWS else -signal.SIGKILL)
         self.assertEqual(
             self.call(self.cwd_a, name, "result", str(job_id), "--tail", "1")["text"], "started"
         )
         self.assertFalse(self.call(self.cwd_a, name, "cancel", str(job_id), check=False)["ok"])
 
     def test_untrusted_or_invalid_storage_does_not_fall_back_to_memory(self):
-        self.state_dir.chmod(0o755)
+        def share(shared: bool) -> None:
+            if WINDOWS:
+                # This is the group of all users.
+                change = ["/grant", "*S-1-1-0:(OI)(CI)R"] if shared else ["/remove", "*S-1-1-0"]
+                subprocess.run(["icacls", self.state_dir, *change], stdout=subprocess.DEVNULL, check=True)
+            else:
+                self.state_dir.chmod(0o755 if shared else 0o700)
+
+        share(True)
         self.assertFalse(self.call(self.cwd_a, "badroot", "doctor", check=False)["ok"])
         refused = self.call(self.cwd_a, "badroot", "exec", "print(1)", check=False)
         self.assertFalse(refused["ok"])
-        self.assertIn("0700", refused["text"])
-        self.state_dir.chmod(0o700)
+        self.assertIn("no access for others" if WINDOWS else "0700", refused["text"])
+        share(False)
+        self.assertTrue(self.call(self.cwd_a, "badroot", "doctor")["ok"])
         self.env["IRIPPYBOX_MAX_JOBS"] = "0"
         self.assertFalse(self.call(self.cwd_a, "badlimit", "doctor", check=False)["ok"])
         self.assertFalse(self.call(self.cwd_a, "badlimit", "jobs", check=False)["ok"])

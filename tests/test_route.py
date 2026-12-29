@@ -12,22 +12,25 @@ import time
 import unittest
 import uuid
 
+from support import WINDOWS, daemons, program
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GRANT = "0123456789abcdef" * 4
 
 # Logs the grant and the arguments of each call, answers the route check with a
 # deadline ten minutes ahead and otherwise exits with the code the test wrote.
-STUB = """#!/bin/sh
-read -r grant
-printf '%s %s\\n' "$grant" "$*" >> {log}/calls
-if [ "$1 $2" = "notify --check" ]; then
-  printf '{{"items":[],"cursor":0,"deadline_ms":{deadline}}}\\n'
-  exit 0
-fi
-code=0
-if [ -f {log}/code ]; then read -r code < {log}/code; fi
-exit "$code"
+STUB = """
+import json, pathlib, sys
+log = pathlib.Path({log!r})
+grant = sys.stdin.readline().strip()
+with (log / "calls").open("a") as calls:
+    print(grant, *sys.argv[1:], file=calls)
+if sys.argv[1:3] == ["notify", "--check"]:
+    print(json.dumps({{"items": [], "cursor": 0, "deadline_ms": {deadline}}}))
+    sys.exit()
+code = log / "code"
+sys.exit(int(code.read_text()) if code.exists() else 0)
 """
 
 
@@ -49,10 +52,8 @@ class RouteTests(unittest.TestCase):
         self.cwd.mkdir()
         self.log = self.root / "log"
         self.log.mkdir()
-        self.stub = self.root / "mairc"
         deadline = int(time.time() * 1000) + 600_000
-        self.stub.write_text(STUB.format(log=self.log, deadline=deadline))
-        self.stub.chmod(0o755)
+        self.stub = program(self.root / "mairc", STUB.format(log=str(self.log), deadline=deadline))
         self.env = os.environ.copy()
         for key in ("IRIPPYBOX_JOB_TTL_SECS", "IRIPPYBOX_MAX_JOBS", "IRIPPYBOX_PROFILE", "IRIPPYBOX_SESSION"):
             self.env.pop(key, None)
@@ -219,11 +220,11 @@ class RouteTests(unittest.TestCase):
     def test_a_job_lost_with_its_daemon_is_reported_as_failed_after_recovery(self) -> None:
         self.call("route", "crash", stdin=GRANT + "\n")
         job_id = self.call("bg", "--route", "crash", "exec sleep 30")["id"]
-        found = subprocess.run(
-            ["pgrep", "-f", "--", f"--session {self.name} daemon"], stdout=subprocess.PIPE, text=True, check=True
-        )
-        for pid in found.stdout.split():
-            os.kill(int(pid), signal.SIGKILL)
+        found = daemons(self.name)
+        self.assertTrue(found)
+        for pid in found:
+            # On Windows this ends a process at once, and there is no SIGKILL.
+            os.kill(pid, signal.SIGTERM if WINDOWS else signal.SIGKILL)
         deadline = time.monotonic() + 10
         while True:
             # The address stays taken until the killed daemon is gone.

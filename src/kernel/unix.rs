@@ -6,8 +6,14 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// The Python that is used unless the user names one.
+pub fn python() -> &'static Path {
+    Path::new("python3")
+}
 
 /// The end of a pipe that reads what it holds now, and never waits for more.
 pub struct Pipe(File);

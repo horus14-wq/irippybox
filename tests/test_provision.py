@@ -8,6 +8,25 @@ import sys
 import tempfile
 import unittest
 
+from support import home_env, program
+
+# Finds no Python before the first other command, and logs each command after that.
+UV = """
+import os, pathlib, sys
+log = pathlib.Path(os.environ["HOME"], "uv.log")
+action = sys.argv[2]
+if action == "find" and not log.exists():
+    sys.exit(1)
+with log.open("a") as commands:
+    print(*sys.argv[1:], file=commands)
+if action == "find":
+    print(os.environ["PY_FIXTURE"])
+elif action == "dir":
+    print(os.environ["UV_ROOT"])
+elif action != "install":
+    sys.exit(1)
+"""
+
 
 class ProvisionTests(unittest.TestCase):
     def setUp(self):
@@ -16,23 +35,11 @@ class ProvisionTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
-        self.env = {"HOME": tmp.name, "PATH": tmp.name, "PY_FIXTURE": sys.executable}
+        self.env = {**home_env(self.home), "PATH": tmp.name, "PY_FIXTURE": sys.executable}
         self.env["UV_ROOT"] = str(Path(sys.executable).resolve().parent)
         self.config = self.home / "client.json"
         self.log = self.home / "uv.log"
-        uv = self.home / "uv"
-        uv.write_text(
-            "#!/bin/sh\n"
-            'if [ "$2" = find ] && [ ! -e "$HOME/uv.log" ]; then exit 1; fi\n'
-            'echo "$*" >> "$HOME/uv.log"\n'
-            'case "$2" in\n'
-            '  install) exit 0 ;;\n'
-            '  find) echo "$PY_FIXTURE" ;;\n'
-            '  dir) echo "$UV_ROOT" ;;\n'
-            '  *) exit 1 ;;\n'
-            'esac\n'
-        )
-        uv.chmod(0o700)
+        program(self.home / "uv", UV)
 
     def cli(self, *args, success=True):
         response = subprocess.run(

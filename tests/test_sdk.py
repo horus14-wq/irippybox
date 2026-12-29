@@ -15,6 +15,8 @@ import traceback
 import unittest
 from unittest.mock import patch
 
+from support import WINDOWS, home_env, program, runs
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK_PATH = ROOT / "python/irippybox/__init__.py"
@@ -29,7 +31,7 @@ def live_binary() -> Path:
 
 
 def live_env(cwd: Path) -> dict[str, str]:
-    return {"HOME": str(cwd), "PATH": os.defpath, "IRIPPYBOX_PYTHON": sys.executable}
+    return {**home_env(cwd), "PATH": os.defpath, "IRIPPYBOX_PYTHON": sys.executable}
 
 
 class SessionSdkTests(unittest.TestCase):
@@ -524,21 +526,34 @@ class AsyncSessionTests(unittest.IsolatedAsyncioTestCase):
     def session(self, **options):
         return sdk.AsyncSession(cwd=self.cwd, binary=self.binary, **options)
 
-    def fake_cli(self, program: str) -> None:
-        self.binary = self.cwd / "fake-cli"
-        self.binary.write_text(f"#!{sys.executable}\n" + program)
-        self.binary.chmod(0o700)
+    def fake_cli(self, source: str) -> None:
+        self.binary = program(self.cwd / "fake-cli", source)
 
     async def marker(self, name: str) -> None:
         async with asyncio.timeout(5):
             while not (self.cwd / name).exists():
                 await asyncio.sleep(0.01)
 
+    async def ended(self, name: str) -> None:
+        """Wait for the end of the process that wrote its ID to this file."""
+        pid = int((self.cwd / name).read_text())
+        async with asyncio.timeout(5):
+            while runs(pid):
+                await asyncio.sleep(0.01)
+
+    async def assert_reaped(self, name: str) -> None:
+        if WINDOWS:
+            # Nothing is reaped there. The Python of a stand-in ends just after its launcher.
+            await self.ended(name)
+            return
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(int((self.cwd / name).read_text()), os.WNOHANG)
+
     async def test_async_protocol_and_errors(self) -> None:
         self.fake_cli("""
 import json, sys
 command = sys.argv[4]
-data = sys.stdin.read()
+data = sys.stdin.buffer.read().decode()
 if command == 'route':
     print(data, file=sys.stderr)
     raise SystemExit(1)
@@ -655,13 +670,17 @@ print(json.dumps(response))
     async def test_cancel_reaps_one_cli_even_with_inherited_pipes(self) -> None:
         self.fake_cli("""
 from pathlib import Path
-import os, time
-if os.fork() == 0:
-    deadline = time.monotonic() + 10
-    while not Path('release').exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    Path('done').touch()
-    os._exit(0)
+import os, subprocess, sys, time
+holder = '''
+from pathlib import Path
+import time
+deadline = time.monotonic() + 10
+while not Path('release').exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+Path('done').touch()
+'''
+holder = subprocess.Popen([sys.executable, '-c', holder], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
+Path('holder').write_text(str(holder.pid))
 Path('pid').write_text(str(os.getpid()))
 Path('ready').touch()
 time.sleep(10)
@@ -670,18 +689,17 @@ time.sleep(10)
         call = asyncio.create_task(self.session().execute("x" * 500_000))
         try:
             await self.marker("ready")
-            pid = int((self.cwd / "pid").read_text())
             call.cancel()
             done, _ = await asyncio.wait({call}, timeout=2)
             self.assertIn(call, done)
             with self.assertRaises(asyncio.CancelledError):
                 await call
-            with self.assertRaises(ChildProcessError):
-                os.waitpid(pid, os.WNOHANG)
+            await self.assert_reaped("pid")
             self.assertFalse((self.cwd / "done").exists())
         finally:
             (self.cwd / "release").touch()
             await self.marker("done")
+            await self.ended("holder")
             await asyncio.gather(call, return_exceptions=True)
 
     async def test_cancel_advertised_wait_disconnects_the_poll_only(self) -> None:
@@ -735,8 +753,7 @@ print('{"ok":true,"text":"released","id":%s,"run_id":"one"}' % job_id)
             self.assertEqual(done, {first})
             with self.assertRaises(TimeoutError):
                 await first
-            with self.assertRaises(ChildProcessError):
-                os.waitpid(int((self.cwd / "pid1").read_text()), os.WNOHANG)
+            await self.assert_reaped("pid1")
         finally:
             (self.cwd / "release").touch()
             await asyncio.gather(first, second, return_exceptions=True)

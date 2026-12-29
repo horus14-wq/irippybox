@@ -6,8 +6,11 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle};
-use std::process::{Child, Command};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::ptr::{null, null_mut};
+use std::sync::LazyLock;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
     STATUS_ACCESS_VIOLATION, STATUS_CONTROL_C_EXIT, STATUS_ILLEGAL_INSTRUCTION,
@@ -21,7 +24,34 @@ use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     PeekNamedPipe,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateEventW, SetEvent};
+
+/// The Python that is used unless the user names one. Both names can stand for
+/// a launcher, which starts the real one, and the first also for an offer of
+/// the Microsoft Store. So ask each for the program it leads to.
+pub fn python() -> &'static Path {
+    static FOUND: LazyLock<PathBuf> = LazyLock::new(|| {
+        let find = |name: &str, version: &[&str]| {
+            let output = Command::new(name)
+                .args(version)
+                .args([
+                    "-I",
+                    "-c",
+                    "import os,sys; sys.stdout.buffer.write(os.fsencode(sys.executable))",
+                ])
+                .stdin(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            let path = PathBuf::from(String::from_utf8(output.stdout).ok()?);
+            path.is_absolute().then_some(path)
+        };
+        find("python", &[])
+            .or_else(|| find("py", &["-3"]))
+            .unwrap_or_else(|| "python".into())
+    });
+    &FOUND
+}
 
 /// How much programs can write before they wait for the reader.
 const PIPE_BYTES: u32 = 64 * 1024;

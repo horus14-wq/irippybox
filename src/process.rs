@@ -21,13 +21,13 @@ pub use system::{
 };
 #[cfg(windows)]
 pub use system::{
-    SHELL, exit_status, in_group, kill_group, kill_session, lead_group, let_go, outcome, parent,
-    restore_signals, shell, start, start_detached,
+    exit_status, in_group, interpreter, kill_group, kill_session, lead_group, let_go, outcome,
+    parent, restore_signals, shell, start, start_detached,
 };
 #[cfg(unix)]
 pub use unix::{
-    SHELL, exit_status, in_group, kill_group, kill_session, lead_group, let_go, outcome, parent,
-    restore_signals, shell, start, start_detached,
+    exit_status, in_group, interpreter, kill_group, kill_session, lead_group, let_go, outcome,
+    parent, restore_signals, shell, start, start_detached,
 };
 
 #[cfg(test)]

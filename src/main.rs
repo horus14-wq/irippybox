@@ -244,6 +244,10 @@ enum Action {
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     Guard,
+    /// Print each argument on a line, for the results of a built-in check.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Lines { lines: Vec<String> },
 }
 
 #[derive(clap::Args)]
@@ -357,6 +361,11 @@ fn run() -> Result<ExitCode> {
         #[cfg(target_os = "macos")]
         Action::Guard => {
             process::guard();
+            return Ok(ExitCode::SUCCESS);
+        }
+        #[cfg(windows)]
+        Action::Lines { lines } => {
+            show(io::stdout(), &lines.join("\n"))?;
             return Ok(ExitCode::SUCCESS);
         }
         Action::Doctor => {

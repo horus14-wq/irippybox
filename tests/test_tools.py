@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -15,8 +14,9 @@ import time
 import unittest
 from unittest.mock import patch
 
+from support import WINDOWS, runs
 
-WINDOWS = sys.platform == "win32"
+
 STUB = r'''
 import json, os, socket, subprocess, sys
 gate_method = os.environ.get("IRIPPYBOX_TEST_GATE_METHOD")
@@ -403,13 +403,11 @@ class MCPTests(unittest.TestCase):
     def test_a_server_ends_with_the_processes_it_started(self):
         with self.configured(TEST_MCP_MODE="modern") as (helpers, _, _):
             result = asyncio.run(helpers.mcp.call("stub.child"))
-            show = ["ps", "-o", "stat=", "-p", str(json.loads(result["content"][0]["text"])["pid"])]
-            state = lambda: subprocess.run(show, capture_output=True, text=True).stdout.strip()
-            self.assertNotIn(state()[:1], ("", "Z"))
+            child = json.loads(result["content"][0]["text"])["pid"]
+            self.assertTrue(runs(child))
             helpers.mcp.close()
             deadline = time.monotonic() + 5
-            # A dead child can wait to be reaped.
-            while state()[:1] not in ("", "Z"):
+            while runs(child):
                 self.assertLess(time.monotonic(), deadline, "the child still runs")
                 time.sleep(0.02)
 

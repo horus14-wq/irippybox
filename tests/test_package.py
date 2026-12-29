@@ -27,8 +27,8 @@ class PackageTests(unittest.TestCase):
         self.source = self.path / "crate"
         self.source.mkdir()
         (self.source / "Cargo.toml").write_text("[package]\nname = 'example'\nversion = '1'\n")
-        (self.source / "LICENSE-MIT").write_text("test licence text\n")
-        (self.source / "NOTICE").write_text("test notice\n")
+        (self.source / "LICENSE-MIT").write_bytes(b"test licence text\n")
+        (self.source / "NOTICE").write_bytes(b"test notice\n")
         locked = tomllib.loads((ROOT / "Cargo.lock").read_text())
         dependency = next(item for item in locked["package"] if item.get("checksum"))
         crate = {**dependency, "id": "dep", "manifest_path": str(self.source / "Cargo.toml"),

@@ -60,16 +60,28 @@ pub fn target(client: &str, path: Option<&Path>) -> Result<PathBuf> {
         ("grok", None) => dir("GROK_HOME", ".grok")?.join("config.toml"),
         ("claude", None) => dir("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"),
         ("cursor", None) => home()?.join(".cursor/mcp.json"),
-        ("claude-desktop", None) => home()?
-            .join(if cfg!(target_os = "macos") {
-                "Library/Application Support"
+        ("claude-desktop", None) => {
+            // Windows redirects the settings of a packaged app to its folder.
+            let package = "AppData/Local/Packages/Claude_pzs8sxrjxfjjc";
+            let settings = if cfg!(target_os = "macos") {
+                home()?.join("Library/Application Support")
+            } else if !cfg!(windows) {
+                home()?.join(".config")
+            } else if home()?.join(package).is_dir() {
+                home()?.join(package).join("LocalCache/Roaming")
             } else {
-                ".config"
-            })
-            .join("Claude/claude_desktop_config.json"),
+                dir("APPDATA", "AppData/Roaming")?
+            };
+            settings.join("Claude/claude_desktop_config.json")
+        }
         ("pi", None) => dir("PI_CODING_AGENT_DIR", ".pi/agent")?.join("mcp.json"),
         ("gemini", None) => home()?.join(".gemini/settings.json"),
-        ("devin", None) => dir("XDG_CONFIG_HOME", ".config")?.join("devin/mcp_config.json"),
+        ("devin", None) => if cfg!(windows) {
+            dir("APPDATA", "AppData/Roaming")?
+        } else {
+            dir("XDG_CONFIG_HOME", ".config")?
+        }
+        .join("devin/mcp_config.json"),
         ("agy", None) => home()?.join(".gemini/config/mcp_config.json"),
         ("prime-agent", None) => {
             dir("PRIME_AGENT_CODING_AGENT_DIR", ".prime/agent")?.join("settings.json")

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import stat
@@ -12,8 +13,13 @@ import tempfile
 import tomllib
 import unittest
 
+from support import WINDOWS, home_env, other_python
+
 
 PROJECT = Path(__file__).resolve().parents[1]
+CLIENTS = ("json", "claude", "codex", "grok", "opencode") if WINDOWS else (
+    # An entry for Prime Agent needs /usr/bin/env.
+    "json", "claude", "codex", "grok", "opencode", "prime-agent")
 
 
 class SetupTests(unittest.TestCase):
@@ -31,8 +37,8 @@ class SetupTests(unittest.TestCase):
         self.home.mkdir()
         self.codex = self.root / "codex"
         self.env = {
+            **home_env(self.home),
             "PATH": os.defpath,
-            "HOME": str(self.home),
             "CODEX_HOME": str(self.codex),
             "IRIPPYBOX_PYTHON": sys.executable,
         }
@@ -65,6 +71,11 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(interpreter.samefile(sys.executable))
         self.assertEqual(entry["env"]["IRIPPYBOX_MANAGED_PYTHON"], str(interpreter))
 
+    def assert_mode(self, path, mode):
+        # Windows has no such modes. A file gets the access of its folder there.
+        if not WINDOWS:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+
     def test_json_preview_install_reinstall_and_uninstall(self):
         config = self.root / "client.json"
         sentinel = secrets.token_hex()
@@ -88,7 +99,7 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(installed["changed"])
         self.assertTrue(installed["applied"])
         self.assertNotEqual(config.stat().st_ino, original_inode)
-        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+        self.assert_mode(config, 0o640)
         contents = json.loads(config.read_bytes())
         self.assert_entry(contents["mcpServers"].pop("irippybox"))
         self.assertEqual(contents, initial)
@@ -109,11 +120,11 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), installed_bytes)
         self.assertTrue(self.cli("uninstall", "json", "--apply", path=config)["applied"])
         self.assertEqual(json.loads(config.read_bytes()), initial)
-        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+        self.assert_mode(config, 0o640)
         self.assertFalse(self.cli("uninstall", "json", "--apply", path=config)["changed"])
 
     def test_an_entry_without_a_session_gives_each_agent_its_own(self):
-        for client in ("json", "claude", "codex", "grok", "opencode", "prime-agent"):
+        for client in CLIENTS:
             with self.subTest(client=client):
                 config = self.root / f"own-{client}.config"
                 preview = self.cli("install", client, session=None, path=config)
@@ -167,8 +178,7 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(tomllib.loads(config.read_text(encoding="utf-8")), tomllib.loads(original))
 
     def test_toml_install_and_upgrade_preserve_independent_managed_blocks(self):
-        replacement = self.root / "replacement-python"
-        replacement.symlink_to(sys.executable)
+        replacement = other_python(self.root / "replacement-python")
         mairc_block = (
             '# model note\nmodel = "example"\n\n'
             '# mairc: begin (managed by `mairc install`; edits inside are replaced)\n'
@@ -193,20 +203,19 @@ class SetupTests(unittest.TestCase):
                 # A different writer can add another table beyond the irippybox entry.
                 suffix = '\n# later note\n[later]\nvalue = 8\n'.replace("\n", newline).encode()
                 config.write_bytes(installed + suffix)
-                self.env["IRIPPYBOX_PYTHON"] = str(replacement)
+                self.env["IRIPPYBOX_PYTHON"] = replacement
                 self.assertTrue(self.cli("install", client, "--apply", path=config)["applied"])
                 updated = config.read_bytes()
                 self.assertTrue(updated.startswith(original), updated)
                 self.assertTrue(updated.endswith(suffix), updated)
                 python = tomllib.loads(updated.decode())["mcp_servers"]["irippybox"]["env"]["IRIPPYBOX_PYTHON"]
-                self.assertEqual(python, str(replacement))
+                self.assertEqual(python, replacement)
 
                 self.assertTrue(self.cli("uninstall", client, "--apply", path=config)["applied"])
                 self.assertEqual(config.read_bytes(), original + suffix)
 
     def test_managed_python_upgrade_preserves_other_settings(self):
-        replacement = self.root / "replacement-python"
-        replacement.symlink_to(sys.executable)
+        replacement = other_python(self.root / "replacement-python")
         for client, original, section, parse in (
             ("json", '{"other": 17}\n', "mcpServers", json.loads),
             ("codex", "# Keep this comment\nother = 17\n", "mcp_servers", tomllib.loads),
@@ -220,20 +229,17 @@ class SetupTests(unittest.TestCase):
                 installed = config.read_text(encoding="utf-8")
                 old = parse(installed)[section]["irippybox"]["env"]["IRIPPYBOX_PYTHON"]
                 if client == "codex":
-                    installed = installed.replace(
-                        f'IRIPPYBOX_PYTHON = "{old}"',
-                        f'IRIPPYBOX_PYTHON = "{old}" # Keep this too',
-                    )
+                    installed = re.sub(r"(?m)^(IRIPPYBOX_PYTHON = .+)$", r"\1 # Keep this too", installed)
                     config.write_text(installed, encoding="utf-8")
 
-                self.env["IRIPPYBOX_PYTHON"] = str(replacement)
+                self.env["IRIPPYBOX_PYTHON"] = replacement
                 preview = self.cli("install", client, path=config)
                 self.assertTrue(preview["changed"])
                 self.assertFalse(preview["applied"])
                 self.assertEqual(preview["previous_interpreter"], old)
-                self.assertEqual(preview["interpreter"], str(replacement))
+                self.assertEqual(preview["interpreter"], replacement)
                 self.assertIn(old, preview["text"])
-                self.assertIn(str(replacement), preview["text"])
+                self.assertIn(replacement, preview["text"])
                 self.assertEqual(config.read_text(encoding="utf-8"), installed)
 
                 self.assertTrue(self.cli("install", client, "--apply", path=config)["applied"])
@@ -242,16 +248,16 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(contents["other"], 17)
                 entry = contents[section]["irippybox"]
                 self.assert_entry(entry)
-                self.assertEqual(entry["env"]["IRIPPYBOX_PYTHON"], str(replacement))
-                self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+                self.assertEqual(entry["env"]["IRIPPYBOX_PYTHON"], replacement)
+                self.assert_mode(config, 0o640)
                 if client == "codex":
                     self.assertIn("# Keep this comment", updated)
                     self.assertIn("# Keep this too", updated)
                 self.assertFalse(self.cli("install", client, "--apply", path=config)["changed"])
 
                 removal = self.cli("uninstall", client, path=config)
-                self.assertEqual(removal["previous_interpreter"], str(replacement))
-                self.assertIn(str(replacement), removal["text"])
+                self.assertEqual(removal["previous_interpreter"], replacement)
+                self.assertIn(replacement, removal["text"])
                 self.assertIn("--session example mcp", removal["text"])
                 self.assertEqual(config.read_text(encoding="utf-8"), updated)
                 self.assertTrue(self.cli("uninstall", client, "--apply", path=config)["applied"])
@@ -273,14 +279,15 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), original)
 
     def test_missing_default_configs_are_created_only_on_apply(self):
-        settings = "Library/Application Support" if sys.platform == "darwin" else ".config"
+        roaming = "AppData/Roaming" if WINDOWS else ".config"
+        settings = "Library/Application Support" if sys.platform == "darwin" else roaming
         for client, relative in (
             ("claude", ".claude.json"),
             ("cursor", ".cursor/mcp.json"),
             ("claude-desktop", f"{settings}/Claude/claude_desktop_config.json"),
             ("pi", ".pi/agent/mcp.json"),
             ("gemini", ".gemini/settings.json"),
-            ("devin", ".config/devin/mcp_config.json"),
+            ("devin", f"{roaming}/devin/mcp_config.json"),
             ("agy", ".gemini/config/mcp_config.json"),
         ):
             with self.subTest(client=client):
@@ -292,7 +299,7 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(config.parent.exists(), parent_existed)
                 self.assertFalse(config.exists())
                 self.assertTrue(self.cli("install", client, "--apply")["applied"])
-                self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+                self.assert_mode(config, 0o600)
                 self.assert_entry(json.loads(config.read_bytes())["mcpServers"]["irippybox"])
                 self.assertFalse(self.cli("install", client, "--apply")["changed"])
                 self.assertTrue(self.cli("uninstall", client, "--apply")["applied"])
@@ -305,7 +312,7 @@ class SetupTests(unittest.TestCase):
             ("grok", "GROK_HOME", "config.toml"),
             ("pi", "PI_CODING_AGENT_DIR", "mcp.json"),
             ("prime-agent", "PRIME_AGENT_CODING_AGENT_DIR", "settings.json"),
-            ("devin", "XDG_CONFIG_HOME", "devin/mcp_config.json"),
+            ("devin", "APPDATA" if WINDOWS else "XDG_CONFIG_HOME", "devin/mcp_config.json"),
             ("opencode", "XDG_CONFIG_HOME", "opencode/opencode.json"),
         ):
             with self.subTest(client=client):
@@ -393,6 +400,15 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(config.samefile(alias))
         self.assertEqual(config.read_text(), "{}")
 
+    @unittest.skipUnless(WINDOWS, "other systems have /usr/bin/env")
+    def test_prime_agent_is_refused_without_env(self):
+        config = self.root / "settings.json"
+        refused = self.cli("install", "prime-agent", "--apply", path=config, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("/usr/bin/env", refused.stdout + refused.stderr)
+        self.assertFalse(config.exists())
+
+    @unittest.skipIf(WINDOWS, "an entry for Prime Agent needs /usr/bin/env")
     def test_prime_agent_roundtrip_pins_python_in_literal_arguments(self):
         config = self.home / ".prime/agent/settings.json"
         config.parent.mkdir(parents=True)
@@ -474,7 +490,7 @@ class SetupTests(unittest.TestCase):
         private_path = str(self.root / "fixture-private-storage")
         self.env[host_key] = private_path
         self.env["IRIPPYBOX_MAX_TASKS"] = "9"
-        for client in ("json", "codex", "opencode", "prime-agent"):
+        for client in CLIENTS:
             with self.subTest(client=client):
                 config = self.root / f"{client}.conf"
                 self.env[carried_key] = private_label
@@ -588,6 +604,7 @@ class SetupTests(unittest.TestCase):
         self.env["IRIPPYBOX_MAX_ACTIVE"] = "3"
         self.assertTrue(self.cli("uninstall", "json", "--apply", path=config)["applied"])
 
+    @unittest.skipIf(WINDOWS, "an entry names the link itself on Windows, so its target can change")
     def test_uninstall_refuses_retargeted_executable_link(self):
         config = self.root / "client.json"
         old = self.root / "irippybox"
@@ -667,7 +684,8 @@ class SetupTests(unittest.TestCase):
         self.env["IRIPPYBOX_PYTHON"] = "/does/not/exist"
         folders = {
             "claude": ".claude", "codex": ".agents", "cursor": ".cursor", "grok": ".grok",
-            "devin": ".config/devin", "opencode": ".config/opencode", "gemini": ".gemini",
+            "devin": "AppData/Roaming/devin" if WINDOWS else ".config/devin",
+            "opencode": ".config/opencode", "gemini": ".gemini",
             "agy": ".gemini/config", "prime-agent": ".prime/agent", "pi": ".pi/agent",
         }
         for client, directory in folders.items():
@@ -716,7 +734,7 @@ class SetupTests(unittest.TestCase):
         path.parent.mkdir()
         older = "---\nname: irippybox\n---\nOld skill\n"
         digest = hashlib.sha256(older.encode()).hexdigest()
-        path.write_text(f"{older}\n<!-- irippybox managed skill sha256={digest} -->\n")
+        path.write_bytes(f"{older}\n<!-- irippybox managed skill sha256={digest} -->\n".encode())
         self.assertTrue(self.cli("skill", "json", "--apply", path=path)["applied"])
         self.assertIn("release_task", path.read_text())
         other = self.root / "link" / "SKILL.md"

@@ -76,6 +76,8 @@ class WorkerTests(unittest.TestCase):
         if WINDOWS:
             import ctypes
             self.assertTrue(ctypes.windll.kernel32.SetEvent(self.event))
+            # A thread of the worker takes the event and raises the signal a moment later.
+            time.sleep(0.2)
         else:
             self.process.send_signal(signal.SIGINT)
 
@@ -155,8 +157,9 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn("raw stderr", reply["text"])
         self.assertEqual(self.stdout.get(5), b"raw stdout\n")
         self.assertEqual(self.stderr.get(5), b"raw stderr\n")
+        inheritable = "get_handle_inheritable" if WINDOWS else "get_inheritable"
         self.assert_text(
-            f"os.get_inheritable({self.worker_fd}), 'IRIPPYBOX_FD' in os.environ",
+            f"os.{inheritable}({self.worker_fd}), 'IRIPPYBOX_FD' in os.environ",
             "(False, False)",
         )
 
@@ -320,7 +323,7 @@ class WorkerTests(unittest.TestCase):
         self.assert_text("read('python/worker.py', 3)", repr('"""'))
         # The filesystem determines the order of Path.glob's results.
         expected = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "python").iterdir() if p.suffix == ".py")
-        self.assertIn("python/worker.py", expected)
+        self.assertIn(str(Path("python/worker.py")), expected)
         self.assert_text("sorted(map(str, find('*.py', 'python')))", repr(expected))
         self.assert_text("len(find('*.py', 'python', limit=1))", "1")
 

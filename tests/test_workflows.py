@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from support import WINDOWS
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("workflow_sdk", ROOT / "python/irippybox/__init__.py")
@@ -159,11 +161,13 @@ class WorkflowTests(unittest.TestCase):
     def test_git_status_parses_nul_delimited_paths(self):
         subprocess.run(["git", "init", "--quiet", "--initial-branch=workflow"], cwd=self.cwd,
                        capture_output=True, check=True)
-        (self.cwd / "with\nnewline").touch()
-        (self.cwd / "with spaces").touch()
+        # Windows allows no newline in a name.
+        names = {"with spaces", "wïth äccents" if WINDOWS else "with\nnewline"}
+        for name in names:
+            (self.cwd / name).touch()
         status = json.loads(self.execute('import json\nprint(json.dumps(git.status()))'))
         self.assertEqual(status["branch"], "workflow")
-        self.assertEqual({row["path"] for row in status["files"]}, {"with\nnewline", "with spaces"})
+        self.assertEqual({row["path"] for row in status["files"]}, names)
         self.assertTrue(all(row["worktree"] == "?" for row in status["files"]))
 
     def test_history_is_opt_in_bounded_redacted_and_ephemeral(self):

@@ -88,7 +88,13 @@ fn find_managed() -> Result<Option<Interpreter>> {
         executable.starts_with(root.canonicalize()?),
         "interpreter is outside the uv-managed Python directory"
     );
-    probe(Command::new(executable)).map(Some)
+    // Windows writes a canonical path in a form that many programs refuse.
+    let program = if cfg!(windows) {
+        requested
+    } else {
+        &executable
+    };
+    probe(Command::new(program)).map(Some)
 }
 
 fn discovery() -> Value {

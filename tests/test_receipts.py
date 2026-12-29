@@ -78,7 +78,8 @@ class ReceiptTests(unittest.TestCase):
         prefix = "x" * (1024 * 1024 + 32)
         suffix = "z" * (64 * 1024 + 32)
         output = (prefix + "\nfail beta\n" + suffix + "\n").encode()
-        program = "import sys; sys.stdout.write('x' * (1024*1024+32) + '\\nfail beta\\n' + 'z' * (64*1024+32) + '\\n')"
+        program = ("import sys; sys.stdout.buffer.write("
+                   "b'x' * (1024*1024+32) + b'\\nfail beta\\n' + b'z' * (64*1024+32) + b'\\n')")
         self.recipe("large", [sys.executable, "-c", program], ["beta"])
         result = self.call("verify", "large", "--wait", check=False)
         self.assertFalse(result["ok"])

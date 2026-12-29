@@ -3,7 +3,7 @@
 import asyncio
 import atexit
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
@@ -782,6 +782,9 @@ class _Connection:
         future = None
         try:
             future = self.executor.submit(copy_context().run, operation, *args)
+            # An interrupt cannot end a wait on Windows, only follow it.
+            while _WINDOWS and not future.done():
+                wait_for([future], 0.1)
             return future.result()
         except KeyboardInterrupt:
             if cancelled is not None:

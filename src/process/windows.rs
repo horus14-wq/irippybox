@@ -492,9 +492,6 @@ impl AsRawHandle for Handle {
     }
 }
 
-/// Recipes know a shell by its path, which differs between computers here.
-pub const SHELL: &str = "bash";
-
 /// Holds a script on its way to a shell of Unix. Such a shell reads quotes and
 /// backslashes in its command line by rules of its own.
 const SCRIPT: &str = "IRIPPYBOX_SCRIPT";
@@ -504,13 +501,14 @@ const LONGEST: usize = 32_000;
 
 /// The shell for commands that are given as text: the one that the user names,
 /// else that of Git, which most agents write for, else PowerShell.
-fn interpreter() -> &'static Path {
+pub fn interpreter() -> &'static Path {
     static SHELL: LazyLock<PathBuf> = LazyLock::new(|| {
         std::env::var_os("IRIPPYBOX_SHELL")
             .filter(|shell| !shell.is_empty())
             .map(PathBuf::from)
             .or_else(git_shell)
             .or_else(|| on_path("pwsh.exe"))
+            .or_else(|| on_path("powershell.exe"))
             .unwrap_or_else(|| "powershell.exe".into())
     });
     &SHELL

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
+use std::path::Path;
 
 const MAX_RECIPE_BYTES: u64 = 256 * 1024;
 
@@ -138,13 +139,17 @@ fn fingerprint(
     digest.update(crate::profile::scope().ok()?);
     let mut budget = 128 * 1024 * 1024_u64;
     let executable = if check.command.is_string() {
-        crate::process::SHELL
+        crate::process::interpreter().to_str()?
     } else {
         check.command[0].as_str()?
     };
-    if !(executable.starts_with("/bin/") || executable.starts_with("/usr/bin/"))
-        || executable.split('/').any(|p| p == "..")
-    {
+    // Windows has no folders of its own for tools.
+    let known = if cfg!(windows) {
+        Path::new(executable).is_absolute()
+    } else {
+        executable.starts_with("/bin/") || executable.starts_with("/usr/bin/")
+    };
+    if !known || executable.split('/').any(|p| p == "..") {
         return None;
     }
     for (index, path) in std::iter::once(executable)
@@ -232,7 +237,11 @@ pub fn verification(req: &Value) -> Result<Value> {
                 && req["item"].is_null(),
             "builtin json requires 1..128 inputs, without command, expected_checks or item"
         );
-        spec.command = json!(["/usr/bin/printf", "%s\\n"]);
+        spec.command = if cfg!(windows) {
+            json!([crate::process::image().to_string_lossy(), "lines"])
+        } else {
+            json!(["/usr/bin/printf", "%s\\n"])
+        };
         spec.expected_checks.clone_from(&spec.inputs);
     }
     let valid = |s: &str| !s.is_empty() && !s.contains('\0');

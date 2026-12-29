@@ -913,6 +913,9 @@ struct Service {
 fn interpreter() -> String {
     std::env::var_os("IRIPPYBOX_PYTHON")
         .or_else(|| {
+            if cfg!(windows) {
+                return Some(crate::kernel::python().ok()?.get_program().to_owned());
+            }
             let path = std::env::var_os("PATH")?;
             std::env::split_paths(&path)
                 .map(|folder| folder.join("python3"))

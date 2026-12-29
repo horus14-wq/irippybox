@@ -11,19 +11,27 @@ import os
 import re
 import stat
 import sys
+import time
 from uuid import uuid4
 
-if sys.platform != "win32":
+if sys.platform == "win32":
+    import _winapi
+else:
     import fcntl
 
 _RECIPE_LIMIT = 256 * 1024
 _GIT_STATUS_LIMIT = 256 * 1024
 _RECIPE_KINDS = {"python": "py", "verification": "json"}
+_OPEN = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+
 
 @contextmanager
 def _recipe_dir(name, *, create=False):
+    """An open folder that is no link, as a descriptor or on Windows as a path."""
     if sys.platform == "win32":
-        raise NotImplementedError("Recipes do not work on Windows yet")
+        with _held_dir(name, create) as path:
+            yield path
+        return
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(".", flags)
     try:
@@ -41,15 +49,78 @@ def _recipe_dir(name, *, create=False):
         os.close(parent)
 
 
-def _recipe_read(directory, name, *, missing=False):
+@contextmanager
+def _held_dir(name, create):
+    path = os.getcwd()
+    if not path.startswith("\\\\"):
+        # Other paths end after 260 characters.
+        path = "\\\\?\\" + path
+    folder_or_link = 0x02000000 | 0x00200000
+    share_read_write = 1 | 2
+    held = []
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        for part in (".irippybox", name):
+            path = os.path.join(path, part)
+            if create:
+                try:
+                    os.mkdir(path)
+                except FileExistsError:
+                    pass
+            # Without the right to delete, nobody can replace it while this is open.
+            held.append(_winapi.CreateFile(path, _winapi.GENERIC_READ, share_read_write, 0,
+                                           _winapi.OPEN_EXISTING, folder_or_link, 0))
+            found = os.lstat(path)
+            if (found.st_reparse_tag in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT)
+                    or not stat.S_ISDIR(found.st_mode)):
+                raise NotADirectoryError(f"{part} must be a folder and no link")
+        yield path
+    finally:
+        for handle in held:
+            _winapi.CloseHandle(handle)
+
+
+@contextmanager
+def _recipe_lock(directory):
+    """Let one promotion at a time change the active recipes."""
+    if sys.platform != "win32":
+        # Closing the folder ends it.
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+        return
+    read_and_delete, open_always, delete_on_close = 0x80010000, 4, 0x04000000
+    end = time.monotonic() + 10
+    while True:
+        try:
+            lock = _winapi.CreateFile(os.path.join(directory, ".lock"), read_and_delete, 0, 0,
+                                      open_always, delete_on_close, 0)
+            break
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(lock)
+
+
+def _inside(directory, name):
+    """The path of a file in an open folder, and the descriptor it starts from."""
+    return (name, directory) if isinstance(directory, int) else (os.path.join(directory, name), None)
+
+
+def _recipe_read(directory, name, *, missing=False):
+    path, directory = _inside(directory, name)
+    try:
+        fd = os.open(path, os.O_RDONLY | _OPEN, dir_fd=directory)
     except FileNotFoundError:
         if missing:
             return None
         raise
     with os.fdopen(fd, "rb") as file:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        # Windows follows a link here, which then has another identity.
+        opened, named = os.fstat(fd), os.stat(path, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(opened.st_mode) or (directory is None and not os.path.samestat(opened, named)):
             raise ValueError("Recipe must be a regular file")
         data = file.read(_RECIPE_LIMIT + 1)
     if len(data) > _RECIPE_LIMIT:
@@ -58,25 +129,27 @@ def _recipe_read(directory, name, *, missing=False):
 
 
 def _recipe_write(directory, name, data, *, replace=False):
-    temporary = ".irippybox-" + uuid4().hex
-    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+    path, start = _inside(directory, name)
+    temporary, _ = _inside(directory, ".irippybox-" + uuid4().hex)
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _OPEN, 0o600, dir_fd=start)
     try:
         with os.fdopen(fd, "wb") as file:
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
         if replace:
-            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.replace(temporary, path, src_dir_fd=start, dst_dir_fd=start)
         else:
             try:
-                os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+                os.link(temporary, path, src_dir_fd=start, dst_dir_fd=start)
             except FileExistsError:
                 if _recipe_read(directory, name) != data:
                     raise
-        os.fsync(directory)
+        if start is not None:
+            os.fsync(start)
     finally:
         try:
-            os.unlink(temporary, dir_fd=directory)
+            os.unlink(temporary, dir_fd=start)
         except FileNotFoundError:
             pass
 
@@ -226,10 +299,13 @@ class _Recipes:
         suffix = "." + _RECIPE_KINDS[kind]
         try:
             with _recipe_dir("recipes") as directory:
+                def regular(name):
+                    path, start = _inside(directory, name)
+                    return stat.S_ISREG(os.stat(path, dir_fd=start, follow_symlinks=False).st_mode)
+
                 return sorted(
                     name[:-len(suffix)] for name in os.listdir(directory)
-                    if name.endswith(suffix)
-                    and stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode)
+                    if name.endswith(suffix) and regular(name)
                 )[:256]
         except FileNotFoundError:
             return []
@@ -295,8 +371,7 @@ class _Recipes:
         if current_digest is not None:
             _recipe_name(name, kind, current_digest)
         data = self._version(folder, name, digest, kind)
-        with _recipe_dir("recipes", create=True) as active:
-            fcntl.flock(active, fcntl.LOCK_EX)
+        with _recipe_dir("recipes", create=True) as active, _recipe_lock(active):
             before = _recipe_read(active, live, missing=True)
             previous = _recipe_digest(before)
             if previous == digest:

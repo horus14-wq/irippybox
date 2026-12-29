@@ -25,7 +25,6 @@ jobs:
         shell: bash
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
-      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
         with:
@@ -56,7 +55,7 @@ jobs:
           TESTS: e2e worker cancel events interactive tasks protocol tools
         run: &tests |
           for name in $TESTS; do
-            (python -B -m unittest discover -s tests -p "test_$name.py" -v > "$name.log" 2>&1; echo "exit $?" >> "$name.log") &
+            (python -X utf8 -B -m unittest discover -s tests -p "test_$name.py" -v > "$name.log" 2>&1; echo "exit $?" >> "$name.log") &
           done
           wait
           failed=0
@@ -72,6 +71,15 @@ jobs:
         env:
           TESTS: benchmark package profile provision receipts retention route sdk setup workflows workspace
         run: *tests
+      - name: Test with the Python of a virtual environment
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          export IRIPPYBOX_PYTHON="$(cygpath -w "$RUNNER_TEMP/venv/Scripts/python.exe")"
+          "$IRIPPYBOX_BIN" --session venv exec 'import sys; print(sys.executable, sys.prefix)'
+          "$IRIPPYBOX_BIN" --session venv stop
+          python -X utf8 -B -m unittest discover -s tests -p "test_cancel.py" -v
 
   mac:
     runs-on: macos-15-intel

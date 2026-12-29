@@ -79,12 +79,7 @@ pub fn write_frame(mut writer: impl Write, value: &Value) -> Result<()> {
 
 pub fn python() -> Result<Command> {
     let Some(configured) = std::env::var_os("IRIPPYBOX_PYTHON") else {
-        // Python for Windows installs no other name.
-        return Ok(Command::new(if cfg!(windows) {
-            "python"
-        } else {
-            "python3"
-        }));
+        return Ok(Command::new(system::python()));
     };
     // Preserve venv symlinks. Never resolve an override relative to the
     // project directory or split it into a command and arbitrary flags.

@@ -4,14 +4,17 @@ use super::system::{self, Handle, Process};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 
 /// The shell for commands that are given as text.
-pub const SHELL: &str = "/bin/sh";
+pub fn interpreter() -> &'static Path {
+    Path::new("/bin/sh")
+}
 
 pub fn shell(script: &OsStr) -> io::Result<Command> {
-    let mut command = Command::new(SHELL);
+    let mut command = Command::new(interpreter());
     // The separator stops the shell reading a leading hyphen as its own options.
     command.arg("-c").arg("--").arg(script);
     Ok(command)
