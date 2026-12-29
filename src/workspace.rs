@@ -1,14 +1,14 @@
 //! Local handoffs and explicit, short-lived grants between live daemons.
 use crate::events::{self, nonce, now};
-use crate::{jobs::Jobs, recipes, session};
+use crate::{files, jobs::Jobs, recipes, session};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, atomic::AtomicBool};
 
@@ -143,20 +143,15 @@ fn text<'a>(req: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn load_notes(path: &PathBuf) -> Result<Notes> {
-    let f = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let f = match files::options().read(true).open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Notes::default()),
         Err(err) => return Err(err.into()),
     };
     let meta = f.metadata()?;
-    // SAFETY: geteuid has no preconditions.
     ensure!(
         meta.is_file()
-            && meta.uid() == unsafe { libc::geteuid() }
+            && files::is_own(&meta)
             && meta.nlink() == 1
             && meta.mode() & 0o077 == 0
             && meta.len() <= 256 * 1024,

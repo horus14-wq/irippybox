@@ -35,8 +35,8 @@ FRAME_LIMIT = 8 * 1024 * 1024
 SOURCE_LIMIT = 64_000
 HISTORY_SOURCE_LIMIT = 8_192
 # The supervisor sends this instead of SIGINT while os.system() waits, because
-# Python ignores SIGINT then. Keep it equal to the number in kernel.rs.
-DEFERRED_INTERRUPT = 42
+# Python ignores SIGINT then. Keep it equal to the numbers in src/process.
+DEFERRED_INTERRUPT = signal.SIGINFO if sys.platform == "darwin" else 42
 LAST_VALUE = "@irippybox:last-value"
 FUTURE_FLAGS = 0
 for feature in __future__.all_feature_names:

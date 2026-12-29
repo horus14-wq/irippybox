@@ -1,5 +1,6 @@
 use super::route::{Notice, Route, Routes};
 use super::{CAPTURE_BYTES, Capture, Job, MAX_JOBS, MAX_TASKS, State, TAIL_BYTES};
+use crate::files;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -124,8 +124,7 @@ impl Drop for Archive {
     fn drop(&mut self) {
         // A concurrent fork can briefly hold a duplicate until exec. Unlock
         // the shared open file description before acknowledging session stop.
-        // SAFETY: the lock file is still owned and open here.
-        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+        let _ = self.lock.unlock();
     }
 }
 
@@ -153,7 +152,7 @@ fn private_dir(path: &Path) -> Result<()> {
 
 fn check_dir(path: &Path, meta: fs::Metadata) -> Result<()> {
     ensure!(
-        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700,
+        meta.is_dir() && files::is_own(&meta) && meta.mode() & 0o777 == 0o700,
         "{} must be a non-symlink directory owned by this user with mode 0700",
         path.display()
     );
@@ -184,20 +183,15 @@ pub(crate) fn storage_root() -> Result<Option<PathBuf>> {
 }
 
 fn file_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .mode(0o600);
+    let mut options = files::options();
+    options.mode(0o600);
     options
 }
 
 fn check_file(file: &File) -> Result<()> {
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file()
-            && meta.nlink() == 1
-            && meta.uid() == unsafe { libc::geteuid() }
-            && meta.mode() & 0o777 == 0o600,
+        meta.is_file() && meta.nlink() == 1 && files::is_own(&meta) && meta.mode() & 0o777 == 0o600,
         "archive file must be owned by this user, regular, and mode 0600"
     );
     Ok(())
@@ -258,7 +252,7 @@ impl Archive {
             .open(dir.join("lock"))?;
         check_file(&lock)?;
         ensure!(
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            lock.try_lock().is_ok(),
             "job archive is already in use for this session"
         );
         let archive = Self {

@@ -1,5 +1,6 @@
 //! One ordered Python interpreter per session. The control socket is separate
 //! from all three standard streams, including output from native extensions.
+use crate::ipc::{self, Stream};
 use crate::jobs::Jobs;
 use crate::process::{self, Handle, Moment, Pid};
 use crate::workspace::Workspace;
@@ -8,8 +9,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,8 +30,6 @@ const MAX_FRAME: u64 = 8 * 1024 * 1024;
 const STDERR_TAIL: usize = 2048;
 const NATIVE_HEAD: usize = 16 * 1024;
 const NATIVE_TAIL: usize = 8 * 1024;
-/// A real-time signal that python/worker.py answers with an interrupt.
-const DEFERRED_INTERRUPT: libc::c_int = 42;
 
 pub fn read_frame(reader: &mut impl BufRead) -> Result<Value> {
     let mut bytes = Vec::new();
@@ -172,12 +170,12 @@ fn collect_output(output: &Mutex<NativeOutput>) {
 
 struct Worker {
     child: Child,
-    io: BufReader<UnixStream>,
+    io: BufReader<Stream>,
     reaped: bool,
     output: Arc<Mutex<NativeOutput>>,
     output_closed: mpsc::Receiver<()>,
     /// The started program: Python, or the sandbox around it.
-    exit: Handle,
+    exit: Arc<Handle>,
     python: Arc<Python>,
 }
 
@@ -189,10 +187,10 @@ struct Python {
 
 impl Worker {
     fn spawn() -> Result<Self> {
-        let (server, guest) = UnixStream::pair()?;
+        let (server, guest) = Stream::pair()?;
         let fd = guest.as_raw_fd();
         let info = if crate::profile::name() == "restricted" {
-            Some(UnixStream::pair()?)
+            Some(Stream::pair()?)
         } else {
             None
         };
@@ -279,7 +277,7 @@ impl Worker {
             reaped: false,
             output,
             output_closed,
-            exit,
+            exit: Arc::new(exit),
             python: Arc::new(python),
         })
     }
@@ -291,7 +289,7 @@ impl Worker {
             return;
         }
         let session = self.child.id() as Pid;
-        signal_group(self.child.id(), libc::SIGKILL);
+        let _ = process::kill_group(session);
         // Groups of their own, such as MCP servers, can fork until they end.
         for _ in 0..10 {
             let mut left = process::in_session(session);
@@ -357,7 +355,7 @@ impl Worker {
         jobs: &Jobs,
         kernel: &Kernel,
         workspace: &Workspace,
-        client: &UnixStream,
+        client: &Stream,
     ) -> Result<Value> {
         write_frame(self.io.get_mut(), request)?;
         loop {
@@ -381,13 +379,6 @@ impl Worker {
     }
 }
 
-fn signal_group(pid: u32, signal: i32) {
-    // SAFETY: only signal the group of our own unreaped child.
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), signal);
-    }
-}
-
 impl Drop for Worker {
     fn drop(&mut self) {
         self.kill();
@@ -395,11 +386,11 @@ impl Drop for Worker {
 }
 
 struct Execution {
-    pid: u32,
+    pid: Pid,
     python: Arc<Python>,
     /// The start of the cell, before any process of its own.
     since: Moment,
-    completion: Arc<UnixStream>,
+    completion: Arc<Stream>,
     agent: Option<String>,
     armed: bool,
     can_wake: bool,
@@ -443,10 +434,10 @@ impl Kernel {
 
     // Check for cancellation and enable signals under the same lock. An
     // interrupt either prevents dispatch or reaches the installed handler.
-    fn arm(&self, client: &UnixStream, can_wake: bool) -> Result<bool> {
+    fn arm(&self, client: &Stream, can_wake: bool) -> Result<bool> {
         let mut active = self.executing.lock().unwrap();
         let cell = active.as_mut().context("no active Python worker")?;
-        if self.interrupted.load(Ordering::Acquire) || disconnected(client)? {
+        if self.interrupted.load(Ordering::Acquire) || ipc::disconnected(client)? {
             return Ok(false);
         }
         cell.armed = true;
@@ -484,11 +475,11 @@ impl Kernel {
         &self,
         req: &Value,
         jobs: &Jobs,
-        client: &UnixStream,
+        client: &Stream,
         workspace: &Workspace,
     ) -> Result<Value> {
         let mut slot = self.vacant()?;
-        ensure!(!disconnected(client)?, "client disconnected");
+        ensure!(!ipc::disconnected(client)?, "client disconnected");
         ensure!(!self.closed.load(Ordering::Acquire), "session is stopping");
         if req["op"] == "reset" {
             slot.take();
@@ -498,7 +489,7 @@ impl Kernel {
             *slot = Some(Worker::spawn()?);
         }
         let worker = slot.as_mut().unwrap();
-        let (done, wake) = UnixStream::pair()?;
+        let (done, wake) = Stream::pair()?;
         let wake = Arc::new(wake);
         let control = worker.io.get_ref().try_clone()?;
         self.interrupted.store(false, Ordering::Release);
@@ -508,7 +499,7 @@ impl Kernel {
             // Only the owner of this worker slot may watch this socket. Join
             // the watcher before a subsequent cell can acquire the worker.
             *self.executing.lock().unwrap() = Some(Execution {
-                pid: worker.child.id(),
+                pid: worker.child.id() as Pid,
                 python: Arc::clone(&worker.python),
                 since: Moment::now(),
                 completion: Arc::clone(&wake),
@@ -516,9 +507,9 @@ impl Kernel {
                 armed: false,
                 can_wake: false,
             });
-            let exit = worker.exit.as_raw_fd();
+            let exit = Arc::clone(&worker.exit);
             let watcher =
-                scope.spawn(move || self.watch_client(client, wake_ref, exit, control_ref, jobs));
+                scope.spawn(move || self.watch_client(client, wake_ref, &exit, control_ref, jobs));
             let response = worker.exchange(req, jobs, self, workspace, client);
             *self.executing.lock().unwrap() = None;
             drop(done);
@@ -575,31 +566,26 @@ impl Kernel {
 
     fn watch_client(
         &self,
-        client: &UnixStream,
-        wake: &UnixStream,
-        exit: RawFd,
-        control: &UnixStream,
+        client: &Stream,
+        wake: &Stream,
+        exit: &Handle,
+        control: &Stream,
         jobs: &Jobs,
     ) -> bool {
-        let exit = libc::pollfd {
-            fd: exit,
-            events: libc::POLLIN,
-            revents: 0,
-        };
         // A forked child can keep the other end of the control socket open
         // after Python has ended. Close this end, which still leaves a reply
         // that already arrived to be read.
-        let ended = |exit: &libc::pollfd| {
-            if exit.revents != 0 {
-                let _ = control.shutdown(Shutdown::Both);
-            }
-            exit.revents != 0
+        let release = || {
+            let _ = control.shutdown(Shutdown::Both);
         };
-        let mut sockets = [watch_fd(client), watch_fd(wake), exit];
-        if !matches!(poll_hangup(&mut sockets, -1), Ok(true))
-            || sockets[1].revents != 0
-            || ended(&sockets[2])
-        {
+        let Ok(closed) = ipc::wait_closed(&[client, wake], Some(exit), None) else {
+            return false;
+        };
+        if closed.streams[1] {
+            return false;
+        }
+        if closed.process {
+            release();
             return false;
         }
         // A CLI exit, SDK timeout or cancelled MCP call closes the write
@@ -608,17 +594,18 @@ impl Kernel {
         if !self.interrupt(false, jobs) {
             return false;
         }
-        let mut done = [watch_fd(wake), exit];
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if !matches!(
-            poll_hangup(&mut done, remaining.as_millis() as i32),
-            Ok(false)
-        ) {
-            ended(&done[1]);
+        let Ok(closed) = ipc::wait_closed(&[wake], Some(exit), Some(remaining)) else {
+            return false;
+        };
+        if closed.process {
+            release();
+        }
+        if closed.any() {
             return false;
         }
         if self.interrupt(true, jobs) {
-            let _ = control.shutdown(Shutdown::Both);
+            release();
             return true;
         }
         false
@@ -662,12 +649,12 @@ impl Kernel {
         };
         self.interrupted.store(true, Ordering::Release);
         if force {
-            signal_group(cell.pid, libc::SIGKILL);
+            let _ = process::kill_group(cell.pid);
         } else if cell.armed {
             // While os.system waits, Python ignores SIGINT and would go on
             // with the cell. The worker answers this other signal afterwards.
-            let signal = if cell.can_wake && ignores_interrupts(cell.python.pid) {
-                DEFERRED_INTERRUPT
+            let signal = if cell.can_wake && process::ignores_interrupts(cell.python.pid) {
+                process::DEFERRED_INTERRUPT
             } else {
                 libc::SIGINT
             };
@@ -687,7 +674,8 @@ impl Kernel {
         // A second SIGINT could interrupt cleanup or cancel a task twice.
         let completion = Arc::clone(&cell.completion);
         drop(active);
-        if matches!(poll_hangup(&mut [watch_fd(&completion)], 250), Ok(false)) {
+        let limit = Some(Duration::from_millis(250));
+        if ipc::wait_closed(&[&completion], None, limit).is_ok_and(|closed| !closed.any()) {
             let active = self.executing.lock().unwrap();
             // A manual interrupt can outlive its cell. A later request can
             // reuse the same PID, but has its own completion socket.
@@ -699,15 +687,6 @@ impl Kernel {
         }
         true
     }
-}
-
-fn ignores_interrupts(pid: Pid) -> bool {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("SigIgn:"))
-        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-        .is_some_and(|mask| mask & (1 << (libc::SIGINT - 1)) != 0)
 }
 
 /// End the processes that a cell started, as Ctrl-C does in a terminal, and
@@ -763,31 +742,4 @@ fn native_output_keeps_its_start_and_end() {
     assert!(missing && text.contains("\n[9 bytes left out]\n") && text.ends_with("xend"));
     assert_eq!(output.last.len(), STDERR_TAIL);
     assert_eq!(output.take(), None);
-}
-
-fn watch_fd(stream: &UnixStream) -> libc::pollfd {
-    libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLRDHUP,
-        revents: 0,
-    }
-}
-
-/// Whether the client has closed its connection or given up its request.
-pub fn disconnected(client: &UnixStream) -> std::io::Result<bool> {
-    poll_hangup(&mut [watch_fd(client)], 0)
-}
-
-fn poll_hangup(fds: &mut [libc::pollfd], timeout_ms: i32) -> std::io::Result<bool> {
-    loop {
-        // SAFETY: each pollfd refers to a live stream in the caller's scope.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
-        if n >= 0 {
-            return Ok(n > 0);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
 }

@@ -665,11 +665,9 @@ fn unix_millis() -> u64 {
 }
 
 fn opaque_id(prefix: &str) -> std::io::Result<String> {
-    let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(format!(
         "{prefix}{}",
-        bytes
+        crate::files::random()?
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
@@ -805,17 +803,11 @@ impl Jobs {
 
     fn run(&self, req: &Value, abandoned: Option<&AtomicBool>) -> Value {
         let mut command = match req.get("command") {
-            Some(Value::String(s)) => {
-                let mut c = Command::new("/bin/sh");
-                // The separator stops the shell reading a leading hyphen as its own options.
-                c.arg("-c").arg("--").arg(s);
-                c
-            }
             // A command can also be text that is not valid UTF-8.
-            Some(value @ Value::Object(_)) if os_string(value).is_some() => {
-                let mut c = Command::new("/bin/sh");
-                c.arg("-c").arg("--").args(os_string(value));
-                c
+            Some(value @ (Value::String(_) | Value::Object(_)))
+                if let Some(script) = os_string(value) =>
+            {
+                process::shell(&script)
             }
             Some(Value::Array(args))
                 if !args.is_empty() && args.iter().all(|arg| os_string(arg).is_some()) =>
@@ -1010,9 +1002,7 @@ impl Jobs {
             },
         );
         if let Err(err) = state.persist() {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
+            let _ = process::kill_group(pid);
             let _ = child.wait();
             state.jobs.remove(&id);
             if let Some(label) = route {
@@ -1506,8 +1496,7 @@ impl Jobs {
             return run_changed();
         }
         if let Some(group) = leftover {
-            // SAFETY: the unreaped leader keeps this group ID reserved.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+            let _ = process::kill_group(group);
             return json!({"ok":true,"text":format!("job {id}: its background processes were ended"),"id":id});
         }
         if job.status != "running" {
@@ -1517,11 +1506,8 @@ impl Jobs {
             return error("job process is no longer available for cancellation");
         }
         // Each child starts its own process group, so its descendants are signalled too.
-        if unsafe { libc::kill(-job.pid, libc::SIGKILL) } != 0 {
-            return error(format!(
-                "cancel failed: {}",
-                std::io::Error::last_os_error()
-            ));
+        if let Err(err) = process::kill_group(job.pid) {
+            return error(format!("cancel failed: {err}"));
         }
         job.cancelled = true;
         self.shared.changed.notify_all();
@@ -1641,15 +1627,12 @@ impl Jobs {
         state.closed = true;
         if requested {
             for group in state.leftovers.values() {
-                // SAFETY: the unreaped leader keeps this group ID reserved.
-                unsafe { libc::kill(-group, libc::SIGKILL) };
+                let _ = process::kill_group(*group);
             }
         }
         for job in state.jobs.values_mut().filter(|j| j.status == "running") {
             if job.pid > 0 {
-                unsafe {
-                    libc::kill(-job.pid, libc::SIGKILL);
-                }
+                let _ = process::kill_group(job.pid);
             }
             job.cancelled = true;
         }
@@ -2246,8 +2229,7 @@ mod tests {
         let pid = jobs.shared.state.lock().unwrap().jobs[&id].pid;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-            if name.trim() == "sleep" {
+            if process::program_name(pid) == "sleep" {
                 break;
             }
             assert!(Instant::now() < deadline, "job did not reach sleep");

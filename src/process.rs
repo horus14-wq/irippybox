@@ -1,163 +1,90 @@
 //! Find and signal processes without ever hitting a reused process ID.
-use std::fs;
+#[cfg(target_os = "linux")]
+#[path = "process/linux.rs"]
+mod system;
+#[cfg(target_os = "macos")]
+#[path = "process/macos.rs"]
+mod system;
+
+#[cfg(target_os = "macos")]
+pub use system::guard;
+pub use system::{
+    DEFERRED_INTERRUPT, Handle, Moment, Process, detach, environment, folder, ignores_interrupts,
+    image, look_up, program_name, tie,
+};
+
+use std::ffi::OsStr;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 pub type Pid = libc::pid_t;
 
-/// A process that has not exited, as /proc described it at one moment.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Process {
-    pub pid: Pid,
-    /// Clock ticks since boot. Together with the ID it names one process.
-    pub started: u64,
+/// The shell for commands that are given as text.
+pub const SHELL: &str = "/bin/sh";
+
+pub fn shell(script: &OsStr) -> Command {
+    let mut command = Command::new(SHELL);
+    // The separator stops the shell reading a leading hyphen as its own options.
+    command.arg("-c").arg("--").arg(script);
+    command
 }
 
-fn parse_stat(pid: Pid, stat: &[u8]) -> Option<Process> {
-    let stat = String::from_utf8_lossy(stat);
-    // A program name can contain spaces and parentheses.
-    let (_, fields) = stat.rsplit_once(')')?;
-    let fields: Vec<_> = fields.split_whitespace().collect();
-    // Threads can outlive the first one, which then looks like a zombie.
-    let threads: i64 = fields.get(17)?.parse().ok()?;
-    if matches!(*fields.first()?, "Z" | "X" | "x") && threads <= 1 {
-        return None;
+impl Handle {
+    /// Wait for the process to exit. Without a limit this waits forever.
+    pub fn wait(&self, limit: Option<Duration>) -> bool {
+        crate::ipc::poll(&mut [crate::ipc::readable(self)], limit).unwrap_or(false)
     }
-    Some(Process {
-        pid,
-        started: fields.get(19)?.parse().ok()?,
-    })
-}
-
-pub fn look_up(pid: Pid) -> Option<Process> {
-    parse_stat(pid, &fs::read(format!("/proc/{pid}/stat")).ok()?)
-}
-
-fn matching(selected: impl Fn(Pid) -> bool) -> Vec<Process> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|pid| selected(*pid))
-        .filter_map(look_up)
-        .collect()
 }
 
 /// The processes of a group that still run.
 pub fn in_group(group: Pid) -> Vec<Process> {
     // SAFETY: getpgid only takes a process ID. It fails for one that is gone.
-    matching(|pid| unsafe { libc::getpgid(pid) } == group)
+    system::matching(|pid| unsafe { libc::getpgid(pid) } == group)
 }
 
 /// The processes of a session that still run, whatever group they are in.
 pub fn in_session(session: Pid) -> Vec<Process> {
     // SAFETY: getsid only takes a process ID. It fails for one that is gone.
-    matching(|pid| unsafe { libc::getsid(pid) } == session)
+    system::matching(|pid| unsafe { libc::getsid(pid) } == session)
 }
 
-/// Tells the processes from before and after it apart. The clock of
-/// `Process::started` is too coarse for that alone: a tick takes 10 ms.
-#[derive(Clone, Copy, Debug)]
-pub struct Moment {
-    tick: u64,
-    /// The newest process ID. Linux hands them out in ascending order.
-    newest: Pid,
-}
-
-impl Moment {
-    pub fn now() -> Self {
-        let mut time = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: time is writable, and sysconf has no preconditions.
-        let ticks = unsafe {
-            libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut time);
-            libc::sysconf(libc::_SC_CLK_TCK)
-        };
-        let ticks = u64::try_from(ticks).unwrap_or(100);
-        Self {
-            tick: time.tv_sec as u64 * ticks + time.tv_nsec as u64 * ticks / 1_000_000_000,
-            newest: fs::read_to_string("/proc/loadavg")
-                .ok()
-                .and_then(|text| text.split_whitespace().last()?.parse().ok())
-                .unwrap_or(0),
-        }
-    }
-
-    pub fn is_before(&self, process: &Process) -> bool {
-        process.started > self.tick || process.started == self.tick && process.pid > self.newest
+/// Kill all processes of a group. The caller has not reaped its leader yet,
+/// which keeps the ID from being reused.
+pub fn kill_group(group: Pid) -> io::Result<()> {
+    // SAFETY: kill has no memory preconditions.
+    if unsafe { libc::kill(-group, libc::SIGKILL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
-/// A lasting reference to one process. A later process that gets the same ID
-/// is never signalled through it.
-#[derive(Debug)]
-pub struct Handle(OwnedFd);
+/// The process that started this one.
+pub fn parent() -> Pid {
+    // SAFETY: getppid has no preconditions.
+    unsafe { libc::getppid() }
+}
 
-impl Handle {
-    pub fn open(process: Process) -> Option<Self> {
-        let handle = Self::of(process.pid).ok()?;
-        // The ID can have changed hands before the handle was opened.
-        (look_up(process.pid)? == process).then_some(handle)
-    }
-
-    /// Refer to whatever process has this ID now, such as an unreaped child.
-    pub fn of(pid: Pid) -> io::Result<Self> {
-        // SAFETY: the call takes two integers and returns a new descriptor,
-        // which nothing else owns yet.
-        unsafe {
-            let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self(OwnedFd::from_raw_fd(fd as i32)))
-        }
-    }
-
-    pub fn signal(&self, signal: libc::c_int) {
-        // SAFETY: the descriptor is live and a null siginfo is allowed.
-        unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            );
-        }
-    }
-
-    /// Wait for the process to exit. Without a limit this waits forever.
-    pub fn wait(&self, limit: Option<Duration>) -> bool {
-        let end = limit.map(|limit| Instant::now() + limit);
-        loop {
-            let timeout = end.map_or(-1, |end| {
-                let left = end.saturating_duration_since(Instant::now());
-                i32::try_from(left.as_millis()).unwrap_or(i32::MAX)
-            });
-            let mut poll = libc::pollfd {
-                fd: self.0.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: poll points to a single valid pollfd.
-            let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
-            if ready >= 0 {
-                return ready > 0;
-            }
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                return false;
+/// Undo ignored and blocked signals, which programs inherit from whoever
+/// started them. Otherwise no job or cell could be interrupted. Call this
+/// before the first thread starts.
+pub fn restore_signals() {
+    // SAFETY: the structures are plain data for which zero is valid, and all
+    // calls get live pointers. No other thread runs yet.
+    unsafe {
+        // Rust itself ignores SIGPIPE and restores it in each child.
+        for signal in (1..=64).filter(|signal| *signal != libc::SIGPIPE) {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &raw mut action) == 0
+                && action.sa_sigaction == libc::SIG_IGN
+            {
+                libc::signal(signal, libc::SIG_DFL);
             }
         }
-    }
-}
-
-impl AsRawFd for Handle {
-    fn as_raw_fd(&self) -> i32 {
-        self.0.as_raw_fd()
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
     }
 }
 
@@ -194,21 +121,6 @@ pub fn exit_status(pid: Pid, block: bool) -> io::Result<Option<i32>> {
             return Err(error);
         }
     }
-}
-
-#[test]
-fn stat_fields_survive_odd_names_and_skip_the_dead() {
-    let fields = |state: &str, threads: u8| {
-        format!("7 (a) (b c) {state} 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 {threads} 18 4242 99")
-    };
-    let alive = Some(Process {
-        pid: 7,
-        started: 4242,
-    });
-    assert_eq!(parse_stat(7, fields("S", 1).as_bytes()), alive);
-    assert_eq!(parse_stat(7, fields("Z", 2).as_bytes()), alive);
-    assert_eq!(parse_stat(7, fields("Z", 1).as_bytes()), None);
-    assert_eq!(parse_stat(7, b"nothing"), None);
 }
 
 #[test]
@@ -258,4 +170,25 @@ fn a_handle_refers_to_one_process() {
     assert_eq!(exit_status(pid, true).unwrap(), Some(-libc::SIGTERM));
     assert!(in_group(pid).is_empty());
     child.wait().unwrap();
+}
+
+#[test]
+fn a_process_shows_its_program_folder_and_first_variables() {
+    let own = std::process::id() as Pid;
+    let here = std::env::current_dir().unwrap();
+    let identity = crate::files::identity(&here);
+    assert_eq!(folder(own), Some((here, identity)));
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .env("IRIPPYBOX_TEST_MARK", "seen")
+        .spawn()
+        .unwrap();
+    let pid = child.id() as Pid;
+    let (name, variables) = (program_name(pid), environment(pid));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(name, "sleep");
+    let mut variables = variables.split(|byte| *byte == 0);
+    assert!(variables.any(|entry| entry == b"IRIPPYBOX_TEST_MARK=seen"));
+    assert!(program_name(pid).is_empty() && environment(pid).is_empty());
 }

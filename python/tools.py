@@ -4,7 +4,7 @@ import asyncio
 import atexit
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 import json
@@ -13,6 +13,7 @@ import re
 import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 from uuid import uuid4
@@ -124,10 +125,35 @@ def _exited(process):
     """Check without reaping, which keeps the ID of its process group taken."""
     if process.returncode is not None:
         return True
+    if sys.platform == "darwin":
+        # Python has waitid() there only from 3.13 on.
+        with closing(select.kqueue()) as queue:
+            exited = select.kevent(process.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
+            try:
+                return bool(queue.control([exited], 1, 0))
+            except ProcessLookupError:
+                return True
     try:
         return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:
         return True
+
+
+def _wait_for_hangup(pipe, seconds):
+    """Wait until no process has the other end of a pipe open."""
+    if sys.platform != "darwin":
+        poller = select.poll()
+        poller.register(pipe, 0)
+        poller.poll(seconds * 1000)
+        return
+    # poll() on macOS reports a hangup only together with unread data.
+    end = time.monotonic() + seconds
+    changes = [select.kevent(pipe, select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_CLEAR)]
+    with closing(select.kqueue()) as queue:
+        while (left := end - time.monotonic()) > 0:
+            if any(event.flags & select.KQ_EV_EOF for event in queue.control(changes, 1, left)):
+                return
+            changes = None
 
 
 class _StderrTail:
@@ -732,9 +758,7 @@ class _Connection:
             os.killpg(process.pid, signal.SIGTERM)
         # A hangup means that no process of the server has stdout open.
         end = time.monotonic() + 0.5
-        poller = select.poll()
-        poller.register(process.stdout, 0)
-        poller.poll(500)
+        _wait_for_hangup(process.stdout, 0.5)
         while not _exited(process) and time.monotonic() < end:
             time.sleep(0.005)
         with suppress(ProcessLookupError, PermissionError):

@@ -9,7 +9,7 @@
 [![Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20arm64-333)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
-![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B-000000?logo=rust&logoColor=white)
+![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-000000?logo=rust&logoColor=white)
 
 </div>
 

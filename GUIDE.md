@@ -30,7 +30,7 @@ or newer on the host. The worker starts `python3` by default. To use a virtual e
 to its absolute interpreter path before starting the session. Use a permanent location for
 the binary before registering an agent.
 
-**From a source checkout**, use Rust 1.88 or newer.
+**From a source checkout**, use Rust 1.89 or newer.
 
 ```sh
 cargo build --locked

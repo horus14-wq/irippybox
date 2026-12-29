@@ -232,6 +232,7 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "getrandom",
  "libc",
  "serde",
  "serde_json",

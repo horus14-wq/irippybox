@@ -273,10 +273,11 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), original)
 
     def test_missing_default_configs_are_created_only_on_apply(self):
+        settings = "Library/Application Support" if sys.platform == "darwin" else ".config"
         for client, relative in (
             ("claude", ".claude.json"),
             ("cursor", ".cursor/mcp.json"),
-            ("claude-desktop", ".config/Claude/claude_desktop_config.json"),
+            ("claude-desktop", f"{settings}/Claude/claude_desktop_config.json"),
             ("pi", ".pi/agent/mcp.json"),
             ("gemini", ".gemini/settings.json"),
             ("devin", ".config/devin/mcp_config.json"),

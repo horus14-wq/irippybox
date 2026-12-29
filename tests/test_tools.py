@@ -1,12 +1,13 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -403,15 +404,15 @@ class MCPTests(unittest.TestCase):
     def test_a_server_ends_with_the_processes_it_started(self):
         with self.configured(TEST_MCP_MODE="modern") as (helpers, _, _):
             result = asyncio.run(helpers.mcp.call("stub.child"))
-            child = Path(f"/proc/{json.loads(result['content'][0]['text'])['pid']}/cmdline")
-            self.assertTrue(child.read_bytes())
+            show = ["ps", "-o", "stat=", "-p", str(json.loads(result["content"][0]["text"])["pid"])]
+            state = lambda: subprocess.run(show, capture_output=True, text=True).stdout.strip()
+            self.assertNotIn(state()[:1], ("", "Z"))
             helpers.mcp.close()
             deadline = time.monotonic() + 5
-            # The file can go at any moment. It is empty while the child waits to be reaped.
-            with suppress(FileNotFoundError, ProcessLookupError):
-                while child.read_bytes():
-                    self.assertLess(time.monotonic(), deadline, "the child still runs")
-                    time.sleep(0.02)
+            # A dead child can wait to be reaped.
+            while state()[:1] not in ("", "Z"):
+                self.assertLess(time.monotonic(), deadline, "the child still runs")
+                time.sleep(0.02)
 
     def test_startup_failure_includes_helper_stderr(self):
         with self.configured(TEST_MCP_MODE="startup_failure") as (helpers, _, _):

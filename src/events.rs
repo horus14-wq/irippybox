@@ -2,10 +2,7 @@
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::ffi::CString;
 use std::fs::File;
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,9 +11,10 @@ static HISTORY: OnceLock<Mutex<History>> = OnceLock::new();
 const CAPACITY: usize = 1024;
 
 pub fn nonce() -> Result<String> {
-    let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
+    Ok(format!(
+        "{:032x}",
+        u128::from_ne_bytes(crate::files::random()?)
+    ))
 }
 
 pub fn now() -> u64 {
@@ -49,24 +47,11 @@ fn stamp(path: &str) -> Result<Option<FileStamp>> {
             !matches!(part, "" | "." | ".."),
             "expected a relative workspace path"
         );
-        let component = CString::new(part)?;
         let last = parts.peek().is_none();
-        let flags = libc::O_CLOEXEC
-            | libc::O_NOFOLLOW
-            | libc::O_PATH
-            | if last { 0 } else { libc::O_DIRECTORY };
-        // SAFETY: anchor the lookup to the live descriptor. O_PATH reads no
-        // file content and never blocks opening a FIFO.
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), component.as_ptr(), flags) };
-        if fd < 0 {
-            let error = std::io::Error::last_os_error();
-            if last && error.kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
-            }
-            return Err(error.into());
-        }
-        // SAFETY: openat returned a new owned descriptor.
-        dir = unsafe { File::from_raw_fd(fd) };
+        dir = match crate::files::look_at(&dir, part, !last) {
+            Err(error) if last && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            component => component?,
+        };
     }
     let m = dir.metadata()?;
     ensure!(m.is_file(), "watch a regular workspace file");

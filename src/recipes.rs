@@ -1,11 +1,10 @@
+use crate::files::open_at;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::ffi::CString;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 
 const MAX_RECIPE_BYTES: u64 = 256 * 1024;
@@ -19,21 +18,6 @@ fn checked_name(name: &str) -> Result<()> {
         bail!("recipe name must contain only ASCII letters, digits, underscores or hyphens");
     }
     Ok(())
-}
-
-fn open_at(parent: &File, name: &str, directory: bool) -> Result<File> {
-    let name = CString::new(name)?;
-    let flags = libc::O_RDONLY
-        | libc::O_CLOEXEC
-        | libc::O_NOFOLLOW
-        | libc::O_NONBLOCK
-        | if directory { libc::O_DIRECTORY } else { 0 };
-    // openat anchors each component to the already-open parent and rejects symlinks.
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Only read ordinary loose refs under this workspace. No hooks, filters,
@@ -155,7 +139,7 @@ fn fingerprint(
     digest.update(crate::profile::scope().ok()?);
     let mut budget = 128 * 1024 * 1024_u64;
     let executable = if check.command.is_string() {
-        "/bin/sh"
+        crate::process::SHELL
     } else {
         check.command[0].as_str()?
     };
