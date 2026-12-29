@@ -676,8 +676,17 @@ mod tests {
              if [ -f {dir}/page ]; then cat {dir}/page; exit 0; fi\n\
              printf '{{\"items\":[],\"cursor\":0,\"deadline_ms\":{deadline}}}\\n'\nexit 0\nfi\n\
              code=0\nif [ -f {dir}/code ]; then read -r code < {dir}/code; fi\nexit \"${{code:-0}}\"\n",
-            dir = dir.display()
+            dir = dir.display().to_string().replace('\\', "/")
         );
+        if cfg!(windows) {
+            // Windows starts no scripts of Unix shells, but its own can do it.
+            let start = dir.join("mairc.cmd");
+            let shell = crate::process::shell("".as_ref()).unwrap();
+            let line = format!("@{:?} \"%~dp0mairc\" %*\r\n", shell.get_program());
+            std::fs::write(&path, script).unwrap();
+            std::fs::write(&start, line.replace(r"\\", r"\")).unwrap();
+            return start;
+        }
         let status = Command::new("/bin/sh")
             .args([
                 "-c",

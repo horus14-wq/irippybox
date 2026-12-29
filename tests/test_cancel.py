@@ -4,7 +4,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import select
 import signal
 import subprocess
 import sys
@@ -14,8 +13,11 @@ import unittest
 from unittest import mock
 import uuid
 
+from support import Lines
+
 
 ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = sys.platform == "win32"
 SPEC = importlib.util.spec_from_file_location("irippybox_cancel_sdk", ROOT / "python/irippybox/__init__.py")
 sdk = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sdk)
@@ -55,7 +57,7 @@ class Peer:
     def __init__(self, argv, cwd, env):
         self.process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self.buffer = b""
+        self.lines = Lines(self.process.stdout)
         self.messages = []
 
     def send(self, message):
@@ -76,16 +78,12 @@ class Peer:
             for message in self.messages:
                 if message.get("id") == request_id:
                     return message
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+            line = self.lines.get(max(0, deadline - time.monotonic()))
+            if line is None:
                 raise AssertionError(f"no response for {request_id}; received {self.messages}")
-            data = os.read(self.process.stdout.fileno(), 65536)
-            if not data:
+            if not line:
                 raise AssertionError(f"MCP process exited; received {self.messages}")
-            self.buffer += data
-            while b"\n" in self.buffer:
-                line, self.buffer = self.buffer.split(b"\n", 1)
-                self.messages.append(json.loads(line))
+            self.messages.append(json.loads(line))
 
     def close(self):
         if self.process.stdin:
@@ -95,8 +93,7 @@ class Peer:
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait(timeout=2)
-        if self.process.stdout:
-            self.process.stdout.close()
+        self.lines.close()
 
 
 class CancellationTests(unittest.TestCase):
@@ -175,7 +172,11 @@ class CancellationTests(unittest.TestCase):
                                    cwd=self.cwd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             self.wait_marker("cli-ready", process)
-            process.send_signal(signal.SIGINT)
+            if WINDOWS:
+                # Python can send Ctrl-C only to all programs of a console.
+                process.terminate()
+            else:
+                process.send_signal(signal.SIGINT)
             process.communicate(timeout=5)
             self.assertEqual(self.wait_cell("preserved"), "42")
         finally:
@@ -197,6 +198,7 @@ class CancellationTests(unittest.TestCase):
         self.assertFalse((self.cwd / "queued-ran").exists())
         self.assertFalse({11, 12} & {message.get("id") for message in peer.messages}, peer.messages)
 
+    @unittest.skipIf(WINDOWS, "the stand-in for Python is a script with an interpreter line")
     def test_cancel_before_python_dispatch_preserves_worker(self):
         wrapper = self.cwd / "python-wrapper"
         wrapper.write_text(
@@ -253,9 +255,11 @@ class CancellationTests(unittest.TestCase):
         reply = peer.wait_id("after")["result"]
         self.assertEqual(reply["content"][0]["text"].strip(), "42 running cancelled")
 
+    @unittest.skipIf(WINDOWS, "Windows cannot hold signals back")
     def test_pending_interrupt_wakes_blocked_cell_without_losing_state(self):
         self.check_pending_interrupt(manual=False)
 
+    @unittest.skipIf(WINDOWS, "Windows cannot hold signals back")
     def test_manual_interrupt_wakes_blocked_cell_and_returns_interrupted_reply(self):
         self.check_pending_interrupt(manual=True)
 
@@ -299,6 +303,7 @@ finally:
         if not manual:
             self.assertNotIn(1, [message.get("id") for message in peer.messages])
 
+    @unittest.skipIf(WINDOWS, "Windows has no SIGURG")
     def test_async_cleanup_respects_existing_signal_handler(self):
         peer = self.peer()
         peer.call(1, """
@@ -339,6 +344,7 @@ finally:
         self.assertTrue(text.startswith("False\n"), text)
         self.assertIn("stopped by force, your variables are gone", text)
 
+    @unittest.skipIf(WINDOWS, "no program leaves its job object on Windows")
     def test_cancel_does_not_wait_for_detached_pipe_holder(self):
         peer = self.peer()
         holder = """
@@ -379,7 +385,8 @@ Path('pipe-done').touch()
             (self.cwd / "helper-release").write_text("go")
             cell.communicate(timeout=5)
             self.assertEqual(int(self.wait_cell(get_pid)), pid)
-            os.kill(pid, 0)
+            if not WINDOWS:
+                os.kill(pid, 0)
         finally:
             if cell.poll() is None:
                 cell.kill()

@@ -52,7 +52,20 @@ jobs:
       - name: Test the program
         if: ${{ !cancelled() }}
         timeout-minutes: 10
-        run: python -B -m unittest discover -s tests -p test_e2e.py -v
+        run: |
+          for name in $TESTS; do
+            (python -B -m unittest discover -s tests -p "test_$name.py" -v > "$name.log" 2>&1; echo "exit $?" >> "$name.log") &
+          done
+          wait
+          failed=0
+          for name in $TESTS; do
+            echo "== $name"
+            cat "$name.log"
+            tail -n 1 "$name.log" | grep -qx 'exit 0' || failed=1
+          done
+          exit $failed
+        env:
+          TESTS: e2e worker cancel events interactive tasks protocol
 
   mac:
     runs-on: macos-15-intel

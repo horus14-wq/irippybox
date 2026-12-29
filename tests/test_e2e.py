@@ -7,17 +7,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import queue
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 import unittest.mock
 import uuid
+
+from support import Lines
 
 WINDOWS = sys.platform == "win32"
 if not WINDOWS:
@@ -467,15 +467,7 @@ class Agent:
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.index = 0
         self.replies = {}
-        # Windows can wait for a pipe with a limit only on another thread.
-        self.lines = queue.SimpleQueue()
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        self.reader.start()
-
-    def _read(self):
-        assert self.process.stdout
-        for line in self.process.stdout:
-            self.lines.put(line)
+        self.lines = Lines(self.process.stdout)
 
     def send(self, name, **arguments):
         self.index += 1
@@ -488,10 +480,10 @@ class Agent:
 
     def receive(self, index):
         while index not in self.replies:
-            try:
-                reply = json.loads(self.lines.get(timeout=15))
-            except queue.Empty:
-                raise AssertionError(f"no reply to call {index}") from None
+            line = self.lines.get(15)
+            if not line:
+                raise AssertionError(f"no reply to call {index}")
+            reply = json.loads(line)
             self.replies[reply["id"]] = reply
         return self.replies.pop(index)
 
@@ -505,15 +497,14 @@ class Agent:
         return self.call("sessions", **arguments)["_meta"]["irippybox/details"]
 
     def close(self):
-        assert self.process.stdin and self.process.stdout
+        assert self.process.stdin
         self.process.stdin.close()
         try:
             self.process.wait(timeout=8)
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait()
-        self.reader.join(timeout=5)
-        self.process.stdout.close()
+        self.lines.close()
 
 
 class SessionCase(unittest.TestCase):
@@ -771,7 +762,7 @@ class LifetimeTests(SessionCase):
         if WINDOWS:
             cases = (("import subprocess, os; subprocess.Popen(['sleep', '12']); os.kill(os.getpid(), 9)",
                       "exited with code 9"),
-                     ("import ctypes; ctypes.windll.ntdll.NtTerminateProcess(-1, 0xC0000005 - (1 << 32))",
+                     ("import ctypes; ctypes.windll.ntdll.NtTerminateProcess(ctypes.c_void_p(-1), 0xC0000005 - (1 << 32))",
                       "access violation"))
         else:
             cases = (("import os, time\nif os.fork() == 0: time.sleep(12)\ntime.sleep(0.2); os.kill(os.getpid(), 9)",

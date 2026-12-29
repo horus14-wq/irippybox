@@ -25,13 +25,14 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, OpenJobObjectW,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_SET_ATTRIBUTES};
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess,
     GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -231,40 +232,53 @@ pub fn restore_signals() {
 /// The job objects of the children, by the ID of the child.
 static GROUPS: LazyLock<Mutex<HashMap<Pid, OwnedHandle>>> = LazyLock::new(Mutex::default);
 
-fn limit(group: &OwnedHandle, flags: u32) -> io::Result<()> {
+/// Tells a child the name of its job object.
+const GROUP: &str = "IRIPPYBOX_GROUP";
+
+/// Own a job object that was created or opened.
+fn job(handle: HANDLE) -> io::Result<OwnedHandle> {
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the callers pass a new handle that nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Switch some limits on or off and leave the others.
+fn limit(group: &OwnedHandle, flags: u32, on: bool) -> io::Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = flags;
+    let size = size_of_val(&limits) as u32;
+    let job = group.as_raw_handle();
     // SAFETY: the handle is live and the structure valid for its size.
     let set = unsafe {
-        SetInformationJobObject(
-            group.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            size_of_val(&limits) as u32,
-        )
+        let class = JobObjectExtendedLimitInformation;
+        let data = (&raw mut limits).cast();
+        QueryInformationJobObject(job, class, data, size, null_mut()) != 0 && {
+            let current = &mut limits.BasicLimitInformation.LimitFlags;
+            *current = if on {
+                *current | flags
+            } else {
+                *current & !flags
+            };
+            SetInformationJobObject(job, class, (&raw const limits).cast(), size) != 0
+        }
     };
-    if set == 0 {
+    if !set {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-/// Start a child that dies with this process, and so do its descendants
-/// unless they ask to break away. Call this only on the thread that
-/// `spawn_child` keeps for it.
+/// Start a child that dies with this process, and so do its descendants. The
+/// programs of Git Bash break away wherever that is allowed, so it is not.
+/// Call this only on the thread that `spawn_child` keeps for it.
 pub fn start(mut command: Command) -> io::Result<Child> {
-    // SAFETY: the job object needs no name. Nothing else owns its handle.
-    let group = unsafe {
-        let handle = CreateJobObjectW(null(), null());
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        OwnedHandle::from_raw_handle(handle)
-    };
-    limit(
-        &group,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-    )?;
+    let number = u128::from_ne_bytes(crate::files::random()?);
+    let name = format!("irippybox-{number:032x}");
+    // SAFETY: the name ends with zero and the access is the default one.
+    let group = job(unsafe { CreateJobObjectW(null(), wide(OsStr::new(&name)).as_ptr()) })?;
+    limit(&group, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, true)?;
+    command.env(GROUP, name);
     let mut groups = GROUPS.lock().unwrap();
     groups.retain(|_, group| !members(group).is_empty());
     // It must not start others before it belongs to the job object.
@@ -286,21 +300,42 @@ pub fn start(mut command: Command) -> io::Result<Child> {
     Ok(child)
 }
 
-/// Start a child that outlives this process, and also the job object that an
-/// agent can keep its programs in, if that allows it.
+/// The job object of the session that this process runs in, if any.
+fn enclosing() -> Option<OwnedHandle> {
+    let name = wide(&std::env::var_os(GROUP)?);
+    let access = JOB_OBJECT_QUERY | JOB_OBJECT_SET_ATTRIBUTES;
+    // SAFETY: the name ends with zero.
+    job(unsafe { OpenJobObjectW(access, 0, name.as_ptr()) }).ok()
+}
+
+/// Start a child that outlives this process, the session it runs in and also
+/// the job object that an agent can keep its programs in, if that allows it.
 pub fn start_detached(mut command: Command) -> io::Result<Child> {
     for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
         // The child would hold the connection to the agent open.
         // SAFETY: only a flag of a handle changes, and a wrong one is refused.
         unsafe { SetHandleInformation(GetStdHandle(stream), HANDLE_FLAG_INHERIT, 0) };
     }
+    command.env_remove(GROUP);
     command.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
-    match command.spawn() {
-        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-            command.creation_flags(CREATE_NO_WINDOW).spawn()
+    let group = enclosing();
+    let allow = |on| {
+        if let Some(group) = &group {
+            let _ = limit(group, JOB_OBJECT_LIMIT_BREAKAWAY_OK, on);
         }
-        result => result,
+    };
+    // Another start in the same session can take the permission away between
+    // the two calls.
+    for _ in 0..5 {
+        allow(true);
+        let child = command.spawn();
+        allow(false);
+        match child {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {}
+            result => return result,
+        }
     }
+    command.creation_flags(CREATE_NO_WINDOW).spawn()
 }
 
 /// Every child leads a group here.
@@ -368,7 +403,7 @@ pub fn kill_session(session: Pid) {
 /// Let what is left of a group outlive this process.
 pub fn let_go(group: Pid) {
     if let Some(group) = GROUPS.lock().unwrap().get(&group) {
-        let _ = limit(group, JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        let _ = limit(group, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, false);
     }
 }
 

@@ -2312,15 +2312,24 @@ mod tests {
         let (text, directory) = run(json!({"op":"run","command":show}));
         let text = text.as_str().unwrap().to_owned();
         assert!(text.starts_with("true true true cat cat 0 noninteractive\n"));
-        assert!(text.contains(here.to_str().unwrap()));
+        // Git Bash writes paths in its own way and sets HOME itself.
+        let (shown, home, root) = if cfg!(windows) {
+            (here.file_name().unwrap(), "", r"C:\")
+        } else {
+            (here.as_os_str(), "none", "/")
+        };
+        assert!(text.contains(shown.to_str().unwrap()), "{text}");
         assert_eq!(directory, ".");
         let (text, directory) = run(json!({"op":"run","command":show,"cwd":here.join("src"),
             "env":[["EDITOR","ed"],["HOME",null],["PAGER",{"base64":STANDARD.encode(b"\xff")}]]}));
         let text = text.as_str().unwrap().to_owned();
-        assert!(text.starts_with("true ed true \u{fffd} cat 0 noninteractive\n"));
-        assert!(text.ends_with("/src\nnone"));
+        assert!(
+            text.starts_with("true ed true \u{fffd} cat 0 noninteractive\n"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("/src\n{home}")), "{text}");
         assert_eq!(directory, "src");
-        let (_, directory) = run(json!({"op":"run","command":["true"],"cwd":"/"}));
+        let (_, directory) = run(json!({"op":"run","command":["true"],"cwd":root}));
         assert_eq!(directory, "(outside the project)");
         for wrong in [
             json!({"cwd":"src"}),

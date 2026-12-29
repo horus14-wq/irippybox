@@ -165,7 +165,10 @@ impl NativeOutput {
         }
         bytes.extend(std::mem::take(&mut self.tail));
         self.bytes = 0;
-        let text = String::from_utf8_lossy(&bytes).trim_end().to_owned();
+        let mut text = String::from_utf8_lossy(&bytes).trim_end().to_owned();
+        if cfg!(windows) {
+            text = text.replace("\r\n", "\n");
+        }
         Some((text, missing > 0))
     }
 }
