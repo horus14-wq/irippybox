@@ -531,6 +531,14 @@ class SessionCase(unittest.TestCase):
         for name in self.cli("sessions")["sessions"]:
             self.cli(f"--session={name}", "stop", check=False)
 
+    def copy_of_program(self):
+        """A copy for sessions of this test, in a folder of its own."""
+        # Windows can hold the file of a program for a moment after its end.
+        directory = tempfile.TemporaryDirectory(prefix="irippybox-copy-", ignore_cleanup_errors=WINDOWS)
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(self.stop_all)
+        return Path(shutil.copy2(self.binary, Path(directory.name).resolve() / self.binary.name))
+
     def agent(self, chat=None, *args, binary=None, **env):
         if chat:
             env["CLAUDE_CODE_SESSION_ID"] = chat
@@ -1046,8 +1054,7 @@ class SessionChoiceTests(SessionCase):
         self.assertNotIn("completions", agent.call("jobs")["structuredContent"])
 
     def test_builds_with_the_same_version_can_be_told_apart(self):
-        other = self.cwd / self.binary.name
-        shutil.copy2(self.binary, other)
+        other = self.copy_of_program()
         # Bytes after the program do not change how it runs, only its identity.
         with other.open("ab") as file:
             file.write(b"another build")
@@ -1083,20 +1090,14 @@ class SessionChoiceTests(SessionCase):
                 self.assertIn(expected, line)
 
     def test_a_server_survives_an_upgrade_of_its_executable(self):
-        # Windows can hold the file of a program for a moment after its end.
-        directory = tempfile.TemporaryDirectory(prefix="irippybox-installed-", ignore_cleanup_errors=WINDOWS)
-        self.addCleanup(directory.cleanup)
-        self.addCleanup(self.stop_all)
-        folder = Path(directory.name).resolve()
-        installed = folder / self.binary.name
-        shutil.copy2(self.binary, installed)
+        installed = self.copy_of_program()
         agent = self.agent("one", binary=installed)
         self.assertTrue(agent.sessions()["own"])
-        newer = folder / "irippybox.new"
+        newer = installed.with_name("irippybox.new")
         shutil.copy2(self.binary, newer)
         if WINDOWS:
             # A running program can be renamed there, but not replaced.
-            installed.rename(folder / "irippybox.old")
+            installed.rename(installed.with_name("irippybox.old"))
         os.replace(newer, installed)
         self.assertEqual(agent.run("print(6 * 7)").strip(), "42")
 
