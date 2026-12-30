@@ -176,8 +176,10 @@ test("a timeout after CLI exit but before stdout closes remains a TimeoutError",
     import { spawn } from "node:child_process";
     const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 800)"], {
       stdio: ["ignore", "inherit", "ignore"],
-      // On Windows, any other child ends together with its Node.
+      // On Windows, any other child ends together with its Node, and the folder
+      // of a running program cannot be removed.
       detached: true,
+      cwd: "/",
     });
     holder.unref();
   `);
