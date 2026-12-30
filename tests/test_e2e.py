@@ -1083,15 +1083,20 @@ class SessionChoiceTests(SessionCase):
                 self.assertIn(expected, line)
 
     def test_a_server_survives_an_upgrade_of_its_executable(self):
-        installed = self.cwd / self.binary.name
+        # Windows can hold the file of a program for a moment after its end.
+        directory = tempfile.TemporaryDirectory(prefix="irippybox-installed-", ignore_cleanup_errors=WINDOWS)
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(self.stop_all)
+        folder = Path(directory.name).resolve()
+        installed = folder / self.binary.name
         shutil.copy2(self.binary, installed)
         agent = self.agent("one", binary=installed)
         self.assertTrue(agent.sessions()["own"])
-        newer = self.cwd / "irippybox.new"
+        newer = folder / "irippybox.new"
         shutil.copy2(self.binary, newer)
         if WINDOWS:
             # A running program can be renamed there, but not replaced.
-            installed.rename(self.cwd / "irippybox.old")
+            installed.rename(folder / "irippybox.old")
         os.replace(newer, installed)
         self.assertEqual(agent.run("print(6 * 7)").strip(), "42")
 
