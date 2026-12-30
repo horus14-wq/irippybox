@@ -1,11 +1,11 @@
-use crate::files::open_at;
+use crate::files::{here, mode, open_at};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 const MAX_RECIPE_BYTES: u64 = 256 * 1024;
 
@@ -33,7 +33,7 @@ pub fn revision() -> Option<String> {
         f.take(1025).read_to_string(&mut value).ok()?;
         Some(value.trim().to_owned())
     }
-    let mut dir = open_at(&File::open(".").ok()?, ".git", true).ok()?;
+    let mut dir = open_at(&here().ok()?, ".git", true).ok()?;
     let head = read(&dir, "HEAD")?;
     let hash = if let Some(target) = head.strip_prefix("ref: refs/heads/") {
         dir = open_at(&dir, "refs", true).ok()?;
@@ -77,7 +77,7 @@ fn execution(name: &str, source: &str, args: &[String]) -> Result<Value> {
 
 fn source(name: &str, extension: &str) -> Result<Vec<u8>> {
     checked_name(name)?;
-    let cwd = File::open(".").context("open current directory")?;
+    let cwd = here().context("open current directory")?;
     let config = open_at(&cwd, ".irippybox", true).context("open .irippybox directory")?;
     let recipes = open_at(&config, "recipes", true).context("open recipes directory")?;
     let file = open_at(&recipes, &format!("{name}.{extension}"), false).context("open recipe")?;
@@ -139,13 +139,17 @@ fn fingerprint(
     digest.update(crate::profile::scope().ok()?);
     let mut budget = 128 * 1024 * 1024_u64;
     let executable = if check.command.is_string() {
-        crate::process::SHELL
+        crate::process::interpreter().to_str()?
     } else {
         check.command[0].as_str()?
     };
-    if !(executable.starts_with("/bin/") || executable.starts_with("/usr/bin/"))
-        || executable.split('/').any(|p| p == "..")
-    {
+    // Windows has no folders of its own for tools.
+    let known = if cfg!(windows) {
+        Path::new(executable).is_absolute()
+    } else {
+        executable.starts_with("/bin/") || executable.starts_with("/usr/bin/")
+    };
+    if !known || executable.split('/').any(|p| p == "..") {
         return None;
     }
     for (index, path) in std::iter::once(executable)
@@ -155,7 +159,7 @@ fn fingerprint(
         let mut file = if index == 0 {
             File::open(path).ok()?
         } else {
-            let mut dir = File::open(".").ok()?;
+            let mut dir = here().ok()?;
             let mut parts = path.split('/').peekable();
             while let Some(part) = parts.next() {
                 if matches!(part, "" | "." | "..") {
@@ -171,7 +175,7 @@ fn fingerprint(
         }
         digest.update((path.len() as u64).to_le_bytes());
         digest.update(path.as_bytes());
-        digest.update(meta.mode().to_le_bytes());
+        digest.update(mode(&meta).to_le_bytes());
         digest.update(meta.len().to_le_bytes());
         let n = if index > 0
             && let Some(files) = snapshots.as_mut()
@@ -233,7 +237,11 @@ pub fn verification(req: &Value) -> Result<Value> {
                 && req["item"].is_null(),
             "builtin json requires 1..128 inputs, without command, expected_checks or item"
         );
-        spec.command = json!(["/usr/bin/printf", "%s\\n"]);
+        spec.command = if cfg!(windows) {
+            json!([crate::process::image().to_string_lossy(), "lines"])
+        } else {
+            json!(["/usr/bin/printf", "%s\\n"])
+        };
         spec.expected_checks.clone_from(&spec.inputs);
     }
     let valid = |s: &str| !s.is_empty() && !s.contains('\0');

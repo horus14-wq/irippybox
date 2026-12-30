@@ -2,14 +2,14 @@
 
 Run Python cells in a persistent local interpreter, start shell jobs and inspect
 their logs from synchronous scripts or asyncio applications. The SDK uses the
-Python 3.11+ standard library and calls the local executable on Linux or macOS.
+Python 3.11+ standard library and calls the local executable on Linux, macOS or Windows.
 
 Download the matching executable and wheel from the
 [release page](https://github.com/horus14-wq/irippybox/releases). Install the wheel
 and put the executable on `PATH`, or set `IRIPPYBOX_BIN` to its absolute path.
 
 ```sh
-python3 -m pip install ./irippybox-0.9.0rc4-py3-none-any.whl
+python3 -m pip install ./irippybox-0.9.0rc5-py3-none-any.whl
 irippybox doctor
 ```
 

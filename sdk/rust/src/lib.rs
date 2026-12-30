@@ -34,8 +34,7 @@ pub use reply::{Error, Line, Reply, Result, Status};
 pub use serde_json::Value;
 
 use std::env;
-use std::fs::File;
-use std::io::Read;
+use std::io;
 use std::path::{self, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -97,7 +96,7 @@ impl SessionBuilder {
             Some(name) => name,
             None => {
                 let mut bytes = [0; 16];
-                File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                getrandom::fill(&mut bytes).map_err(io::Error::other)?;
                 format!("sdk_{:032x}", u128::from_le_bytes(bytes))
             }
         };
@@ -113,11 +112,9 @@ impl SessionBuilder {
             return Err(Error::InvalidInput("CLI timeout must be positive"));
         }
         transport::deadline(timeout)?;
-        let cwd = self
-            .cwd
-            .unwrap_or_else(|| PathBuf::from("."))
-            .canonicalize()?;
-        if !cwd.is_dir() {
+        // A canonical path on Windows has a prefix that many programs reject.
+        let cwd = path::absolute(self.cwd.unwrap_or_else(|| PathBuf::from(".")))?;
+        if !cwd.metadata()?.is_dir() {
             return Err(Error::InvalidInput("working directory must be a directory"));
         }
         let mut binary = self

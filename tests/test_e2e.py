@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
+import functools
 import hashlib
 import json
 import os
 from pathlib import Path
-import pwd
-import select
 import shutil
 import socket
 import subprocess
@@ -20,8 +18,17 @@ import unittest
 import unittest.mock
 import uuid
 
+from support import Lines
+
+WINDOWS = sys.platform == "win32"
+if not WINDOWS:
+    import fcntl
+    import pwd
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+# A shell command that lasts until this file has content, and then prints it.
+GATE = "while [ ! -s gate ]; do sleep 0.02; done; cat gate"
 
 
 def executable() -> Path:
@@ -298,8 +305,7 @@ class IrippyboxE2E(unittest.TestCase):
         self.assertEqual(listed["status"], "completed")
 
     def test_bounded_result_wait_preserves_active_job_and_wakes_on_exit(self):
-        os.mkfifo(self.cwd / "gate")
-        job = self.cli_json("bg", "cat gate")
+        job = self.cli_json("bg", GATE)
         job_id = str(job["id"])
         waiting = self.cli_json("result", job_id, "--wait-ms", "10")
         self.assertEqual(waiting["status"], "running")
@@ -326,8 +332,7 @@ class IrippyboxE2E(unittest.TestCase):
         self.assertTrue(original["run_id_guard"])
         self.wait_for_job(original["id"])
         self.cli("stop")
-        os.mkfifo(self.cwd / "gate")
-        current = self.cli_json("bg", "cat gate")
+        current = self.cli_json("bg", GATE)
         self.assertEqual(current["id"], original["id"])
         self.assertNotEqual(current["run_id"], original["run_id"])
         number = str(current["id"])
@@ -463,6 +468,7 @@ class Agent:
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.index = 0
         self.replies = {}
+        self.lines = Lines(self.process.stdout)
 
     def send(self, name, **arguments):
         self.index += 1
@@ -474,11 +480,11 @@ class Agent:
         return self.index
 
     def receive(self, index):
-        assert self.process.stdout
         while index not in self.replies:
-            if not select.select([self.process.stdout], [], [], 15)[0]:
+            line = self.lines.get(15)
+            if not line:
                 raise AssertionError(f"no reply to call {index}")
-            reply = json.loads(self.process.stdout.readline())
+            reply = json.loads(line)
             self.replies[reply["id"]] = reply
         return self.replies.pop(index)
 
@@ -492,14 +498,14 @@ class Agent:
         return self.call("sessions", **arguments)["_meta"]["irippybox/details"]
 
     def close(self):
-        assert self.process.stdin and self.process.stdout
+        assert self.process.stdin
         self.process.stdin.close()
         try:
             self.process.wait(timeout=8)
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait()
-        self.process.stdout.close()
+        self.lines.close()
 
 
 class SessionCase(unittest.TestCase):
@@ -544,21 +550,40 @@ class SessionCase(unittest.TestCase):
             time.sleep(0.02)
 
 
+@functools.cache
+def lister():
+    """A PowerShell that lists the sleeps for each line it gets. It takes long to start."""
+    script = ("while ($null -ne [Console]::In.ReadLine()) { Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" "
+              "| ForEach-Object { \"$($_.ProcessId) sleep $($_.CommandLine)\" }; '' }")
+    process = subprocess.Popen(["powershell", "-NoProfile", "-Command", script], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True)
+    # This closes its input, which ends it.
+    unittest.addModuleCleanup(process.__exit__, None, None, None)
+    return process
+
+
 def running(marker):
     """The processes whose command line has this marker, without their shells."""
-    listing = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True, check=True)
-    rows = [line.split() for line in listing.stdout.splitlines()]
+    if WINDOWS:
+        lister().stdin.write("\n")
+        lister().stdin.flush()
+        listing = list(iter(lister().stdout.readline, "\n"))
+    else:
+        listing = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True,
+                                 check=True).stdout.splitlines()
+    rows = [line.split() for line in listing]
     return [int(pid) for pid, *argv in rows if argv[:1] == ["sleep"] and marker in argv]
 
 
-RUN = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".irippybox/run"
+def run_folder():
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".irippybox/run"
 
 
 def addresses():
     """The addresses on which sessions listen."""
     if sys.platform == "linux":
         return [word[1:] for word in Path("/proc/net/unix").read_text().split() if word.startswith("@")]
-    return [path.read_text() for path in RUN.glob("*.lock")]
+    return [path.name.removesuffix(".lock").partition(".")[2] for path in run_folder().glob("*.lock")]
 
 
 @contextmanager
@@ -570,12 +595,10 @@ def listening(address):
             listener.listen()
             yield listener
             return
-        file = RUN / hashlib.sha256(address.encode()).hexdigest()[:16]
-        lock, name = file.with_suffix(".lock"), file.with_suffix(".sock")
-        with open(lock, "x") as held:
+        digest = hashlib.sha256(address.encode()).hexdigest()[:16]
+        lock, name = run_folder() / f"{digest}.{address}.lock", run_folder() / f"{digest}.sock"
+        with open(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            held.write(address)
-            held.flush()
             listener.bind(str(name))
             listener.listen()
             try:
@@ -615,6 +638,37 @@ class LifetimeTests(SessionCase):
         self.cli("--session=left", "stop")
         self.until(lambda: not running(marker), "stop left the child")
 
+    @unittest.skipUnless(WINDOWS, "only Windows has job objects")
+    def test_a_new_session_says_whether_it_ends_with_its_agent(self):
+        # An agent that keeps its programs in a job object, which ends with it.
+        agent = """
+import ctypes, subprocess, sys
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel.CreateJobObjectW.restype = kernel.GetCurrentProcess.restype = ctypes.c_void_p
+job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+limits = bytearray(144)
+limits[16:20] = int(sys.argv[1], 16).to_bytes(4, "little")
+assert kernel.SetInformationJobObject(job, 9, bytes(limits), len(limits)), ctypes.get_last_error()
+assert kernel.AssignProcessToJobObject(job, ctypes.c_void_p(kernel.GetCurrentProcess())), ctypes.get_last_error()
+subprocess.run(sys.argv[2:], check=True)
+"""
+        ends = "ends with the program that started it"
+        kill_on_close, breakaway = 0x2000, 0x800
+        for name, flags, bound in (("bound", kill_on_close, True), ("free", kill_on_close | breakaway, False)):
+            with self.subTest(name):
+                result = subprocess.run([sys.executable, "-c", agent, hex(flags), str(self.binary), "--json",
+                                         f"--session={name}", "exec", "1"], cwd=self.cwd, env=self.env, text=True,
+                                        capture_output=True, timeout=15, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                note = json.loads(result.stdout)["session_note"]
+                self.assertIn("Shell commands run in ", note)
+                self.assertEqual(ends in note, bound, note)
+                if bound:
+                    self.until(lambda: name not in self.cli("sessions")["sessions"], "the session outlived its agent")
+                else:
+                    self.assertIn(name, self.cli("sessions")["sessions"])
+
+    @unittest.skipIf(WINDOWS, "Windows does not move or delete the folder of a running program")
     def test_a_moved_or_deleted_folder_keeps_its_session_within_reach(self):
         top, folder = self.cwd, self.cwd / "project"
         folder.mkdir()
@@ -651,6 +705,7 @@ class LifetimeTests(SessionCase):
         del self.env["IRIPPYBOX_PYTHON"]
         self.assertEqual(self.cli("--session=python", "exec", "kept")["text"], "1")
 
+    @unittest.skipIf(WINDOWS, "the old Python is a script with an interpreter line")
     def test_an_old_python_is_named_with_what_is_needed(self):
         old = self.cwd / "old-python"
         old.write_text(f"#!{sys.executable}\nimport sys\nsys.version_info, sys.version = (3, 9, 6), '3.9.6 (old)'\n"
@@ -682,18 +737,20 @@ class LifetimeTests(SessionCase):
         first, second = self.agent("chat-one"), self.agent("chat-two")
         first.run("where = 'shared'", session="team")
         first.run("where = 'own session of the first'")
-        command = f"{self.binary} exec 'print(1)'; {self.binary} --json jobs"
+        binary = self.binary.as_posix()
+        command = f"{binary} exec 'print(1)'; {binary} --json jobs"
         inside = second.run(f"job = bg({command!r}); 0", session="team")
         self.assertIn("0", inside)
         self.until(lambda: self.cli("--session=team", "result", "1").get("status") != "running", "job hangs")
         text = second.run("print(jobs[1].stdout)", session="team")
         self.assertIn('"text":"job 1: running"', text)
         # The shared session has this job, and the first agent's own has none.
-        own = second.run(f"job = bg({f'{self.binary} --session=own jobs'!r}); 0", session="team")
+        own = second.run(f"job = bg({f'{binary} --session=own jobs'!r}); 0", session="team")
         self.assertIn("0", own)
         self.until(lambda: self.cli("--session=team", "result", "2").get("status") != "running", "job hangs")
         self.assertIn("any agent can use", second.run("print(jobs[2].stderr)", session="team"))
 
+    @unittest.skipIf(WINDOWS, "Windows passes on only the handles that a program chooses")
     def test_the_session_does_not_hold_descriptors_of_its_starter(self):
         with open(self.cwd / "lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -706,6 +763,7 @@ class LifetimeTests(SessionCase):
                                cwd=self.cwd, env=self.env, capture_output=True, timeout=10, check=True)
         self.assertEqual(piped.stdout, b"1\n")
 
+    @unittest.skipIf(WINDOWS, "Windows has no such signals")
     def test_the_session_does_not_inherit_ignored_or_blocked_signals(self):
         launcher = ("import os, signal, sys\n"
                     "for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP):\n"
@@ -730,9 +788,11 @@ class LifetimeTests(SessionCase):
         marker, earlier = self.marker(), self.marker()
         agent = self.agent(None, "--session=programs")
         agent.run(f"import asyncio, os, subprocess\nother = subprocess.Popen(['sleep', '{earlier}'])")
-        for start in (f"subprocess.run('sleep {marker}; true', shell=True)",
-                      f"os.system('sleep {marker}; true')",
-                      f"await (await asyncio.create_subprocess_shell('sleep {marker}; true')).wait()"):
+        # The second command keeps the shell running beside the program.
+        command = f"sleep {marker} & rem" if WINDOWS else f"sleep {marker}; true"
+        for start in (f"subprocess.run('{command}', shell=True)",
+                      f"os.system('{command}')",
+                      f"await (await asyncio.create_subprocess_shell('{command}')).wait()"):
             with self.subTest(start=start):
                 call = agent.send("execute", code=f"after = False\n{start}\nafter = True")
                 self.until(lambda: running(marker), "the program did not start")
@@ -743,12 +803,18 @@ class LifetimeTests(SessionCase):
         self.assertTrue(running(earlier), "an earlier program was stopped too")
 
     def test_the_end_of_python_is_noticed_at_once_and_explained(self):
-        cases = (("import os, time\nif os.fork() == 0: time.sleep(12)\ntime.sleep(0.2); os.kill(os.getpid(), 9)",
-                  "SIGKILL"),
-                 # A core limit of 1 keeps the crash reporter of the system out.
-                 ("import os, resource; resource.setrlimit(resource.RLIMIT_CORE, (1, 1)); os.kill(os.getpid(), 11)",
-                  "SIGSEGV"),
-                 ("import os; os.write(2, b'last words\\n'); os._exit(3)", "exited with code 3"))
+        if WINDOWS:
+            cases = (("import subprocess, os; subprocess.Popen(['sleep', '12']); os.kill(os.getpid(), 9)",
+                      "exited with code 9"),
+                     ("import ctypes; ctypes.windll.ntdll.NtTerminateProcess(ctypes.c_void_p(-1), 0xC0000005 - (1 << 32))",
+                      "access violation"))
+        else:
+            cases = (("import os, time\nif os.fork() == 0: time.sleep(12)\ntime.sleep(0.2); os.kill(os.getpid(), 9)",
+                      "SIGKILL"),
+                     # A core limit of 1 keeps the crash reporter of the system out.
+                     ("import os, resource; resource.setrlimit(resource.RLIMIT_CORE, (1, 1)); os.kill(os.getpid(), 11)",
+                      "SIGSEGV"))
+        cases += (("import os; os.write(2, b'last words\\n'); os._exit(3)", "exited with code 3"),)
         lost = {}
         for code, reason in cases:
             with self.subTest(reason=reason):
@@ -773,7 +839,8 @@ class LifetimeTests(SessionCase):
 
     def test_a_call_waits_while_an_ended_python_is_removed(self):
         # The child keeps the output open, which makes the removal take longer.
-        code = ("import os, pathlib, time\nif os.fork() == 0: time.sleep(5)\n"
+        child = "import subprocess; subprocess.Popen(['sleep', '5'])" if WINDOWS else "if os.fork() == 0: time.sleep(5)"
+        code = (f"import os, pathlib, time\n{child}\n"
                 "pathlib.Path('started{}').touch(); time.sleep(0.1); os._exit(3)")
         for turn in range(8):
             cell = subprocess.Popen([self.binary, "--session=removed", "exec", code.format(turn)], cwd=self.cwd,
@@ -794,8 +861,9 @@ class LifetimeTests(SessionCase):
         self.assertNotIn("ended", agent.run("print('again')"))
 
     def test_native_output_belongs_to_the_reply(self):
+        command = "echo child& echo error>&2" if WINDOWS else "echo child; echo error >&2"
         reply = self.cli("--session=native", "exec",
-                         "import subprocess\nprint('python')\n_ = subprocess.run('echo child; echo error >&2', shell=True)")
+                         f"import subprocess\nprint('python')\n_ = subprocess.run('{command}', shell=True)")
         self.assertEqual(reply["text"],
                          "python\n[Output of subprocesses and native code]\nchild\nerror")
         self.assertEqual(self.cli("--session=native", "exec", "print('next')")["text"].strip(), "next")
@@ -834,6 +902,7 @@ class LifetimeTests(SessionCase):
                           "import os; os.environ['EDITOR'] = 'ed'\nprint(sh('echo $EDITOR').stdout)")
         self.assertEqual(chosen["text"].strip(), "ed")
 
+    @unittest.skipIf(WINDOWS, "Windows has no process sessions")
     def test_cancel_ends_a_job_whose_descendant_left_its_group(self):
         marker = self.marker()
         leave = "import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])"
@@ -964,7 +1033,7 @@ class SessionChoiceTests(SessionCase):
     def test_a_watch_stays_with_the_session_of_its_job(self):
         agent = self.agent("one")
         gate = self.cwd / "gate"
-        agent.run(f"job = bg('until test -e {gate}; do sleep 0.02; done')")
+        agent.run(f"job = bg('until test -e {gate.as_posix()}; do sleep 0.02; done')")
         watched = agent.call("result", id=1, watch=True)
         self.assertIn("watching", watched["content"][1]["text"])
         agent.call("sessions", use="team")
@@ -977,7 +1046,7 @@ class SessionChoiceTests(SessionCase):
         self.assertNotIn("completions", agent.call("jobs")["structuredContent"])
 
     def test_builds_with_the_same_version_can_be_told_apart(self):
-        other = self.cwd / "irippybox"
+        other = self.cwd / self.binary.name
         shutil.copy2(self.binary, other)
         # Bytes after the program do not change how it runs, only its identity.
         with other.open("ab") as file:
@@ -994,6 +1063,7 @@ class SessionChoiceTests(SessionCase):
         self.assertIn(f"runs another irippybox build ({builds[1]}, this one is {builds[0]})", lines["theirs"])
         self.assertNotIn("build", lines["mine"])
 
+    @unittest.skipIf(WINDOWS, "Python has no Unix sockets on Windows")
     def test_a_session_without_details_says_whether_it_is_old_or_slow(self):
         probe = "probe_" + uuid.uuid4().hex
         self.cli(f"--session={probe}", "exec", "1")
@@ -1013,12 +1083,20 @@ class SessionChoiceTests(SessionCase):
                 self.assertIn(expected, line)
 
     def test_a_server_survives_an_upgrade_of_its_executable(self):
-        installed = self.cwd / "irippybox"
+        # Windows can hold the file of a program for a moment after its end.
+        directory = tempfile.TemporaryDirectory(prefix="irippybox-installed-", ignore_cleanup_errors=WINDOWS)
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(self.stop_all)
+        folder = Path(directory.name).resolve()
+        installed = folder / self.binary.name
         shutil.copy2(self.binary, installed)
         agent = self.agent("one", binary=installed)
         self.assertTrue(agent.sessions()["own"])
-        newer = self.cwd / "irippybox.new"
+        newer = folder / "irippybox.new"
         shutil.copy2(self.binary, newer)
+        if WINDOWS:
+            # A running program can be renamed there, but not replaced.
+            installed.rename(folder / "irippybox.old")
         os.replace(newer, installed)
         self.assertEqual(agent.run("print(6 * 7)").strip(), "42")
 

@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -223,9 +222,17 @@ fn mairc(
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
-    for key in ["HOME", "MAIRC_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+        .stderr(Stdio::null());
+    crate::process::lead_group(&mut command);
+    let system: &[&str] = if cfg!(windows) {
+        &["SYSTEMROOT", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]
+    } else {
+        &["HOME"]
+    };
+    for key in ["MAIRC_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"]
+        .iter()
+        .chain(system)
+    {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
@@ -669,8 +676,17 @@ mod tests {
              if [ -f {dir}/page ]; then cat {dir}/page; exit 0; fi\n\
              printf '{{\"items\":[],\"cursor\":0,\"deadline_ms\":{deadline}}}\\n'\nexit 0\nfi\n\
              code=0\nif [ -f {dir}/code ]; then read -r code < {dir}/code; fi\nexit \"${{code:-0}}\"\n",
-            dir = dir.display()
+            dir = dir.display().to_string().replace('\\', "/")
         );
+        if cfg!(windows) {
+            // Windows starts no scripts of Unix shells, but its own can do it.
+            let start = dir.join("mairc.cmd");
+            let shell = crate::process::shell("".as_ref()).unwrap();
+            let line = format!("@{:?} \"%~dp0mairc\" %*\r\n", shell.get_program());
+            std::fs::write(&path, script).unwrap();
+            std::fs::write(&start, line.replace(r"\\", r"\")).unwrap();
+            return start;
+        }
         let status = Command::new("/bin/sh")
             .args([
                 "-c",

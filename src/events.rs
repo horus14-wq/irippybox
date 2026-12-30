@@ -1,9 +1,8 @@
 //! A bounded, per-daemon event history. Reading never consumes job notices.
+use crate::files::{self, Stamp};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::os::unix::fs::MetadataExt;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,10 +10,7 @@ static HISTORY: OnceLock<Mutex<History>> = OnceLock::new();
 const CAPACITY: usize = 1024;
 
 pub fn nonce() -> Result<String> {
-    Ok(format!(
-        "{:032x}",
-        u128::from_ne_bytes(crate::files::random()?)
-    ))
+    Ok(format!("{:032x}", u128::from_ne_bytes(files::random()?)))
 }
 
 pub fn now() -> u64 {
@@ -29,18 +25,15 @@ struct History {
     epoch: String,
     latest: u64,
     rows: VecDeque<Value>,
-    paths: HashMap<String, (Option<FileStamp>, u64)>,
+    paths: HashMap<String, (Option<Stamp>, u64)>,
 }
 
-#[derive(PartialEq, Eq)]
-struct FileStamp(u64, u64, u64, i64, i64, i64, i64);
-
-fn stamp(path: &str) -> Result<Option<FileStamp>> {
+fn stamp(path: &str) -> Result<Option<Stamp>> {
     ensure!(
         !path.is_empty() && path.len() <= 1024,
         "expected relative file path"
     );
-    let mut dir = File::open(".")?;
+    let mut dir = files::here()?;
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
         ensure!(
@@ -48,22 +41,13 @@ fn stamp(path: &str) -> Result<Option<FileStamp>> {
             "expected a relative workspace path"
         );
         let last = parts.peek().is_none();
-        dir = match crate::files::look_at(&dir, part, !last) {
+        dir = match files::look_at(&dir, part, !last) {
             Err(error) if last && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             component => component?,
         };
     }
-    let m = dir.metadata()?;
-    ensure!(m.is_file(), "watch a regular workspace file");
-    Ok(Some(FileStamp(
-        m.dev(),
-        m.ino(),
-        m.size(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec(),
-    )))
+    ensure!(dir.metadata()?.is_file(), "watch a regular workspace file");
+    Ok(Some(Stamp::of(&dir)?))
 }
 
 pub fn init() -> Result<()> {

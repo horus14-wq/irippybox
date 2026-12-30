@@ -4,9 +4,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::io::Read;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::process::CommandExt;
-use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -284,13 +282,15 @@ fn os_string(value: &Value) -> Option<OsString> {
         Some(text) => text.as_bytes().to_vec(),
         None => STANDARD.decode(value["base64"].as_str()?).ok()?,
     };
-    (!bytes.contains(&0)).then(|| OsString::from_vec(bytes))
+    (!bytes.contains(&0))
+        .then(|| crate::files::from_bytes(bytes))
+        .flatten()
 }
 
 fn surroundings(req: &Value) -> Option<Surroundings> {
     let directory = match &req["cwd"] {
         Value::Null => None,
-        value => Some(os_string(value).filter(|path| path.as_bytes().starts_with(b"/"))?),
+        value => Some(os_string(value).filter(|path| Path::new(path).is_absolute())?),
     };
     let variables = match &req["env"] {
         Value::Null => Vec::new(),
@@ -302,7 +302,7 @@ fn surroundings(req: &Value) -> Option<Surroundings> {
                     return None;
                 };
                 let name = os_string(name)
-                    .filter(|name| !name.is_empty() && !name.as_bytes().contains(&b'='))?;
+                    .filter(|name| !name.is_empty() && !name.as_encoded_bytes().contains(&b'='))?;
                 let value = match value {
                     Value::Null => None,
                     value => Some(os_string(value)?),
@@ -807,7 +807,10 @@ impl Jobs {
             Some(value @ (Value::String(_) | Value::Object(_)))
                 if let Some(script) = os_string(value) =>
             {
-                process::shell(&script)
+                match process::shell(&script) {
+                    Ok(command) => command,
+                    Err(err) => return error(format!("failed to start command: {err}")),
+                }
             }
             Some(Value::Array(args))
                 if !args.is_empty() && args.iter().all(|arg| os_string(arg).is_some()) =>
@@ -957,8 +960,8 @@ impl Jobs {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
+        process::lead_group(&mut command);
         let mut child = match crate::spawn_child(command) {
             Ok(child) => child,
             Err(e) => return error(format!("failed to start command: {e}")),
@@ -1043,8 +1046,7 @@ impl Jobs {
                     if let Some(job) = shared.state.lock().unwrap().jobs.get_mut(&id) {
                         job.pid = 0;
                     }
-                    let exit = child.wait().ok();
-                    exit.and_then(|s| s.code().or_else(|| s.signal().map(|signal| -signal)))
+                    child.wait().ok().and_then(process::outcome)
                 }
             };
             let mut state = shared.state.lock().unwrap();
@@ -1625,9 +1627,11 @@ impl Jobs {
     pub fn shutdown(&self, requested: bool) -> anyhow::Result<()> {
         let mut state = self.shared.state.lock().unwrap();
         state.closed = true;
-        if requested {
-            for group in state.leftovers.values() {
+        for group in state.leftovers.values() {
+            if requested {
                 let _ = process::kill_group(*group);
+            } else {
+                process::let_go(*group);
             }
         }
         for job in state.jobs.values_mut().filter(|j| j.status == "running") {
@@ -1884,6 +1888,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::process::until;
 
     #[test]
@@ -2220,6 +2225,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn shutdown_drains_output_before_marking_interrupted() {
         let jobs = Jobs::new();
@@ -2235,6 +2241,7 @@ mod tests {
         assert_eq!(result["text"], "ready");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_cancelled_job_ends_while_an_escaped_process_holds_its_pipes() {
         let jobs = Jobs::new();
@@ -2251,6 +2258,8 @@ mod tests {
         unsafe { libc::kill(escaped, libc::SIGKILL) };
     }
 
+    // Git Bash on Windows numbers processes in its own way.
+    #[cfg(unix)]
     #[test]
     fn processes_that_outlive_their_job_are_reported_and_can_be_ended() {
         let jobs = Jobs::new();
@@ -2303,15 +2312,30 @@ mod tests {
         let (text, directory) = run(json!({"op":"run","command":show}));
         let text = text.as_str().unwrap().to_owned();
         assert!(text.starts_with("true true true cat cat 0 noninteractive\n"));
-        assert!(text.contains(here.to_str().unwrap()));
+        // Git Bash writes paths in its own way and sets HOME itself.
+        let (shown, home, root) = if cfg!(windows) {
+            (here.file_name().unwrap(), "", r"C:\")
+        } else {
+            (here.as_os_str(), "none", "/")
+        };
+        assert!(text.contains(shown.to_str().unwrap()), "{text}");
         assert_eq!(directory, ".");
+        // Variables are text on Windows.
+        let odd = if cfg!(windows) {
+            "\u{fffd}".as_bytes()
+        } else {
+            b"\xff"
+        };
         let (text, directory) = run(json!({"op":"run","command":show,"cwd":here.join("src"),
-            "env":[["EDITOR","ed"],["HOME",null],["PAGER",{"base64":STANDARD.encode(b"\xff")}]]}));
+            "env":[["EDITOR","ed"],["HOME",null],["PAGER",{"base64":STANDARD.encode(odd)}]]}));
         let text = text.as_str().unwrap().to_owned();
-        assert!(text.starts_with("true ed true \u{fffd} cat 0 noninteractive\n"));
-        assert!(text.ends_with("/src\nnone"));
+        assert!(
+            text.starts_with("true ed true \u{fffd} cat 0 noninteractive\n"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("/src\n{home}")), "{text}");
         assert_eq!(directory, "src");
-        let (_, directory) = run(json!({"op":"run","command":["true"],"cwd":"/"}));
+        let (_, directory) = run(json!({"op":"run","command":["true"],"cwd":root}));
         assert_eq!(directory, "(outside the project)");
         for wrong in [
             json!({"cwd":"src"}),

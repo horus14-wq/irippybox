@@ -12,6 +12,8 @@ import tomllib
 import unittest
 import uuid
 
+from support import WINDOWS
+
 
 ROOT = Path(__file__).resolve().parents[1]
 LINUX = sys.platform == "linux"
@@ -30,7 +32,11 @@ class ProfileTests(unittest.TestCase):
         self.name = "profile_" + uuid.uuid4().hex[:12]
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("IRIPPYBOX_")}
         self.restricted = {**self.env, "IRIPPYBOX_PROFILE": "restricted", "IRIPPYBOX_TEST_SECRET": uuid.uuid4().hex}
-        self.limited = {**self.env, "IRIPPYBOX_CPU_SECS": "1", **({"IRIPPYBOX_MEMORY_MB": "64"} if LINUX else {})}
+        self.limited = dict(self.env)
+        if not WINDOWS:
+            self.limited["IRIPPYBOX_CPU_SECS"] = "1"
+        if LINUX:
+            self.limited["IRIPPYBOX_MEMORY_MB"] = "64"
 
     def tearDown(self):
         try:
@@ -203,8 +209,11 @@ print([path for path in {linked!r} if not os.path.exists(path)])
         if not LINUX:
             policy["IRIPPYBOX_PROFILE"] = "developer"
             del policy["IRIPPYBOX_MEMORY_MB"]
+        if WINDOWS:
+            del policy["IRIPPYBOX_CPU_SECS"]
+            policy["IRIPPYBOX_SHELL"] = "powershell.exe"
         kept = [key for key in policy if key in ("IRIPPYBOX_PROFILE", "IRIPPYBOX_MAX_ACTIVE", "IRIPPYBOX_CPU_SECS",
-                                                 "IRIPPYBOX_MEMORY_MB")]
+                                                 "IRIPPYBOX_MEMORY_MB", "IRIPPYBOX_SHELL")]
         policy.update(IRIPPYBOX_VERIFY_APPROVAL="1", IRIPPYBOX_VERIFY_RULES="test,build")
         path = self.cwd / "client.json"
         self.cli("install", "--client", "json", "--path", str(path), "--apply", env=policy)
@@ -232,6 +241,14 @@ print([path for path in {linked!r} if not os.path.exists(path)])
         self.assertIn("IRIPPYBOX_MEMORY_MB works only on Linux", self.cli("doctor", env=limited, check=False)["text"])
         self.assertFalse(self.cli("exec", "1", env=limited, check=False)["ok"])
 
+    @unittest.skipUnless(WINDOWS, "other systems have a processor time limit")
+    def test_a_processor_time_limit_is_refused_where_it_would_not_work(self):
+        limited = {**self.env, "IRIPPYBOX_CPU_SECS": "1"}
+        self.assertIn("IRIPPYBOX_CPU_SECS does not work on Windows",
+                      self.cli("doctor", env=limited, check=False)["text"])
+        self.assertFalse(self.cli("exec", "1", env=limited, check=False)["ok"])
+
+    @unittest.skipIf(WINDOWS, "Windows has neither limit")
     def test_cpu_and_memory_limits_apply_to_jobs(self):
         commands = ["exec python3 -c 'while True: pass'"]
         if LINUX:

@@ -1,6 +1,7 @@
 //! macOS names a process by its ID and start time. It has no reference that
 //! outlasts a process, and does not end a child together with its parent.
-use super::{Pid, in_session, kill_group};
+use super::Pid;
+use super::unix::{in_session, kill_group};
 use std::ffi::{OsStr, c_int};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};

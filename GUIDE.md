@@ -9,8 +9,9 @@
 
 **Run only trusted code and connect only trusted clients.** Developer mode runs Python, shell commands, recipes and configured MCP servers with your user permissions. The optional [restricted profile](#execution-profiles) limits file, network and environment access on supported Linux hosts.
 
-**Release candidate 0.9.0-rc4.** In a fresh directory, download the bundle for x86-64 Linux and
-check its checksum. The exports affect only this shell. For another computer, change the second line.
+**Release candidate 0.9.0-rc5.** In a fresh directory, download the bundle for x86-64 Linux and
+check its checksum. The exports affect only this shell. For another Linux computer or a Mac, change the
+second line. Windows has [its own commands](#on-windows).
 
 | Computer | Archive |
 |---|---|
@@ -18,12 +19,14 @@ check its checksum. The exports affect only this shell. For another computer, ch
 | Linux, ARM64 | `irippybox_linux_arm64.tar.gz` |
 | Mac with Apple silicon | `irippybox_darwin_arm64.tar.gz` |
 | Mac with an Intel processor | `irippybox_darwin_amd64.tar.gz` |
+| Windows, x86-64 | `irippybox_windows_amd64.zip` |
+| Windows, ARM64 | `irippybox_windows_arm64.zip` |
 
 On a Mac, also replace `sha256sum` with `shasum -a 256`. Each archive is added to a release once its tests
 have passed on that system, so one can appear later than the others.
 
 ```sh
-release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc4
+release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc5
 archive=irippybox_linux_amd64.tar.gz
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/$archive.sha256" &&
@@ -45,7 +48,37 @@ is not signed by Apple. If you download the archive with a browser instead of `c
 run it until you enter `xattr -d com.apple.quarantine bin/irippybox` in the extracted folder. See also
 [what differs on a Mac](#differences-on-macos).
 
-**From a source checkout**, use Rust 1.89 or newer.
+### On Windows
+
+Use Windows 10 or newer, and Python 3.11 or newer from [python.org](https://www.python.org/downloads/).
+Install [Git for Windows](https://gitforwindows.org) too if your agents should run shell commands in Bash.
+Without it they use PowerShell. Then enter this in PowerShell, in the folder where irippybox should stay:
+
+```powershell
+$release = "https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc5"
+$archive = "irippybox_windows_amd64.zip"
+curl.exe -fLO "$release/$archive"
+curl.exe -fLO "$release/$archive.sha256"
+(Get-FileHash $archive).Hash -eq (Get-Content "$archive.sha256").Split()[0]
+```
+
+If the last line says `True`, go on:
+
+```powershell
+Expand-Archive $archive .
+cd irippybox
+$env:PATH = "$PWD\bin;$env:PATH"
+irippybox doctor
+```
+
+The worker starts `python` by default, or else `py -3`. The program is not signed. If you download the
+archive with a browser, Windows may warn you when you start it. `Unblock-File bin\irippybox.exe` in the
+extracted folder prevents that. The change to `PATH` affects only this window. See also
+[what differs on Windows](#differences-on-windows).
+
+### From source
+
+Use Rust 1.89 or newer in a source checkout.
 
 ```sh
 cargo build --locked
@@ -53,6 +86,9 @@ export PATH="$PWD/target/debug:$PATH"
 ```
 
 For a persistent installation from source, use `cargo install --locked --path .`.
+
+### First session
+
 Once the executable is on your path, try a session in your working directory.
 
 ```sh
@@ -136,9 +172,9 @@ the same binary with the same session name. Stop the old session before trying a
 | `codex` | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` |
 | `claude` | `$CLAUDE_CONFIG_DIR/.claude.json` or `~/.claude.json` |
 | `cursor` | `~/.cursor/mcp.json` |
-| `claude-desktop` | `~/.config/Claude/claude_desktop_config.json`, on macOS `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| `claude-desktop` | `~/.config/Claude/claude_desktop_config.json`, on macOS `~/Library/Application Support/Claude/claude_desktop_config.json`, on Windows `%APPDATA%\Claude\claude_desktop_config.json` or the same file in the folder of the packaged app |
 | `grok` | `~/.grok/config.toml` |
-| `devin` | `~/.config/devin/mcp_config.json` |
+| `devin` | `~/.config/devin/mcp_config.json`, on Windows `%APPDATA%\devin\mcp_config.json` |
 | `opencode` | `~/.config/opencode/opencode.json` or an existing `.jsonc` file, v2 layout |
 | `pi` | `~/.pi/agent/mcp.json` |
 | `prime-agent` | `~/.prime/agent/settings.json` |
@@ -338,14 +374,14 @@ If an abandoned cell ignores the interrupt for about one second, the supervisor 
 Use a client library to include the same sessions and jobs in scripts or applications.
 Agents connected over MCP can use the tools directly. Every client needs the local
 executable and Python 3.11 or newer. Run `irippybox sdk` for version-matched downloads and
-the [client guides](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc4/sdk).
+the [client guides](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk).
 
 | Client | How to use it |
 |---|---|
 | [Python](#python-client) | Use `Session` in a script or `AsyncSession` with asyncio. Deadlines use seconds. |
-| [TypeScript and JavaScript](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc4/sdk/typescript) | Use `withSession` on Node 22.18+ with millisecond deadlines and an optional abort signal. |
-| [Rust](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc4/sdk/rust) | Use the synchronous `irippybox-sdk` crate with Rust 1.88+ and `Duration` deadlines. |
-| [Go](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc4/sdk/go) | Use Go 1.22+ and control each wait with a context. |
+| [TypeScript and JavaScript](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk/typescript) | Use `withSession` on Node 22.18+ with millisecond deadlines and an optional abort signal. |
+| [Rust](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk/rust) | Use the synchronous `irippybox-sdk` crate with Rust 1.88+ and `Duration` deadlines. |
+| [Go](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk/go) | Use Go 1.22+ and control each wait with a context. |
 
 Keep the job handle returned at launch. With the matching CLI and supervisor, the handle
 checks the run ID on every operation. Older versions may only allow a separate check before
@@ -380,7 +416,7 @@ PY
 
 A generated session stops when the context exits. `Session(name="work", cwd="/path/to/workspace")`
 attaches to a named session and leaves it running by default. You can also install
-`irippybox-0.9.0rc4-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.9.0rc4-py3-none-any.whl`.
+`irippybox-0.9.0rc5-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.9.0rc5-py3-none-any.whl`.
 The wheel needs a separate executable. Both installation methods include `py.typed` for
 editors and type checkers. If you previously copied the standalone file, use the whole
 `python/irippybox/` directory now. The imports stay the same.
@@ -399,7 +435,7 @@ Use the actual job ID and set the SDK timeout above the requested wait.
 
 From an external script, `session.start(command)` returns a job handle. Save its `id`
 and `run_id`. Use `session.job(job_id, run_id=saved_run_id)` to recover the same run, or
-`session.job(job_id)` to use the current job at that number. The [Python SDK guide](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc4/sdk/python)
+`session.job(job_id)` to use the current job at that number. The [Python SDK guide](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk/python)
 also covers async cleanup, error handling and resuming a named session.
 
 ```python
@@ -715,6 +751,20 @@ The macOS version runs the same tests as the Linux version, but so far only on G
 - Sessions are reached through files in `~/.irippybox/run`, which only you can open. Leftovers of a crash are removed when the next session starts.
 - Each session has a small helper process, `irippybox guard`. If the session is killed, the helper ends Python and the jobs.
 
+### Differences on Windows
+
+The Windows version is new and has so far been tested only on GitHub's machines. Please [report](https://github.com/horus14-wq/irippybox/issues) what doesn't work on yours. These things differ:
+
+- Shell commands run in Git Bash if [Git for Windows](https://gitforwindows.org) is installed, else in PowerShell. To choose another shell, set `IRIPPYBOX_SHELL` to the full path of its program. `install` keeps this setting. The Bash of WSL is never chosen by itself, because it sees other files and programs.
+- An interrupt ends Python code and `time.sleep` at once. A cell that waits for a lock, a socket or other native code sees it only when that call returns. If it doesn't return, a forced stop of the cell helps, but clears the variables.
+- Programs are ended at once, without a chance to clean up. A job that was ended has exit code 137.
+- A session outlives the agent that started it only if that agent lets its programs do so. Otherwise the session ends with the agent.
+- Windows does not rename or delete a folder while a session works in it. Run `irippybox stop` first.
+- The restricted profile, `IRIPPYBOX_MEMORY_MB` and `IRIPPYBOX_CPU_SECS` are refused, and nothing runs without the restrictions you asked for.
+- Setup for Prime Agent is refused, because its entry needs `/usr/bin/env`.
+- Windows cannot overwrite a program that runs. Before an update, rename the old `irippybox.exe`.
+- Sessions are reached through files in `%LOCALAPPDATA%\irippybox\run`, which only you can open. Leftovers of a crash are removed when the next session starts.
+
 ## Limits and tests
 
 On Linux, abstract sockets are scoped by user ID, working directory, storage setting and session name. Both peers verify the user ID. Another local user could occupy the socket name first and prevent a session from starting. The client checks the peer before sending code. Other processes running as the same user are trusted. Cancellation targets the job process group. A descendant that leaves that group may survive.
@@ -772,7 +822,7 @@ After `cargo build --release --locked`, run `python3 scripts/benchmark.py --runs
 
 ## Release status
 
-**0.9.0-rc4** is a release candidate for Linux and macOS. Expect changes to the CLI, MCP extensions and
+**0.9.0-rc5** is a release candidate for Linux, macOS and Windows. Expect changes to the CLI, MCP extensions and
 archive format before 1.0. Keep important source and results outside the session.
 
 ## License and packaging
@@ -783,11 +833,11 @@ After building on Linux with the locked Cargo sources available locally, package
 
 ```sh
 python3 scripts/package.py --binary target/release/irippybox --output irippybox_linux_amd64.tar.gz
-python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.9.0-rc4
+python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.9.0-rc5
 ```
 
 The local example above uses the native GNU target. The [release workflow](https://github.com/horus14-wq/irippybox/blob/main/.github/workflows/ci.yml)
-builds static musl executables for Linux and native ones for macOS, and includes the toolchain's notices.
+builds static musl executables for Linux and native ones for macOS and Windows, and includes the toolchain's notices.
 On a Mac, name the archive `irippybox_darwin_arm64.tar.gz` or `irippybox_darwin_amd64.tar.gz` and add
 `--rust-docs "$(rustc --print sysroot)/share/doc/rust"` to the first command. When updating Rust, check the musl and
 libunwind notices against the new toolchain before packaging.

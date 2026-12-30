@@ -36,6 +36,8 @@ SOURCE_LIMIT = 64_000
 HISTORY_SOURCE_LIMIT = 8_192
 # The supervisor sends this instead of SIGINT while os.system() waits, because
 # Python ignores SIGINT then. Keep it equal to the numbers in src/process.
+# Windows has no such signals. There a thread waits for interrupts.
+WINDOWS = sys.platform == "win32"
 DEFERRED_INTERRUPT = signal.SIGINFO if sys.platform == "darwin" else 42
 LAST_VALUE = "@irippybox:last-value"
 FUTURE_FLAGS = 0
@@ -721,6 +723,11 @@ def job_text(value):
         return {"base64": base64.b64encode(value).decode("ascii")}
 
 
+def environment():
+    """Copy the variables. Windows has them only as text."""
+    return dict(os.environ if WINDOWS else os.environb)
+
+
 class Exit:
     """Replace the exit() of interactive Python, which also closes stdin."""
 
@@ -821,10 +828,11 @@ class Worker:
         self.output = OutputRouter()
         self.streams = TextOutput(self.output, 1), TextOutput(self.output, 2)
         sys.stdout, sys.stderr = self.streams
-        os.register_at_fork(after_in_child=self._leave)
+        if not WINDOWS:
+            os.register_at_fork(after_in_child=self._leave)
         # Shell jobs get what cells have changed since now.
         self.directory = os.getcwdb()
-        self.environment = dict(os.environb)
+        self.environment = environment()
         self.runner = asyncio.Runner()
         self.future_flags = 0
         self.cell_number = 0
@@ -863,12 +871,12 @@ class Worker:
                 "The current directory of this session is gone. Choose another with os.chdir()") from None
         if directory != self.directory:
             options["cwd"] = job_text(directory)
-        environment = dict(os.environb)
-        if environment != self.environment:
+        variables = environment()
+        if variables != self.environment:
             options["env"] = [
-                [job_text(name), job_text(environment[name]) if name in environment else None]
-                for name in sorted(environment.keys() | self.environment.keys())
-                if environment.get(name) != self.environment.get(name)
+                [job_text(name), job_text(variables[name]) if name in variables else None]
+                for name in sorted(variables.keys() | self.environment.keys())
+                if variables.get(name) != self.environment.get(name)
             ]
         return Job(self.channel, self.channel.rpc("run", command=command, **options))
 
@@ -1088,7 +1096,7 @@ def dispatch_interruptibly(worker, request):
     try:
         try:
             signal.signal(signal.SIGINT, signal.default_int_handler)
-            can_wake = (signal.getsignal(signal.SIGURG) is _wake_for_interrupt
+            can_wake = (not WINDOWS and signal.getsignal(signal.SIGURG) is _wake_for_interrupt
                         and signal.getsignal(DEFERRED_INTERRUPT) is _interrupt_later)
             if not worker.channel.rpc("cell_ready", can_wake=can_wake)["proceed"]:
                 raise KeyboardInterrupt
@@ -1115,11 +1123,23 @@ def _interrupt_later(_signum, frame):
         raise KeyboardInterrupt
 
 
+def _raise_interrupts(event):
+    # The supervisor sets this event where it would otherwise send SIGINT.
+    import _winapi
+    while _winapi.WaitForSingleObject(event, _winapi.INFINITE) == _winapi.WAIT_OBJECT_0:
+        signal.raise_signal(signal.SIGINT)
+
+
 def main():
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    if signal.getsignal(signal.SIGURG) == signal.SIG_DFL:
-        signal.signal(signal.SIGURG, _wake_for_interrupt)
-    signal.signal(DEFERRED_INTERRUPT, _interrupt_later)
+    if WINDOWS:
+        event = int(os.environ.pop("IRIPPYBOX_EVENT"))
+        os.set_handle_inheritable(event, False)
+        threading.Thread(target=_raise_interrupts, args=(event,), name="irippybox interrupts", daemon=True).start()
+    else:
+        if signal.getsignal(signal.SIGURG) == signal.SIG_DFL:
+            signal.signal(signal.SIGURG, _wake_for_interrupt)
+        signal.signal(DEFERRED_INTERRUPT, _interrupt_later)
     if "" not in sys.path and not os.environ.get("PYTHONSAFEPATH"):
         # The supervisor leaves this out at first, so that a project file such
         # as token.py cannot replace a standard-library module imported above.
@@ -1146,7 +1166,7 @@ def main():
                             os._exit(1)
                     try:
                         channel.send(response)
-                    except BrokenPipeError:
+                    except ConnectionError:
                         return
             finally:
                 # Nobody reads the output of cells any more.

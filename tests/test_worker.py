@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import signal
 import socket
 import subprocess
@@ -13,11 +12,16 @@ import sys
 import time
 import unittest
 
+from support import Lines
+
 
 ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = sys.platform == "win32"
+# The source itself is too long for a command line on Windows.
 WORKER = (
     "EMBEDDED_HELPERS = {'configured_helper': lambda: 77}\n"
-    + (ROOT / "python" / "worker.py").read_text(encoding="utf-8")
+    f"with open({str(ROOT / 'python/worker.py')!r}, encoding='utf-8') as source: source = source.read()\n"
+    "exec(compile(source, '<string>', 'exec'))"
 )
 
 
@@ -29,15 +33,29 @@ class WorkerTests(unittest.TestCase):
         parent.settimeout(5)
         with child:
             self.worker_fd = child.fileno()
+            env = {**os.environ, "IRIPPYBOX_FD": str(self.worker_fd)}
+            if WINDOWS:
+                import _winapi
+                import ctypes
+                self.event = ctypes.windll.kernel32.CreateEventW(None, False, False, None)
+                self.addCleanup(_winapi.CloseHandle, self.event)
+                env["IRIPPYBOX_EVENT"] = str(self.event)
+                handles = [self.worker_fd, self.event]
+                for handle in handles:
+                    os.set_handle_inheritable(handle, True)
+                inherited = {"startupinfo": subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})}
+            else:
+                inherited = {"pass_fds": (self.worker_fd,)}
             self.process = subprocess.Popen(
                 [sys.executable, "-u", "-c", WORKER],
                 cwd=ROOT,
-                env={**os.environ, "IRIPPYBOX_FD": str(self.worker_fd)},
-                pass_fds=(self.worker_fd,),
+                env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                **inherited,
             )
+        self.stdout, self.stderr = Lines(self.process.stdout), Lines(self.process.stderr)
         self.addCleanup(self.stop_worker)
         self.reader = parent.makefile("rb")
         self.addCleanup(self.reader.close)
@@ -45,11 +63,23 @@ class WorkerTests(unittest.TestCase):
     def stop_worker(self):
         with contextlib.suppress(OSError):
             self.socket.shutdown(socket.SHUT_WR)
+        self.process.stdin.close()
         try:
-            self.process.communicate(timeout=1)
+            self.process.wait(timeout=1)
         except subprocess.TimeoutExpired:
             self.process.kill()
-            self.process.communicate(timeout=5)
+            self.process.wait(timeout=5)
+        self.stdout.close()
+        self.stderr.close()
+
+    def interrupt(self):
+        if WINDOWS:
+            import ctypes
+            self.assertTrue(ctypes.windll.kernel32.SetEvent(self.event))
+            # A thread of the worker takes the event and raises the signal a moment later.
+            time.sleep(0.2)
+        else:
+            self.process.send_signal(signal.SIGINT)
 
     def send_frame(self, message):
         self.socket.sendall(json.dumps(message).encode() + b"\n")
@@ -57,7 +87,7 @@ class WorkerTests(unittest.TestCase):
     def send(self, message):
         self.send_frame(message)
         if "op" in message:
-            self.respond_to_rpc({"op": "cell_ready", "can_wake": True}, proceed=True)
+            self.respond_to_rpc({"op": "cell_ready", "can_wake": not WINDOWS}, proceed=True)
 
     def receive(self):
         frame = self.reader.readline()
@@ -77,9 +107,9 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(reply["text"], expected)
 
     def assert_worker_ready(self, marker):
-        readable, _, _ = select.select([self.process.stdout], [], [], 5)
-        self.assertTrue(readable, f"worker did not reach {marker!r}")
-        self.assertEqual(self.process.stdout.readline(), marker + b"\n")
+        line = self.stdout.get(5)
+        self.assertTrue(line, f"worker did not reach {marker!r}")
+        self.assertEqual(line, marker + b"\n")
 
     def test_state_expression_and_future_flags_persist(self):
         self.assert_text(
@@ -125,10 +155,11 @@ class WorkerTests(unittest.TestCase):
         self.assertLess(len(reply["text"]), 32_100)
         self.assertNotIn("raw stdout", reply["text"])
         self.assertNotIn("raw stderr", reply["text"])
-        self.assertEqual(self.process.stdout.readline(), b"raw stdout\n")
-        self.assertEqual(self.process.stderr.readline(), b"raw stderr\n")
+        self.assertEqual(self.stdout.get(5), b"raw stdout\n")
+        self.assertEqual(self.stderr.get(5), b"raw stderr\n")
+        inheritable = "get_handle_inheritable" if WINDOWS else "get_inheritable"
         self.assert_text(
-            f"os.get_inheritable({self.worker_fd}), 'IRIPPYBOX_FD' in os.environ",
+            f"os.{inheritable}({self.worker_fd}), 'IRIPPYBOX_FD' in os.environ",
             "(False, False)",
         )
 
@@ -200,7 +231,7 @@ class WorkerTests(unittest.TestCase):
             }
         )
         self.assert_worker_ready(b"ready")
-        self.process.send_signal(signal.SIGINT)
+        self.interrupt()
         reply = self.receive()
         self.assertFalse(reply["ok"])
         self.assertTrue(reply["interrupted"])
@@ -222,7 +253,7 @@ class WorkerTests(unittest.TestCase):
         )
         self.send({"op": "workspace"})
         self.assert_worker_ready(b"workspace")
-        self.process.send_signal(signal.SIGINT)
+        self.interrupt()
         reply = self.receive()
         self.assertFalse(reply["ok"])
         self.assertTrue(reply["interrupted"])
@@ -249,11 +280,11 @@ class WorkerTests(unittest.TestCase):
         self.send_frame({"op": "execute", "code": "'framing_probe'"})
         for marker in (b"reading frame", b"writing frame"):
             self.assert_worker_ready(marker)
-            self.process.send_signal(signal.SIGINT)
+            self.interrupt()
             self.process.stdin.write(b"x")
             self.process.stdin.flush()
             if marker == b"reading frame":
-                self.respond_to_rpc({"op": "cell_ready", "can_wake": True}, proceed=True)
+                self.respond_to_rpc({"op": "cell_ready", "can_wake": not WINDOWS}, proceed=True)
         self.assertEqual(self.receive()["text"], "'framing_probe'")
         self.assert_text("6 * 7", "42")
 
@@ -292,7 +323,7 @@ class WorkerTests(unittest.TestCase):
         self.assert_text("read('python/worker.py', 3)", repr('"""'))
         # The filesystem determines the order of Path.glob's results.
         expected = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "python").iterdir() if p.suffix == ".py")
-        self.assertIn("python/worker.py", expected)
+        self.assertIn(str(Path("python/worker.py")), expected)
         self.assert_text("sorted(map(str, find('*.py', 'python')))", repr(expected))
         self.assert_text("len(find('*.py', 'python', limit=1))", "1")
 
@@ -353,7 +384,7 @@ class WorkerTests(unittest.TestCase):
     def test_interrupt_during_rpc_keeps_frames_synchronized(self):
         self.send({"op": "execute", "code": "sh('example')"})
         self.assertEqual(self.receive(), {"rpc": {"op": "run", "command": "example", "background": False}})
-        self.process.send_signal(signal.SIGINT)
+        self.interrupt()
         self.send({"ok": True, "text": "canceled", "id": 9, "status": "canceled"})
         reply = self.receive()
         self.assertFalse(reply["ok"])
@@ -415,6 +446,7 @@ class WorkerTests(unittest.TestCase):
                 self.execute(code)
                 self.assert_text("kept", "7")
 
+    @unittest.skipIf(WINDOWS, "Windows has no fork")
     def test_a_forked_child_ends_with_its_cell(self):
         reply = self.execute(
             "import os\n"
@@ -446,17 +478,18 @@ class WorkerTests(unittest.TestCase):
         )})
         self.assert_worker_ready(b"waiting")
         time.sleep(0.1)
-        self.process.send_signal(signal.SIGINT)
+        self.interrupt()
         self.assertTrue(self.receive()["interrupted"])
         self.assert_text("cleaned", "True")
         self.send({"op": "execute", "code": (
             "await asyncio.sleep(0)\nos.write(1, b'busy\\n')\nwhile True: pass"
         )})
         self.assert_worker_ready(b"busy")
-        self.process.send_signal(signal.SIGINT)
+        self.interrupt()
         self.assertTrue(self.receive()["interrupted"])
         self.assert_text("6 * 7", "42")
 
+    @unittest.skipIf(WINDOWS, "arguments and paths are text on Windows")
     def test_jobs_get_the_directory_environment_and_exact_bytes_of_the_cell(self):
         self.assert_text("import os\nstart = os.getcwd()", "")
         self.send({"op": "execute", "code": (

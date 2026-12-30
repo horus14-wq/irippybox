@@ -13,19 +13,23 @@ import json
 import os
 from pathlib import Path
 import platform
+import queue
 import secrets
-import select
 import shutil
 from statistics import median, pstdev
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+WINDOWS = sys.platform == "win32"
 
 
 def binary_path() -> Path:
     # Always measure this checkout's release, never an ambient installation.
-    path = Path(__file__).resolve().parents[1] / "target" / "release" / "irippybox"
+    name = "irippybox.exe" if WINDOWS else "irippybox"
+    path = Path(__file__).resolve().parents[1] / "target" / "release" / name
     if not path.is_file() or not os.access(path, os.X_OK):
         raise FileNotFoundError(f"irippybox executable not found or not executable: {path}")
     return path
@@ -157,6 +161,31 @@ class Wire:
         self.child = child
         self.sample = sample
         self.pending = bytearray()
+        # A thread reads, since Windows cannot wait for a pipe with a deadline.
+        self.chunks = queue.SimpleQueue()
+        self.reader = threading.Thread(target=self._receive, daemon=True)
+        self.reader.start()
+
+    def _receive(self) -> None:
+        while chunk := os.read(self.child.stdout.fileno(), 65536):
+            self.chunks.put(chunk)
+        self.chunks.put(b"")
+
+    def close(self) -> None:
+        """End the runtime by closing its input, or by force after ten seconds."""
+        try:
+            self.child.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+            self.child.wait(timeout=5)
+        # Another process can still hold the output, and closing it would wait for the thread.
+        self.reader.join(timeout=5)
+        if not self.reader.is_alive():
+            self.child.stdout.close()
 
     def write(self, value: dict) -> None:
         data = json.dumps(value, separators=(",", ":")).encode() + b"\n"
@@ -166,10 +195,10 @@ class Wire:
 
     def read(self, deadline: float) -> dict:
         while b"\n" not in self.pending:
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0 or not select.select([self.child.stdout], [], [], remaining)[0]:
-                raise TimeoutError("runtime response timed out")
-            chunk = os.read(self.child.stdout.fileno(), 65536)
+            try:
+                chunk = self.chunks.get(timeout=max(0, deadline - time.perf_counter()))
+            except queue.Empty:
+                raise TimeoutError("runtime response timed out") from None
             if not chunk:
                 raise RuntimeError("runtime exited before returning a frame")
             self.sample["received_bytes"] += len(chunk)
@@ -236,12 +265,15 @@ class Wire:
 def trial(kind: str, executable: Path, source: Path | None = None) -> dict:
     sample = {"accepted": False, "sent_bytes": 0, "received_bytes": 0, "calls": 0,
               "returned_text_bytes": 0, "cells": [], "duplicate_build_avoided": False}
-    with tempfile.TemporaryDirectory(prefix="irippybox-compare-") as temp:
+    # The name is short because the path of a socket has a limit.
+    with tempfile.TemporaryDirectory(prefix="bench-") as temp:
         cwd = Path(temp)
         session = f"comparison_{secrets.token_hex(8)}"
         # No API keys, host workspace, private settings, or ambient model configuration.
         env = {"HOME": temp, "TMPDIR": temp, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
                "PATH": f"{executable.parent}{os.pathsep}{os.defpath}"}
+        if WINDOWS:
+            env.update(SYSTEMROOT=os.environ["SYSTEMROOT"], USERPROFILE=temp, TEMP=temp, TMP=temp)
         if kind == "python":
             command = [executable, "-I", "-u", "-c", PYTHON_DRIVER]
         elif kind == "rlm":
@@ -287,12 +319,7 @@ def trial(kind: str, executable: Path, source: Path | None = None) -> dict:
         finally:
             sample["elapsed_ms"] = (time.perf_counter() - start) * 1000
             if child is not None:
-                try:
-                    child.communicate(timeout=10)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait(timeout=5)
-                    child.stdout.close()
+                wire.close()
                 if child.returncode:
                     sample["accepted"] = False
                     sample.setdefault("error", f"runtime exited with {child.returncode}")

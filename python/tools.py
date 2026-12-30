@@ -3,14 +3,16 @@
 import asyncio
 import atexit
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 import json
 import os
+import queue
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import threading
 import time
 from uuid import uuid4
 
+_WINDOWS = sys.platform == "win32"
 _MAX_MESSAGE = 1024 * 1024
 _MAX_CONFIG = 256 * 1024
 _STDERR_LIMIT = 2048
@@ -125,6 +128,8 @@ def _exited(process):
     """Check without reaping, which keeps the ID of its process group taken."""
     if process.returncode is not None:
         return True
+    if _WINDOWS:
+        return process.poll() is not None
     if sys.platform == "darwin":
         # Python has waitid() there only from 3.13 on.
         with closing(select.kqueue()) as queue:
@@ -156,13 +161,135 @@ def _wait_for_hangup(pipe, seconds):
             changes = None
 
 
+class _WindowsJobs:
+    """Job objects hold a server with everything it starts, as process groups do on Unix."""
+
+    def __init__(self):
+        import ctypes
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.error = lambda: ctypes.WinError(ctypes.get_last_error())
+        self.resume = ctypes.WinDLL("ntdll").NtResumeProcess
+        self.resume.argtypes = [ctypes.c_void_p]
+        self.kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        self.kernel.CreateJobObjectW.restype = ctypes.c_void_p
+        self.kernel.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.kernel.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        self.kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        # The supervisor knows by this name what an interrupted cell leaves running.
+        self.group = os.environ.get("IRIPPYBOX_GROUP", f"irippybox-{uuid4().hex}")
+        self.servers = self.create(f"{self.group}-servers")
+
+    def create(self, name):
+        handle = self.kernel.CreateJobObjectW(None, name)
+        if not handle:
+            raise self.error()
+        return handle
+
+    def hold(self, process, job):
+        """Let a suspended process run inside both job objects."""
+        handle = int(process._handle)
+        for outer in (self.servers, job):
+            if not self.kernel.AssignProcessToJobObject(outer, handle):
+                raise self.error()
+        self.resume(handle)
+
+
+class _WindowsServer:
+    """Reads and writes with a limit on threads, for select() takes only sockets on Windows."""
+
+    jobs = None
+
+    def __init__(self, name, argv, env):
+        cls = type(self)
+        cls.jobs = cls.jobs or _WindowsJobs()
+        own = f"{cls.jobs.group}-{uuid4().hex}"
+        # A new irippybox session leaves all of these.
+        env["IRIPPYBOX_GROUP"] = f"{own};{cls.jobs.group}-servers;{cls.jobs.group}"
+        # Windows itself finds npx.exe by the name npx, but not npx.cmd.
+        program = shutil.which(argv[0], path=env.get("PATH")) or argv[0]
+        self.name = name
+        self.writer = None
+        self.job = cls.jobs.create(own)
+        suspended = 4
+        try:
+            self.process = subprocess.Popen(
+                [program, *argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, bufsize=0, creationflags=subprocess.CREATE_NO_WINDOW | suspended,
+            )
+            try:
+                cls.jobs.hold(self.process, self.job)
+            except OSError:
+                self.process.kill()
+                raise
+        except OSError:
+            cls.jobs.kernel.CloseHandle(self.job)
+            raise
+        self.chunks = queue.Queue(maxsize=16)
+        self.reader = threading.Thread(target=self._collect, daemon=True)
+        self.reader.start()
+
+    def _collect(self):
+        with self.process.stdout as pipe, suppress(OSError):
+            while chunk := pipe.read(65536):
+                self.chunks.put(chunk)
+        self.chunks.put(b"")
+
+    def receive(self, seconds):
+        # An interrupt does not end a wait for another thread on Windows.
+        end = time.monotonic() + seconds
+        while True:
+            with suppress(queue.Empty):
+                return self.chunks.get(timeout=min(0.1, max(0, end - time.monotonic())))
+            if time.monotonic() >= end:
+                return None
+
+    def send(self, data, seconds):
+        failures = []
+
+        def write():
+            view = memoryview(data)
+            try:
+                while view:
+                    view = view[self.process.stdin.write(view):]
+            except OSError as error:
+                failures.append(error)
+
+        self.writer = threading.Thread(target=write, daemon=True)
+        self.writer.start()
+        end = time.monotonic() + seconds
+        while self.writer.is_alive():
+            if time.monotonic() >= end:
+                raise TimeoutError(f"MCP server {self.name!r} timed out writing")
+            self.writer.join(0.1)
+        if failures:
+            raise failures[0]
+
+    def end(self):
+        # The end of its input asks a server to end. A write in progress holds the pipe.
+        if self.writer is None or not self.writer.is_alive():
+            self.process.stdin.close()
+            with suppress(subprocess.TimeoutExpired):
+                self.process.wait(0.5)
+        type(self).jobs.kernel.TerminateJobObject(self.job, 1)
+        type(self).jobs.kernel.CloseHandle(self.job)
+        self.process.wait()
+        # The reader can wait for room.
+        while self.receive(0.15):
+            pass
+        if self.writer is not None:
+            self.writer.join(0.15)
+        if not self.process.stdin.closed and not (self.writer and self.writer.is_alive()):
+            self.process.stdin.close()
+
+
 class _StderrTail:
     def __init__(self, pipe):
         self.pipe = pipe
         self.tail = bytearray()
         self.lock = threading.Lock()
         self.done = threading.Event()
-        os.set_blocking(pipe.fileno(), False)
+        if not _WINDOWS:
+            os.set_blocking(pipe.fileno(), False)
         self.thread = threading.Thread(target=self._capture, daemon=True)
         self.thread.start()
 
@@ -180,6 +307,10 @@ class _StderrTail:
     def _capture(self):
         with self.pipe:
             fd = self.pipe.fileno()
+            if _WINDOWS:
+                while self._read(fd):
+                    pass
+                return
             poller = select.poll()
             poller.register(fd, select.POLLIN)
             while not self.done.is_set():
@@ -306,9 +437,15 @@ class _Connection:
     def _spawn(self):
         env = os.environ.copy()
         env.update(self.config.get("env", {}))
+        argv = [self.config["command"], *self.config.get("args", [])]
         try:
+            if _WINDOWS:
+                self.windows = _WindowsServer(self.name, argv, env)
+                self.process = self.windows.process
+                self.stderr = _StderrTail(self.process.stderr)
+                return
             self.process = subprocess.Popen(
-                [self.config["command"], *self.config.get("args", [])],
+                argv,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=env, bufsize=0,
                 # A wrapper such as npx or sh has the real server as its child.
@@ -377,6 +514,9 @@ class _Connection:
         data = _encode(message) + b"\n"
         if len(data) > _MAX_MESSAGE:
             raise RuntimeError("MCP request exceeds size limit")
+        if _WINDOWS:
+            self.windows.send(data, deadline - time.monotonic())
+            return
         fd = self.process.stdin.fileno()
         view = memoryview(data)
         while view:
@@ -391,8 +531,18 @@ class _Connection:
                 raise RuntimeError(f"MCP server {self.name!r} closed stdin")
             view = view[written:]
 
-    def _read(self, deadline, *, wait=True):
+    def _receive(self, seconds):
+        """The next bytes, none at the end, or None after the limit."""
+        if _WINDOWS:
+            return self.windows.receive(seconds)
         fd = self.process.stdout.fileno()
+        end = time.monotonic() + seconds
+        while select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+            with suppress(BlockingIOError):
+                return os.read(fd, 65536)
+        return None
+
+    def _read(self, deadline, *, wait=True):
         while True:
             newline = self.buffer.find(b"\n")
             if newline >= 0:
@@ -416,15 +566,11 @@ class _Connection:
                 return value
             if len(self.buffer) >= _MAX_MESSAGE:
                 raise RuntimeError("MCP response exceeds size limit")
-            remaining = max(0, deadline - time.monotonic()) if wait else 0
-            if not select.select([fd], [], [], remaining)[0]:
+            chunk = self._receive(max(0, deadline - time.monotonic()) if wait else 0)
+            if chunk is None:
                 if wait:
                     raise TimeoutError(f"MCP server {self.name!r} timed out reading")
                 return None
-            try:
-                chunk = os.read(fd, min(65536, _MAX_MESSAGE - len(self.buffer)))
-            except BlockingIOError:
-                continue
             if not chunk:
                 raise RuntimeError(f"MCP server {self.name!r} closed stdout")
             self.buffer.extend(chunk)
@@ -636,6 +782,9 @@ class _Connection:
         future = None
         try:
             future = self.executor.submit(copy_context().run, operation, *args)
+            # An interrupt cannot end a wait on Windows, only follow it.
+            while _WINDOWS and not future.done():
+                wait_for([future], 0.1)
             return future.result()
         except KeyboardInterrupt:
             if cancelled is not None:
@@ -753,6 +902,9 @@ class _Connection:
         self.stray_lines = 0
         if process is None:
             return ""
+        if _WINDOWS:
+            self.windows.end()
+            return stderr.finish()
         # The group ID stays taken until wait() below reaps its leader.
         with suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGTERM)

@@ -21,30 +21,36 @@ use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitCode};
 use std::sync::{LazyLock, mpsc};
 
+/// Start a child that dies with this process.
+fn spawn_child(command: Command) -> io::Result<Child> {
+    on_spawner(move || process::start(command))
+}
+
 // Linux's parent-death signal tracks the thread that launched the child.
 // The service handles requests on short-lived threads, so use one persistent
 // spawner. The caller holds its socket open until spawn() replies.
-fn spawn_child(mut command: Command) -> io::Result<Child> {
-    type Task = (Command, mpsc::Sender<io::Result<Child>>);
+fn on_spawner(start: impl FnOnce() -> io::Result<Child> + Send + 'static) -> io::Result<Child> {
+    type Task = Box<dyn FnOnce() + Send>;
     static SPAWNER: LazyLock<io::Result<mpsc::Sender<Task>>> = LazyLock::new(|| {
         let (tx, rx) = mpsc::channel::<Task>();
         // Deliberately detached for the lifetime of this process.
         let handle = std::thread::Builder::new()
             .name("process-launcher".into())
             .spawn(move || {
-                for (mut command, reply) in rx {
-                    let _ = reply.send(command.spawn());
+                for task in rx {
+                    task();
                 }
             })?;
         drop(handle);
         Ok(tx)
     });
-    process::tie(&mut command)?;
     let (tx, rx) = mpsc::channel();
     SPAWNER
         .as_ref()
         .map_err(|e| io::Error::new(e.kind(), e.to_string()))?
-        .send((command, tx))
+        .send(Box::new(move || {
+            let _ = tx.send(start());
+        }))
         .map_err(|_| io::Error::other("spawner stopped"))?;
     rx.recv()
         .map_err(|_| io::Error::other("spawner unavailable"))?
@@ -238,6 +244,10 @@ enum Action {
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     Guard,
+    /// Print each argument on a line, for the results of a built-in check.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Lines { lines: Vec<String> },
 }
 
 #[derive(clap::Args)]
@@ -353,6 +363,11 @@ fn run() -> Result<ExitCode> {
             process::guard();
             return Ok(ExitCode::SUCCESS);
         }
+        #[cfg(windows)]
+        Action::Lines { lines } => {
+            show(io::stdout(), &lines.join("\n"))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Action::Doctor => {
             return display(
                 provision::doctor(&name).unwrap_or_else(session::error),
@@ -367,7 +382,7 @@ fn run() -> Result<ExitCode> {
             return display(
                 json!({
                     "ok": true, "version": version, "guide": guide, "release": release,
-                    "text": format!("Use a local irippybox binary with the matching SDK.\nPython, TypeScript, Rust and Go guides: {guide}\nLinux and macOS bundles, Python wheel and npm tarball: {release}")
+                    "text": format!("Use a local irippybox binary with the matching SDK.\nPython, TypeScript, Rust and Go guides: {guide}\nLinux, macOS and Windows bundles, Python wheel and npm tarball: {release}")
                 }),
                 cli.json,
             );
@@ -622,5 +637,6 @@ fn display(value: Value, as_json: bool) -> Result<ExitCode> {
 }
 
 fn main() -> Result<ExitCode> {
+    files::settle();
     run()
 }

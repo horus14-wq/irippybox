@@ -6,10 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, atomic::AtomicBool};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -142,19 +141,14 @@ fn text<'a>(req: &'a Value, key: &str) -> Result<&'a str> {
     Ok(value)
 }
 
-fn load_notes(path: &PathBuf) -> Result<Notes> {
-    let f = match files::options().read(true).open(path) {
+fn load_notes(path: &Path) -> Result<Notes> {
+    let f = match files::open_with(OpenOptions::new().read(true), path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Notes::default()),
         Err(err) => return Err(err.into()),
     };
-    let meta = f.metadata()?;
     ensure!(
-        meta.is_file()
-            && files::is_own(&meta)
-            && meta.nlink() == 1
-            && meta.mode() & 0o077 == 0
-            && meta.len() <= 256 * 1024,
+        files::is_private(&f)? && f.metadata()?.len() <= 256 * 1024,
         "invalid session notes"
     );
     Ok(serde_json::from_reader(f.take(256 * 1024))?)
@@ -170,7 +164,7 @@ impl Workspace {
         let path = crate::jobs::storage_root()?
             .map(|root| root.join(format!("notes-{key}-{scoped}.json")));
         let notes = path
-            .as_ref()
+            .as_deref()
             .map(load_notes)
             .transpose()?
             .unwrap_or_default();
@@ -265,7 +259,7 @@ impl Workspace {
             file.write_all(&data)?;
             file.as_file().sync_all()?;
             file.persist(path)?;
-            File::open(dir)?.sync_all()?;
+            files::sync_folder(dir)?;
         }
         *notes = updated;
         events::publish("artifact.created", json!({"kind":kind}));

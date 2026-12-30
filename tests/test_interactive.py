@@ -3,11 +3,12 @@
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import tempfile
 import unittest
 import uuid
+
+from support import Lines
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +34,7 @@ class InteractiveTests(unittest.TestCase):
     def connect(self):
         peer = subprocess.Popen([*self.argv, "mcp"], cwd=self.cwd, env=self.env, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, text=True)
+        peer.lines = Lines(peer.stdout)
         self.addCleanup(self.close, peer)
         return peer
 
@@ -44,7 +46,7 @@ class InteractiveTests(unittest.TestCase):
         except subprocess.TimeoutExpired:
             peer.kill()
             peer.wait(timeout=5)
-        peer.stdout.close()
+        peer.lines.close()
 
     def call(self, name, arguments, *, peer=None, tasks=False, **fields):
         peer = peer or self.peer
@@ -61,8 +63,9 @@ class InteractiveTests(unittest.TestCase):
         message = {"jsonrpc": "2.0", "id": self.index, "method": "tools/call", "params": params}
         peer.stdin.write(json.dumps(message) + "\n")
         peer.stdin.flush()
-        self.assertTrue(select.select([peer.stdout], [], [], 5)[0], name)
-        response = json.loads(peer.stdout.readline())
+        line = peer.lines.get(5)
+        self.assertTrue(line, name)
+        response = json.loads(line)
         self.assertEqual(response["id"], self.index)
         return response
 

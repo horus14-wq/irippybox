@@ -1,7 +1,4 @@
-use std::io::{self, Read, Write};
-use std::net::Shutdown;
-use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+use std::io;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -28,9 +25,130 @@ pub(crate) fn remaining(end: Instant) -> Result<Duration> {
 
 // One local socket pair lets us service stdin and stdout without blocking on
 // either direction or leaving reader threads behind when the deadline expires.
+#[cfg(unix)]
+mod wire {
+    use std::io::{self, Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+
+    pub struct Wire(UnixStream);
+
+    impl Wire {
+        pub fn connect(command: &mut Command, input: bool) -> io::Result<Self> {
+            let (client, peer) = UnixStream::pair()?;
+            client.set_nonblocking(true)?;
+            if input {
+                command.stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)));
+            }
+            command.stdout(Stdio::from(OwnedFd::from(peer)));
+            Ok(Self(client))
+        }
+
+        pub fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            self.0.write(input)
+        }
+
+        pub fn finish(&mut self) -> io::Result<()> {
+            self.0.shutdown(Shutdown::Write)
+        }
+
+        pub fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+}
+
+// Windows gives programs no sockets as stdin and stdout, and its pipes always
+// block. A pipe tells how much it holds, so only the input needs a thread. That
+// thread ends with the CLI, which holds the only other end.
+#[cfg(windows)]
+mod wire {
+    use std::ffi::c_void;
+    use std::io::{self, PipeReader, PipeWriter, Read, Write};
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::process::Command;
+    use std::ptr::{null, null_mut};
+    use std::thread;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: RawHandle,
+            buffer: *mut c_void,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            left: *const u32,
+        ) -> i32;
+    }
+
+    pub struct Wire {
+        input: Option<PipeWriter>,
+        output: PipeReader,
+    }
+
+    impl Wire {
+        pub fn connect(command: &mut Command, input: bool) -> io::Result<Self> {
+            let (output, stdout) = io::pipe()?;
+            command.stdout(stdout);
+            let input = if input {
+                let (stdin, input) = io::pipe()?;
+                command.stdin(stdin);
+                Some(input)
+            } else {
+                None
+            };
+            Ok(Self { input, output })
+        }
+
+        pub fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            if let Some(mut pipe) = self.input.take() {
+                let input = input.to_vec();
+                // The reply shows whether the CLI had enough of the input.
+                thread::Builder::new().spawn(move || pipe.write_all(&input))?;
+            }
+            Ok(input.len())
+        }
+
+        pub fn finish(&mut self) -> io::Result<()> {
+            self.input = None;
+            Ok(())
+        }
+
+        pub fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let mut available = 0;
+            // SAFETY: The handle is open, and only the count is written.
+            let known = unsafe {
+                PeekNamedPipe(
+                    self.output.as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut available,
+                    null(),
+                )
+            };
+            if known == 0 {
+                let error = io::Error::last_os_error();
+                return match error.kind() {
+                    // The other end is closed and nothing is left.
+                    io::ErrorKind::BrokenPipe => Ok(0),
+                    _ => Err(error),
+                };
+            }
+            if available == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.output.read(buffer)
+        }
+    }
+}
+
 fn exchange(
     child: &mut Child,
-    mut socket: UnixStream,
+    mut wire: wire::Wire,
     mut input: &[u8],
     end: Instant,
 ) -> Result<(ExitStatus, Vec<u8>)> {
@@ -43,7 +161,7 @@ fn exchange(
         let status = child.try_wait()?;
         let mut progress = false;
         if !input.is_empty() {
-            match socket.write(input) {
+            match wire.write(input) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
                 Ok(n) => {
                     input = &input[n..];
@@ -55,11 +173,11 @@ fn exchange(
             }
         }
         if input.is_empty() && !sent {
-            socket.shutdown(Shutdown::Write)?;
+            wire.finish()?;
             sent = true;
         }
         if !eof {
-            match socket.read(&mut buffer) {
+            match wire.read(&mut buffer) {
                 Ok(0) => eof = true,
                 Ok(n) => {
                     if output.len() + n > MAX_FRAME {
@@ -98,34 +216,29 @@ impl Session {
         if input.is_some_and(|text| text.len() >= MAX_FRAME) {
             return Err(Error::InvalidInput("CLI input must be smaller than 8 MiB"));
         }
-        let (client, peer) = UnixStream::pair()?;
-        client.set_nonblocking(true)?;
-        let stdin = if input.is_some() {
-            Stdio::from(OwnedFd::from(peer.try_clone()?))
-        } else {
-            Stdio::null()
-        };
-        remaining(end)?;
-        let mut child = Command::new(&self.binary)
-            .current_dir(&self.cwd)
+        let mut cli = Command::new(&self.binary);
+        cli.current_dir(&self.cwd)
             .arg(format!("--session={}", self.name))
             .args(["--json", command])
             .args(args)
-            .stdin(stdin)
-            .stdout(Stdio::from(OwnedFd::from(peer)))
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let wire = wire::Wire::connect(&mut cli, input.is_some())?;
+        remaining(end)?;
+        let mut child = cli.spawn()?;
+        // The command holds the CLI's ends, which would keep the wire open.
+        drop(cli);
         self.used.store(true, Ordering::Relaxed);
-        let (status, output) =
-            match exchange(&mut child, client, input.unwrap_or("").as_bytes(), end) {
-                Ok(reply) => reply,
-                Err(error) => {
-                    // Only abandon this CLI call. Never interrupt the whole session.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error);
-                }
-            };
+        let (status, output) = match exchange(&mut child, wire, input.unwrap_or("").as_bytes(), end)
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                // Only abandon this CLI call. Never interrupt the whole session.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         let raw: Value = serde_json::from_slice(&output).map_err(|_| Error::InvalidReply)?;
         if !raw.is_object()
             || (command == "route"
@@ -243,6 +356,14 @@ case "$3" in
     *) printf 'not JSON\n' ;;
 esac
 "#;
+            // Windows starts no shell scripts. A batch file passes its
+            // arguments on to the shell that comes with Git.
+            if cfg!(windows) {
+                let path = path.with_extension("cmd");
+                fs::write(path.with_extension("sh"), script)?;
+                fs::write(&path, "@sh \"%~dpn0.sh\" %*\r\n")?;
+                return Ok(Self(path));
+            }
             // Only the writer owns a writable descriptor. A parallel test's
             // child cannot inherit it across fork and cause ETXTBSY on exec.
             let status = Command::new("/bin/sh")
@@ -266,6 +387,9 @@ esac
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
+            if cfg!(windows) {
+                let _ = fs::remove_file(self.0.with_extension("sh"));
+            }
         }
     }
 

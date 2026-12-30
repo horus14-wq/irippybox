@@ -4,12 +4,13 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import tempfile
 import time
 import unittest
 import uuid
+
+from support import Lines
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -234,15 +235,17 @@ class TaskTests(unittest.TestCase):
         peer = subprocess.Popen([self.binary, "--session", self.session, "mcp"], env=self.env,
                                 cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 text=True)
-        with peer:
+        # The input closes first, which ends the program and then its output.
+        with peer, Lines(peer.stdout) as lines, peer.stdin:
             def send(number, **fields):
                 caps = {"elicitation": {"form": {}}, "extensions": {TASKS: {}}}
                 params = {"_meta": {VERSION: "2026-07-28", CAPS: caps}, **call, **fields}
                 message = {"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": params}
                 peer.stdin.write(json.dumps(message) + "\n")
                 peer.stdin.flush()
-                self.assertTrue(select.select([peer.stdout], [], [], 5)[0])
-                return json.loads(peer.stdout.readline())
+                line = lines.get(5)
+                self.assertTrue(line)
+                return json.loads(line)
 
             review = send(1)["result"]
             self.assertEqual(review["resultType"], "input_required")

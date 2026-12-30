@@ -4,12 +4,13 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import tempfile
 import time
 import unittest
 import uuid
+
+from support import Lines
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,17 +32,18 @@ class EventTests(unittest.TestCase):
     def connect(self):
         self.process = subprocess.Popen([*self.argv, "mcp"], cwd=self.cwd, env=self.env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-        self.addCleanup(self.close, self.process)
+        self.lines = Lines(self.process.stdout)
+        self.addCleanup(self.close, self.process, self.lines)
 
     @staticmethod
-    def close(process):
+    def close(process, lines):
         process.stdin.close()
         try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=3)
-        process.stdout.close()
+        lines.close()
 
     def cli(self, *args, check=True):
         result = subprocess.run([*self.argv, "--json", *args], env=self.env, cwd=self.cwd,
@@ -57,8 +59,9 @@ class EventTests(unittest.TestCase):
         self.process.stdin.write(json.dumps(message).encode() + b"\n")
 
     def receive(self):
-        self.assertTrue(select.select([self.process.stdout], [], [], 5)[0], "no stdio response")
-        return json.loads(self.process.stdout.readline())
+        line = self.lines.get(5)
+        self.assertTrue(line, "no stdio response")
+        return json.loads(line)
 
     def poll(self, **params):
         self.send("events/poll", name="job.started", **params)
@@ -72,7 +75,7 @@ class EventTests(unittest.TestCase):
             return reply["_meta"]["irippybox/details"] if name == "result" else reply["structuredContent"]
 
         job = self.cli("bg", "until test -e ready; do sleep 0.02; done")
-        origin = self.process
+        origin = self.process, self.lines
         self.assertTrue(call("result", id=job["id"], watch=True)["watching"])
         self.connect()
         self.assertTrue(call("result", id=job["id"], watch=True)["watching"])
@@ -83,7 +86,7 @@ class EventTests(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
         self.assertNotIn("completions", call("jobs"))
-        self.process = origin
+        self.process, self.lines = origin
         self.assertNotIn("completions", call("resume"))
         self.assertNotIn("completions", call("result", id=job["id"]))
         notice, = call("jobs")["completions"]
@@ -102,7 +105,7 @@ class EventTests(unittest.TestCase):
         first = self.poll(cursor=None)
         self.assertEqual(first["events"], [])
         self.assertGreater(first["nextPollMs"], 0)
-        self.close(self.process)
+        self.close(self.process, self.lines)
         ids = [self.cli("bg", "true")["id"] for _ in range(2)]
         self.connect()
         page = self.poll(cursor=first["cursor"], maxEvents=1)
@@ -167,7 +170,7 @@ class EventTests(unittest.TestCase):
         self.send("notifications/cancelled", None, requestId="live")
         self.send("events/list", 5)
         self.assertEqual(self.receive()["id"], 5)
-        self.assertFalse(select.select([self.process.stdout], [], [], 0.7)[0])
+        self.assertIsNone(self.lines.get(0.7))
 
 
 if __name__ == "__main__":

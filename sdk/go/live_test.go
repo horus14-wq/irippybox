@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -18,7 +19,16 @@ import (
 
 func workspace(t *testing.T) (irippybox.Options, context.Context) {
 	t.Helper()
-	dir := t.TempDir()
+	// The path of a socket has a limit, and t.TempDir puts the name of the test into it.
+	dir, err := os.MkdirTemp("", "go-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
 	binary := os.Getenv("IRIPPYBOX_BIN")
 	if binary == "" {
 		const debug = "../../target/debug/irippybox"
@@ -28,9 +38,7 @@ func workspace(t *testing.T) (irippybox.Options, context.Context) {
 	}
 	python := os.Getenv("IRIPPYBOX_PYTHON")
 	if python == "" {
-		var err error
-		python, err = exec.LookPath("python3")
-		if err != nil {
+		if python, err = exec.LookPath("python3"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -39,8 +47,20 @@ func workspace(t *testing.T) (irippybox.Options, context.Context) {
 	return irippybox.Options{
 		Dir:    dir,
 		Binary: binary,
-		Env:    []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "IRIPPYBOX_PYTHON=" + python},
+		Env:    environment(dir, "IRIPPYBOX_PYTHON="+python),
 	}, ctx
+}
+
+// environment keeps routes, storage and settings of this user out of the tests.
+func environment(home string, extra ...string) []string {
+	if runtime.GOOS != "windows" {
+		return append([]string{"HOME=" + home, "PATH=/usr/bin:/bin"}, extra...)
+	}
+	data := filepath.Join(home, "AppData")
+	return append([]string{
+		"USERPROFILE=" + home, "APPDATA=" + filepath.Join(data, "Roaming"), "LOCALAPPDATA=" + filepath.Join(data, "Local"),
+		"PATH=" + os.Getenv("PATH"),
+	}, extra...)
 }
 
 func open(t *testing.T, opts irippybox.Options) *irippybox.Session {

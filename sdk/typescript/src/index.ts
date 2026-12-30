@@ -1,6 +1,6 @@
 /** Async Node.js client for the local irippybox CLI. */
 import { randomBytes } from "node:crypto";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { aborted, invoke, IrippyboxError, routeLabel, timeout, TimeoutError } from "./cli.ts";
 import type { CallOptions, RequestOptions } from "./cli.ts";
@@ -14,7 +14,7 @@ export { IrippyboxError, TimeoutError };
 export type { CallOptions, RequestOptions };
 export type * from "./replies.ts";
 
-export const VERSION = "0.9.0-rc.4";
+export const VERSION = "0.9.0-rc.5";
 const MAX_WAIT_MS = 5_000;
 
 export interface SessionOptions {
@@ -125,7 +125,7 @@ export class Session {
     this.#env = { ...(options.env ?? process.env) };
     this.cwd = resolve(options.cwd ?? ".");
     const binary = options.binary ?? (this.#env.IRIPPYBOX_BIN || "irippybox");
-    this.binary = binary.includes("/") ? resolve(binary) : binary;
+    this.binary = binary === basename(binary) ? binary : resolve(binary);
     this.autoStop = options.autoStop ?? generated;
     this.timeoutMs = timeout(options.timeoutMs ?? 30_000);
   }

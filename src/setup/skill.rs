@@ -75,13 +75,13 @@ pub(crate) fn configure(target: ClientTarget, collaboration: bool, remove: bool)
             write_config(&path, before.as_ref(), text)?;
         } else {
             let parent = path.parent().context("missing skill directory")?;
-            let locked = lock_directory(parent)?;
+            let _locked = lock_directory(parent)?;
             ensure!(
                 unchanged(before.as_ref(), read_config(&path)?.as_ref()),
                 "skill changed while preparing removal"
             );
             std::fs::remove_file(&path)?;
-            locked.sync_all()?;
+            crate::files::sync_folder(parent)?;
         }
     }
     let action = match (changed, applied, remove) {

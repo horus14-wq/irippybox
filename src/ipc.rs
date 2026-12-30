@@ -6,14 +6,29 @@ mod system;
 #[cfg(target_os = "macos")]
 #[path = "ipc/macos.rs"]
 mod system;
+#[cfg(windows)]
+#[path = "ipc/windows.rs"]
+mod system;
 
-pub use system::{Address, Listener, listening, wait_closed};
+#[cfg(not(target_os = "linux"))]
+#[path = "ipc/sockets.rs"]
+mod sockets;
+#[cfg(unix)]
+#[path = "ipc/unix.rs"]
+mod unix;
 
-use std::io::{self, ErrorKind};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
-pub use std::os::unix::net::UnixStream as Stream;
-use std::time::{Duration, Instant};
+#[cfg(not(target_os = "linux"))]
+pub use sockets::{Address, Listener, listening};
+pub use system::wait_closed;
+#[cfg(target_os = "linux")]
+pub use system::{Address, Listener, listening};
+#[cfg(windows)]
+pub use system::{Stream, pair};
+#[cfg(unix)]
+pub use unix::{Stream, pair, poll, readable};
+
+use std::io;
+use std::time::Duration;
 
 /// Which ends had closed when a wait returned. None of them means a timeout.
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -41,69 +56,11 @@ pub fn check_peer(stream: &Stream) -> anyhow::Result<crate::process::Pid> {
     }
 }
 
-/// Wait for a client, but return without one after the limit and when the
-/// connection failed in a way that says nothing about the next one.
-fn accept(listener: &UnixListener, limit: Duration) -> io::Result<Option<Stream>> {
-    let ready = poll(&mut [readable(listener)], Some(limit))
-        .and_then(|ready| ready.then(|| listener.accept()).transpose());
-    match ready {
-        Ok(client) => Ok(client.map(|(stream, _)| stream)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::ConnectionAborted | ErrorKind::Interrupted | ErrorKind::WouldBlock
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-            ) =>
-        {
-            // The pending connection keeps the listener readable. Avoid
-            // spinning while existing clients release resources.
-            std::thread::sleep(Duration::from_millis(100));
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub fn readable(source: &impl AsRawFd) -> libc::pollfd {
-    libc::pollfd {
-        fd: source.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    }
-}
-
-/// Whether one of these is ready. The caller keeps the descriptors open.
-pub fn poll(fds: &mut [libc::pollfd], limit: Option<Duration>) -> io::Result<bool> {
-    let end = limit.map(|limit| Instant::now() + limit);
-    loop {
-        let timeout = end.map_or(-1, |end| {
-            let left = end.saturating_duration_since(Instant::now());
-            i32::try_from(left.as_millis()).unwrap_or(i32::MAX)
-        });
-        // SAFETY: the slice is valid for its length during the call.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-        if n >= 0 {
-            return Ok(n > 0);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
 #[test]
 fn a_wait_tells_a_half_closed_connection_from_unread_data() {
     use std::io::Write;
-    let (ours, mut theirs) = Stream::pair().unwrap();
-    let (other, _kept) = Stream::pair().unwrap();
+    let (ours, mut theirs) = pair().unwrap();
+    let (other, _kept) = pair().unwrap();
     assert!(!disconnected(&ours).unwrap());
     theirs.write_all(b"unread").unwrap();
     assert!(!disconnected(&ours).unwrap());
@@ -120,7 +77,7 @@ fn a_wait_notices_the_end_of_a_process() {
         .spawn()
         .unwrap();
     let handle = crate::process::Handle::of(child.id() as i32).unwrap();
-    let (ours, _theirs) = Stream::pair().unwrap();
+    let (ours, _theirs) = pair().unwrap();
     let wait = |limit| wait_closed(&[&ours], Some(&handle), limit).unwrap();
     assert!(!wait(Some(std::time::Duration::from_millis(20))).any());
     child.kill().unwrap();
