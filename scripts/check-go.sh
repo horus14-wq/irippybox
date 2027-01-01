@@ -9,11 +9,11 @@ cd "$(dirname "$0")/.."
     cd golang
     test -z "$(gofmt -l .)"
     go vet -mod=readonly ./...
-    flags=()
+    flags=(-mod=readonly -count=1)
     if [[ "${IRIPPYBOX_TEST_CGO:-}" == 1 ]]; then
         flags+=(-race)
     fi
-    go test -mod=readonly -count=1 "${flags[@]}" ./...
+    go test "${flags[@]}" ./...
 )
 "$IRIPPYBOX_BIN" setup --lang go --apply
 "$IRIPPYBOX_BIN" doctor --lang go
