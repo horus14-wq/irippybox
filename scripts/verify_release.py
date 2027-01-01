@@ -138,11 +138,15 @@ def verify(archive, version):
             require(sdk["version"] == version and sdk["release"].endswith("/v" + version),
                     "wrong SDK release")
             cli("doctor")
+            require(cli("doctor", "--lang", "python")["languages"]["python"]["available"],
+                    "packaged Python diagnostics failed")
+            require(not cli("setup", "--lang", "python")["changed"], "setup replaced a working Python")
             cli("exec", "release_value = 42")
             require(cli("exec", "release_value")['text'].strip() == "42", "cell did not persist")
             sdk_check = (
                 "import sys; sys.path.insert(0, sys.argv[1]); from irippybox import Session; "
                 "s = Session(name='release_check', binary=sys.argv[2]); "
+                "assert s.languages('python')['languages']['python']['available']; "
                 "assert s.execute('release_value + 1').strip() == '43'"
             )
             run(sys.executable, "-I", "-c", sdk_check, str(root / "archive/python"), str(binary))

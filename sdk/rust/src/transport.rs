@@ -277,6 +277,15 @@ mod tests {
             let path = std::env::temp_dir().join(Session::new()?.name());
             let script = r#"#!/bin/sh
 case "$3:$4" in
+    exec:--lang)
+        test "$#" = 6 && test "$5" = typescript && test "$6" = - || exit 2
+        printf '{"ok":true,"text":"%s"}\n' "$(( $(wc -c) ))"
+        exit
+        ;;
+    inspect:--lang|interrupt:--lang|reset:--lang|doctor:--lang|doctor:--languages)
+        printf '{"ok":true,"text":"%s %s %s %s %s"}\n' "$3" "$4" "$5" "$6" "$7"
+        exit
+        ;;
     result:8|receipt:8|cancel:8|share:8)
         for last do :; done
         test "$last" = "--run-id=original" || exit 2
@@ -391,6 +400,31 @@ esac
                 let _ = fs::remove_file(self.0.with_extension("sh"));
             }
         }
+    }
+
+    #[test]
+    fn selecting_a_language_scopes_each_operation() -> Result<()> {
+        use crate::Language;
+        let fixture = Fixture::new()?;
+        let session = fixture.session()?;
+        let kernel = session.kernel(Language::TypeScript);
+        assert_eq!(kernel.execute("const x: number = 7")?, "19");
+        assert_eq!(
+            kernel.inspect(Some("-x"))?.text,
+            "inspect --lang typescript -- -x"
+        );
+        assert_eq!(
+            kernel.interrupt()?.text.trim(),
+            "interrupt --lang typescript"
+        );
+        assert_eq!(kernel.reset()?.text.trim(), "reset --lang typescript");
+        assert_eq!(
+            session.kernel(Language::Rust).doctor()?.text.trim(),
+            "doctor --lang rust"
+        );
+        assert_eq!(session.languages()?.text.trim(), "doctor --languages");
+        assert_eq!(session.execute("21 * 2")?, "6");
+        Ok(())
     }
 
     #[test]

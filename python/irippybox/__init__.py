@@ -110,7 +110,32 @@ class Receipt(TypedDict, total=False):
     stderr_sha256: str | None
 
 
-class Reply(_Outcome, _JobDetails, total=False):
+class LanguageInfo(TypedDict, total=False):
+    """A runtime reported by languages(), or a reason why it is unavailable."""
+
+    available: bool
+    managed: bool
+    path: str
+    version: str
+    kernel: str
+    adapter: str
+    jupyter_client: str
+    evcxr: str
+    mojokernel: str
+    node: str
+    node_version: str
+    reason: str
+    hint: str
+
+
+class LanguagesReply(_Outcome, total=False):
+    """Runtime diagnostics, including unavailable entries when ok is false."""
+
+    languages: dict[str, LanguageInfo]
+    directory: str
+
+
+class Reply(LanguagesReply, _JobDetails, total=False):
     """CLI JSON, unchanged. Check ok before using command-specific fields."""
 
     id: int
@@ -378,6 +403,12 @@ class _Commands(ABC, Generic[_Response]):
         """Check whether the CLI can run the configured Python interpreter."""
         return self.request("doctor")
 
+    def _languages(self, language: str | None) -> _Response:
+        if language is None:
+            return self.request("doctor", "--languages")
+        _require_string(language, "language")
+        return self.request("doctor", "--lang", language)
+
     def sessions(self) -> _Response:
         """List available local sessions."""
         return self.request("sessions")
@@ -506,6 +537,10 @@ class Session(_Commands[Reply]):
 
     def __enter__(self) -> Self:
         return self
+
+    def languages(self, language: str | None = None) -> LanguagesReply:
+        """Check one or all language runtimes. Missing entries make ok false."""
+        return self._languages(language)
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         try:
@@ -661,6 +696,10 @@ class AsyncSession(_Commands[_AsyncReply]):
     interrupt its running cell. Background jobs continue until explicitly
     cancelled or the session stops.
     """
+
+    async def languages(self, language: str | None = None) -> LanguagesReply:
+        """Check one or all language runtimes. Missing entries make ok false."""
+        return await self._languages(language)
 
     def __init__(
         self,

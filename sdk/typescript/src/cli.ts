@@ -37,6 +37,15 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+const languages = ["python", "javascript", "typescript", "js", "ts", "julia", "rust", "mojo"] as const;
+export type Language = typeof languages[number];
+
+export function languageArgs(language?: Language): string[] {
+  if (language === undefined || language === "python") return [];
+  if (!languages.includes(language)) throw new TypeError("unknown irippybox language");
+  return ["--lang", language];
+}
+
 export interface RequestOptions extends CallOptions {
   stdin?: string;
 }
@@ -102,8 +111,11 @@ export async function invoke(
 ): Promise<Reply> {
   if (signal?.aborted) throw aborted();
   if (stdin !== undefined && typeof stdin !== "string") throw new TypeError("stdin must be a string");
-  if (command === "exec" && (args.length !== 1 || args[0] !== "-" || stdin === undefined)) {
-    throw new TypeError("send Python source on stdin using exec -");
+  if (command === "exec") {
+    const selected = args.length === 3 && args[0] === "--lang" && languages.some(name => args[1] === name);
+    if ((args.length !== 1 && !selected) || args.at(-1) !== "-" || stdin === undefined) {
+      throw new TypeError("send cell source on stdin using exec -");
+    }
   }
   if (command === "route") {
     if (args.length !== 2 || args[0] !== "--" || !/^[0-9a-f]{64}$/.test(stdin?.trim() ?? "")) {

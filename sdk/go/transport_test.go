@@ -65,6 +65,46 @@ func fixtureTimeout(t *testing.T, body string, timeout time.Duration) (*irippybo
 	}), dir
 }
 
+func TestLanguageSelection(t *testing.T) {
+	s, dir := fixture(t, `if test "$3" = exec; then cat > cell; fi
+printf '%s\n' '{"ok":true,"text":"42"}'
+`)
+	ctx := context.Background()
+	k := s.Kernel(irippybox.Rust)
+	if value, err := k.Execute(ctx, "let x = 42;"); err != nil || value != "42" {
+		t.Fatal(value, err)
+	}
+	if _, err := k.Inspect(ctx, "-x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Interrupt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Reset(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Doctor(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Languages(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Kernel("invalid").Execute(ctx, "ignored"); err == nil {
+		t.Fatal("unsupported language accepted")
+	}
+	args, err := os.ReadFile(filepath.Join(dir, "args"))
+	prefix := "--session=-owner\n--json\n"
+	want := prefix + "exec\n--lang\nrust\n-\n" + prefix + "inspect\n--lang\nrust\n--\n-x\n" +
+		prefix + "interrupt\n--lang\nrust\n" + prefix + "reset\n--lang\nrust\n" +
+		prefix + "doctor\n--lang\nrust\n" + prefix + "doctor\n--languages\n"
+	if err != nil || string(args) != want {
+		t.Fatalf("unexpected argv %q %v", args, err)
+	}
+	if cell, err := os.ReadFile(filepath.Join(dir, "cell")); err != nil || string(cell) != "let x = 42;" {
+		t.Fatal("source not sent through stdin")
+	}
+}
+
 func TestCredentialAndCodeStayOnStdin(t *testing.T) {
 	s, dir := fixture(t, `cat > "$3.input"
 printf '%s\n' '{"ok":true,"text":"accepted"}'

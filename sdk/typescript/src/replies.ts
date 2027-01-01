@@ -10,6 +10,9 @@ export interface Failure {
   ok: false;
   text: string;
   error_code?: ErrorCode;
+  state_lost?: boolean;
+  interrupted?: boolean;
+  session_note?: string;
   storage_error?: string;
   retry_after_ms?: number;
   output_limit_bytes?: number;
@@ -24,7 +27,28 @@ export interface Success {
 
 /** Check ok before using the fields specific to a successful command. */
 export type Reply<T = unknown> = (Success & T) | Failure;
-export type CellReply = Reply & { truncated?: boolean; interrupted?: boolean };
+export type CellReply = Reply & {
+  truncated?: boolean;
+  interrupted?: boolean;
+  state_lost?: boolean;
+  session_note?: string;
+};
+export interface LanguageInfo {
+  available: boolean;
+  path?: string;
+  version?: string;
+  managed?: boolean;
+  kernel?: string;
+  adapter?: string;
+  jupyter_client?: string;
+  evcxr?: string;
+  mojokernel?: string;
+  node?: string;
+  node_version?: string;
+  reason?: string;
+  hint?: string;
+}
+export type LanguagesReply = Reply & { languages?: Record<string, LanguageInfo> };
 export type InspectReply = Reply<{
   symbols?: { name: string; type: string; size: number | null }[];
   table?: {

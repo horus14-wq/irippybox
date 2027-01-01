@@ -2,16 +2,16 @@
 import { randomBytes } from "node:crypto";
 import { basename, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { aborted, invoke, IrippyboxError, routeLabel, timeout, TimeoutError } from "./cli.ts";
-import type { CallOptions, RequestOptions } from "./cli.ts";
+import { aborted, invoke, IrippyboxError, languageArgs, routeLabel, timeout, TimeoutError } from "./cli.ts";
+import type { CallOptions, Language, RequestOptions } from "./cli.ts";
 import type {
   AuditReply, CellReply, DescriptionReply, DoctorReply, Failure, FinishedJob, InspectReply, JobReply,
-  JobsReply, LinesReply, ReadReply, ReceiptReply, Reply, ResumeReply, RouteReply, SharedReceipt,
+  JobsReply, LanguagesReply, LinesReply, ReadReply, ReceiptReply, Reply, ResumeReply, RouteReply, SharedReceipt,
   VerifyReply, WaitedVerifyReply,
 } from "./replies.ts";
 
 export { IrippyboxError, TimeoutError };
-export type { CallOptions, RequestOptions };
+export type { CallOptions, Language, RequestOptions };
 export type * from "./replies.ts";
 
 export const VERSION = "0.9.0-rc.5";
@@ -29,6 +29,11 @@ export interface SessionOptions {
   timeoutMs?: number;
   /** Complete child environment, defaulting to a snapshot of process.env. */
   env?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface KernelOptions extends CallOptions {
+  /** Defaults to Python. JavaScript and TypeScript share one kernel. */
+  language?: Language;
 }
 
 export interface StartOptions extends CallOptions {
@@ -156,21 +161,30 @@ export class Session {
     return this.#call(command, args, options);
   }
 
-  /** Execute Python, returning the cell text or throwing on a failed cell. */
-  async execute(code: string, options: CallOptions = {}): Promise<string> {
+  /** Return the cell text or throw on a failed cell. */
+  async execute(code: string, options: KernelOptions = {}): Promise<string> {
     return checked("exec", await this.executeResult(code, options)).text;
   }
 
-  async executeResult(code: string, options: CallOptions = {}): Promise<CellReply> {
-    return this.#call("exec", ["-"], { ...options, stdin: string(code, "code") });
+  async executeResult(code: string, options: KernelOptions = {}): Promise<CellReply> {
+    return this.#call("exec", [...languageArgs(options.language), "-"], { ...options, stdin: string(code, "code") });
   }
 
-  inspect(name?: string, options: CallOptions = {}): Promise<InspectReply> {
-    return this.#call("inspect", name === undefined ? [] : ["--", name], options);
+  async inspect(name?: string, options: KernelOptions = {}): Promise<InspectReply> {
+    const args = languageArgs(options.language);
+    if (name !== undefined) args.push("--", name);
+    return this.#call("inspect", args, options);
   }
 
   doctor(options: CallOptions = {}): Promise<DoctorReply> {
     return this.#call("doctor", [], options);
+  }
+
+  /** Check one or all runtimes without starting a kernel or installing packages. */
+  async languages(options: KernelOptions = {}): Promise<LanguagesReply> {
+    const args = options.language === undefined ? ["--languages"]
+      : options.language === "python" ? ["--lang", "python"] : languageArgs(options.language);
+    return this.#call("doctor", args, options);
   }
 
   sessions(options: CallOptions = {}): Promise<Reply<{ sessions: string[] }>> {
@@ -319,12 +333,12 @@ export class Session {
   }
 
   /** Interrupt the session's active cell, which can belong to another client. */
-  interrupt(options: CallOptions = {}): Promise<Reply> {
-    return this.#call("interrupt", [], options);
+  async interrupt(options: KernelOptions = {}): Promise<Reply> {
+    return this.#call("interrupt", languageArgs(options.language), options);
   }
 
-  reset(options: CallOptions = {}): Promise<Reply> {
-    return this.#call("reset", [], options);
+  async reset(options: KernelOptions = {}): Promise<Reply> {
+    return this.#call("reset", languageArgs(options.language), options);
   }
 
   #finish(stop: boolean, options: CallOptions): Promise<Reply> {

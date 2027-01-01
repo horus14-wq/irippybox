@@ -4,7 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use irippybox_sdk::{Error, Handoff, Result, Session, SessionBuilder, Status, VerifyOptions};
+use irippybox_sdk::{
+    Error, Handoff, Language, Result, Session, SessionBuilder, Status, VerifyOptions,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -26,6 +28,31 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn language_handles_share_only_the_selected_kernel() -> Result<()> {
+    let dir = Workspace::new()?;
+    let session = dir.session().build()?;
+    let js = session.kernel(Language::JavaScript);
+    let report = match js.doctor() {
+        Err(Error::Rejected(reply))
+            if reply.text.contains("Cannot find executable node")
+                || reply.text.contains("too old") =>
+        {
+            return Ok(());
+        }
+        result => result?,
+    };
+    assert!(report.languages["javascript"].available);
+    session.execute("x = 15")?;
+    js.execute("const x = 21")?;
+    assert_eq!(js.execute("x * 2")?, "42");
+    assert_eq!(js.inspect(Some("x"))?.text, "21");
+    session.kernel(Language::TypeScript).reset()?;
+    assert_eq!(js.execute("typeof x")?, "'undefined'");
+    assert_eq!(session.execute("x")?, "15");
+    Ok(())
 }
 
 #[test]

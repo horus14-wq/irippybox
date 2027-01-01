@@ -1,4 +1,4 @@
-// Package irippybox controls persistent Python sessions and shell jobs through the local irippybox CLI.
+// Package irippybox controls persistent language kernels and shell jobs through the local irippybox CLI.
 //
 // Calls accept a context and never retry a submitted operation. A lost reply can
 // mean the operation took effect. Use Jobs or Resume before deciding what to do.
@@ -114,6 +114,7 @@ func (s *Session) GoString() string { return s.String() }
 type Reply struct {
 	OK                   bool   `json:"ok"`
 	Text                 string `json:"text"`
+	SessionNote          string `json:"session_note,omitempty"`
 	ErrorCode            string `json:"error_code,omitempty"`
 	StorageError         string `json:"storage_error"`
 	RetryAfterMS         uint64 `json:"retry_after_ms"`

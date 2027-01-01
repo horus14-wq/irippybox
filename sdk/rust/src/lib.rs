@@ -26,11 +26,13 @@
 //! leave submitted work running. Inspect [`Session::jobs`] before retrying.
 
 mod job;
+mod kernel;
 mod reply;
 mod transport;
 
 pub use job::Job;
-pub use reply::{Error, Line, Reply, Result, Status};
+pub use kernel::{Kernel, Language};
+pub use reply::{Error, LanguageInfo, Line, Reply, Result, Status};
 pub use serde_json::Value;
 
 use std::env;
@@ -183,15 +185,12 @@ impl Session {
 
     /// Pipe Python source to the CLI and retain all reply metadata.
     pub fn execute_result(&self, code: &str) -> Result<Reply> {
-        self.call("exec", &["-"], Some(code))
+        self.kernel(Language::Python).execute_result(code)
     }
 
     /// Inspect the session or one Python variable.
     pub fn inspect(&self, name: Option<&str>) -> Result<Reply> {
-        match name {
-            Some(name) => self.call("inspect", &["--", name], None),
-            None => self.call("inspect", &[], None),
-        }
+        self.kernel(Language::Python).inspect(name)
     }
 
     /// Check interpreter availability and execution settings.
@@ -279,12 +278,12 @@ impl Session {
 
     /// Interrupt the active cell, possibly another client's.
     pub fn interrupt(&self) -> Result<Reply> {
-        self.call("interrupt", &[], None)
+        self.kernel(Language::Python).interrupt()
     }
 
     /// Clear Python state while retaining shell jobs.
     pub fn reset(&self) -> Result<Reply> {
-        self.call("reset", &[], None)
+        self.kernel(Language::Python).reset()
     }
 
     /// Stop the session for all clients and consume this handle.

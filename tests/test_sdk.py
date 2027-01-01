@@ -578,6 +578,8 @@ print(json.dumps(response))
         self.assertEqual((await session.execute_result(""))["argv"], ["exec", "-"])
         self.assertEqual((await session.execute_result("1", language="julia"))["argv"],
                          ["exec", "--lang", "julia", "-"])
+        self.assertEqual((await session.languages())["argv"], ["doctor", "--languages"])
+        self.assertEqual((await session.languages("python"))["argv"], ["doctor", "--lang", "python"])
         self.assertEqual((await session.run("-recipe", "--"))["argv"], ["run", "--", "-recipe", "--"])
         self.assertEqual((await session.job(4).grep("-dash", stderr=True))["argv"],
                          ["result", "4", "--grep=-dash", "--stderr"])

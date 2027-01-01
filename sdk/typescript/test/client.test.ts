@@ -71,6 +71,20 @@ test("the CLI gets literal argv, with cell source and producer grants only on st
   assert.deepEqual(JSON.parse(started.text), ["--route=-build", "--", command]);
 });
 
+test("a language selects a kernel without exposing code in argv", async (t) => {
+  const session = cli(t, `
+    reply({text: JSON.stringify([args.slice(2),input])});
+  `);
+  assert.deepEqual(JSON.parse(await session.execute("let x = 42;", { language: "rust" })),
+    [["exec", "--lang", "rust", "-"], "let x = 42;"]);
+  const opts = { language: "ts" } as const;
+  assert.deepEqual(JSON.parse((await session.inspect("-x", opts)).text)[0], ["inspect", "--lang", "ts", "--", "-x"]);
+  assert.deepEqual(JSON.parse((await session.interrupt(opts)).text)[0], ["interrupt", "--lang", "ts"]);
+  assert.deepEqual(JSON.parse((await session.reset(opts)).text)[0], ["reset", "--lang", "ts"]);
+  assert.deepEqual(JSON.parse((await session.languages()).text)[0], ["doctor", "--languages"]);
+  assert.deepEqual(JSON.parse((await session.languages({ language: "python" })).text)[0], ["doctor", "--lang", "python"]);
+});
+
 test("reject grant-shaped labels, malformed parameters and source argv before launch", async () => {
   const session = new Session({ name: "named", binary: "/nonexistent-irippybox-cli" });
   for (const label of [grant, ` ${grant.toUpperCase()}\n`, "a/b", "a\n"]) {
@@ -79,6 +93,8 @@ test("reject grant-shaped labels, malformed parameters and source argv before la
     await assert.rejects(session.request("bg", [`--route=${label}`, "--", "true"]), TypeError);
   }
   await assert.rejects(session.request("exec", ["print('source')"]), TypeError);
+  await assert.rejects(session.request("exec", ["--lang", "ts", "private"], {stdin: ""}), TypeError);
+  await assert.rejects(session.request("exec", ["--lang", "private", "-"], {stdin: ""}), TypeError);
   await assert.rejects(session.request("route", [grant]), TypeError);
   await assert.rejects(session.verify("x", { show: true, fresh: true }), TypeError);
   await assert.rejects(session.result(1, { grep: "x", tail: 2 }), TypeError);

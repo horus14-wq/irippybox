@@ -110,6 +110,39 @@ pub struct Line {
     pub text: String,
 }
 
+/// A runtime or the reason it could not be used.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct LanguageInfo {
+    /// Whether the selected runtime and its dependencies were detected.
+    pub available: bool,
+    /// True when using an irippybox-managed install.
+    #[serde(default)]
+    pub managed: bool,
+    /// Executable or compiler package path.
+    pub path: Option<String>,
+    /// Language version, when known.
+    pub version: Option<String>,
+    /// Selected Jupyter kernelspec name.
+    pub kernel: Option<String>,
+    /// Python interpreter that hosts the Jupyter adapter.
+    pub adapter: Option<String>,
+    /// Jupyter client version.
+    pub jupyter_client: Option<String>,
+    /// Evcxr version, when known.
+    pub evcxr: Option<String>,
+    /// Mojo kernel version, when known.
+    pub mojokernel: Option<String>,
+    /// Node executable hosting the TypeScript compiler.
+    pub node: Option<String>,
+    /// Version of Node hosting TypeScript.
+    pub node_version: Option<String>,
+    /// Explanation when a component is unavailable.
+    pub reason: Option<String>,
+    /// How to fix a missing component.
+    pub hint: Option<String>,
+}
+
 /// The CLI's typed envelope with operation-specific JSON preserved in [`Reply::fields`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
@@ -132,6 +165,15 @@ pub struct Reply {
     pub returncode: Option<i32>,
     /// True if cell output was clipped.
     pub truncated: Option<bool>,
+    /// True for a cell that acknowledged an interrupt.
+    pub interrupted: Option<bool>,
+    /// A native interrupt may have discarded live values.
+    pub state_lost: Option<bool>,
+    /// Session start or state loss notice.
+    pub session_note: Option<String>,
+    /// Runtime checks by canonical language name, including missing dependencies.
+    #[serde(default)]
+    pub languages: BTreeMap<String, LanguageInfo>,
     /// True if bytes were omitted from retained standard output.
     pub stdout_truncated: Option<bool>,
     /// True if bytes were omitted from retained standard error.

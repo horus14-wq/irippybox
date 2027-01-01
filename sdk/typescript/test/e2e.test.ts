@@ -20,6 +20,25 @@ function workspace(t: TestContext) {
   } };
 }
 
+test("typed cells share Node state, reject mistakes and reset separately from Python", async (t) => {
+  const options = workspace(t);
+  const env = { ...options.env, IRIPPYBOX_NODE: process.execPath,
+    IRIPPYBOX_TYPESCRIPT: resolve(import.meta.dirname, "../node_modules/typescript") };
+  await withSession(async (session) => {
+    const ts = { language: "ts" } as const;
+    const js = { language: "js" } as const;
+    assert.ok((await session.languages(ts)).languages?.typescript?.available);
+    await session.execute("n = 17");
+    await session.execute("const n: number = 40", ts);
+    assert.equal(await session.execute("n + 2", js), "42");
+    assert.equal((await session.inspect("n", js)).text, "40");
+    assert.match((await session.executeResult("n.toUpperCase()", ts)).text, /TS2339/);
+    assert.ok((await session.reset(js)).ok);
+    assert.equal(await session.execute("typeof n", js), "'undefined'");
+    assert.equal(await session.execute("n"), "17");
+  }, { ...options, env });
+});
+
 test("generated sessions isolate Python state and stop even on callback failure", async (t) => {
   const options = workspace(t);
   const observer = new Session({ ...options, name: "observer" });

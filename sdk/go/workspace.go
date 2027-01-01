@@ -12,11 +12,12 @@ type Cell struct {
 	Reply
 	Truncated   bool `json:"truncated"`
 	Interrupted bool `json:"interrupted"`
+	StateLost   bool `json:"state_lost"`
 }
 
 // ExecuteResult evaluates trusted Python sent on stdin in the session's persistent interpreter.
 func (s *Session) ExecuteResult(ctx context.Context, code string) (Cell, error) {
-	return call[Cell](ctx, s, code, "exec", "-")
+	return s.Kernel(Python).ExecuteResult(ctx, code)
 }
 
 // Execute returns the cell's text. Use ExecuteResult for truncation and interruption flags.
@@ -48,10 +49,7 @@ type Inspection struct {
 
 // Inspect lists variables for an empty name or inspects one named value.
 func (s *Session) Inspect(ctx context.Context, name string) (Inspection, error) {
-	if name == "" {
-		return call[Inspection](ctx, s, "", "inspect")
-	}
-	return call[Inspection](ctx, s, "", "inspect", "--", name)
+	return s.Kernel(Python).Inspect(ctx, name)
 }
 
 // Diagnostics describes the interpreter, profile, storage and supervisor limits.
@@ -91,12 +89,12 @@ func (s *Session) Sessions(ctx context.Context) ([]string, error) {
 
 // Interrupt targets the session's active cell, which can belong to another client.
 func (s *Session) Interrupt(ctx context.Context) (Reply, error) {
-	return call[Reply](ctx, s, "", "interrupt")
+	return s.Kernel(Python).Interrupt(ctx)
 }
 
 // Reset clears the shared Python state while retaining jobs and their results.
 func (s *Session) Reset(ctx context.Context) (Reply, error) {
-	return call[Reply](ctx, s, "", "reset")
+	return s.Kernel(Python).Reset(ctx)
 }
 
 // NoteReply reports whether the note is persistent across restarts.

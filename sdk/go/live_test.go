@@ -63,6 +63,42 @@ func environment(home string, extra ...string) []string {
 	}, extra...)
 }
 
+func TestLiveLanguageSelection(t *testing.T) {
+	opts, ctx := workspace(t)
+	path, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("install Node.js for the live kernel check")
+	}
+	opts.Env = append(opts.Env, "IRIPPYBOX_NODE="+path)
+	s := open(t, opts)
+	js := s.Kernel(irippybox.JavaScript)
+	report, err := js.Doctor(ctx)
+	if err != nil || !report.Languages[irippybox.JavaScript].Available {
+		if strings.Contains(report.Text, "too old") {
+			t.Skip("Node.js 22.13+ required")
+		}
+		t.Fatalf("language report: %v %v", report, err)
+	}
+	if _, err := s.Execute(ctx, "x = 13"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.Execute(ctx, "const x = 42"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := js.Inspect(ctx, "x"); err != nil || r.Text != "42" {
+		t.Fatal(r, err)
+	}
+	if _, err := s.Kernel(irippybox.TypeScript).Reset(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if x, err := js.Execute(ctx, "typeof x"); err != nil || x != "'undefined'" {
+		t.Fatal(x, err)
+	}
+	if x, err := s.Execute(ctx, "x"); err != nil || x != "13" {
+		t.Fatal(x, err)
+	}
+}
+
 func open(t *testing.T, opts irippybox.Options) *irippybox.Session {
 	t.Helper()
 	s, err := irippybox.New(opts)
