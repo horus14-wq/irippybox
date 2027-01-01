@@ -25,8 +25,10 @@ async function serve() {
   // An infinite loop blocks the main event loop. A separate thread can
   // still ask V8 to unwind it. Wait for disarm before accepting another
   // cell so a late termination can never strike the next evaluation.
+  const claimed = new Int32Array(new SharedArrayBuffer(4))
   function monitor() {
     const { parentPort, workerData } = require('node:worker_threads')
+    const { flag, claimed } = workerData
     const { Session } = require('node:inspector/promises')
     const { existsSync } = require('node:fs')
     const session = new Session()
@@ -35,11 +37,17 @@ async function serve() {
     parentPort.on('message', async active => {
       if (active) {
         polling = setInterval(() => {
-          if (!existsSync(workerData)) return
+          if (!existsSync(flag)) return
           clearInterval(polling)
           parentPort.postMessage('abort')
-          // Give signal-aware asynchronous code a chance to clean up.
-          timer = setTimeout(() => { stopping = session.post('Runtime.terminateExecution') }, 75)
+          // Terminating inside an abort listener or its cleanup can leave
+          // Runtime.evaluate pending forever. Only one thread may go first.
+          timer = setTimeout(() => {
+            if (Atomics.exchange(claimed, 0, 1) === 0) {
+              stopping = session.post('Runtime.terminateExecution')
+                .then(() => parentPort.postMessage('terminated'))
+            }
+          }, 75)
         }, 20)
       } else {
         clearInterval(polling)
@@ -51,12 +59,13 @@ async function serve() {
     })
   }
   const watchdog = new Worker('(' + monitor.toString() + ')()', {
-    eval: true, workerData: flag, execArgv: []
+    eval: true, workerData: { flag, claimed }, execArgv: []
   })
   let controller, stopped
   watchdog.on('message', event => {
-    if (event === 'abort') controller.abort()
-    else stopped()
+    if (event === 'idle') return stopped()
+    // A blocked event loop handles the signal after V8 has unwound the loop.
+    if (event === 'terminated' || Atomics.exchange(claimed, 0, 1) === 0) controller.abort()
   })
 
   async function names() {
@@ -120,6 +129,7 @@ async function serve() {
         code = prepared.javascript
       }
       if (code !== undefined && !existsSync(flag)) {
+        Atomics.store(claimed, 0, 0)
         watchdog.postMessage(true)
         try {
           text = await evaluate(code)

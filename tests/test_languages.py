@@ -158,11 +158,30 @@ class LanguageTests(unittest.TestCase):
         self.call("exec", "--lang", "js", "const x = 42")
         for loop in ["while (true) {}", "for (;;) {}",
                      "await require('node:timers/promises').setTimeout(60000, 0, {signal:irippyboxSignal})"]:
-            with self.running("js", "require('node:fs').writeFileSync('ready', ''); " + loop) as pending:
+            with self.subTest(loop=loop), self.running(
+                    "js", "require('node:fs').writeFileSync('ready', ''); " + loop) as pending:
                 self.assertEqual(self.call("exec", "x"), "17")
                 self.assertTrue(self.interrupt(pending, "ts")["interrupted"])
-            self.assertEqual(self.call("exec", "--lang", "js", "x"), "42")
+                self.assertEqual(self.call("exec", "--lang", "js", "x"), "42")
         self.assertEqual(self.call("exec", "x"), "17")
+
+    @requires_node
+    def test_node_interrupt_allows_slow_abort_cleanup(self):
+        self.call("exec", "--lang", "js", "let x = 41")
+        # Deliberately outlast the watchdog's 75 ms wait for a blocked event loop.
+        code = """
+            require('node:fs').writeFileSync('ready', '')
+            try {
+                await require('node:timers/promises').setTimeout(60000, 0, {signal: irippyboxSignal})
+            } finally {
+                const end = Date.now() + 200
+                while (Date.now() < end) {}
+                x++
+            }
+        """
+        with self.running("js", code) as pending:
+            self.assertTrue(self.interrupt(pending, "js")["interrupted"])
+        self.assertEqual(self.call("exec", "--lang", "js", "x"), "42")
 
     @requires_ts
     def test_disconnected_client_keeps_node_values_and_types(self):
