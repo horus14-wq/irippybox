@@ -11,42 +11,15 @@ class JupyterWorker:
     def start(self):
         import subprocess
         import tempfile
-        from string import Template
-        try:
-            from jupyter_client import BlockingKernelClient
-            from jupyter_client.kernelspec import KernelSpecManager
-        except ImportError as exc:
-            raise RuntimeError(f"Install jupyter-client in {sys.executable} and register a {self.language} kernel") from exc
-
-        manager = KernelSpecManager()
-        requested = os.getenv(f"IRIPPYBOX_{self.language.upper()}_KERNEL")
-        matches = [name for name, spec in manager.get_all_specs().items()
-                   if spec["spec"].get("language", "").lower() == self.language]
-        if requested:
-            matches = [name for name in matches if name == requested]
-        elif self.language in matches:
-            matches = [self.language]
-        if len(matches) != 1:
-            raise RuntimeError(
-                f"Expected one {self.language} kernel, found {matches}. Check jupyter kernelspec list "
-                f"and IRIPPYBOX_{self.language.upper()}_KERNEL")
-        spec = manager.get_kernel_spec(matches[0])
-        env = os.environ.copy()
-        env.update({key: Template(value).safe_substitute(env) for key, value in spec.env.items()})
-        if self.language == "mojo":
-            # The server engine in mojokernel 26.1 can lose bindings between cells.
-            env.setdefault("MOJO_KERNEL_ENGINE", "pexpect")
-            env.setdefault("MOJO_KERNEL_LSP", "0")
+        _, spec, args, env = kernel_spec(self.language)
+        from jupyter_client import BlockingKernelClient
         env["IRIPPYBOX_INTERRUPT"] = self.flag
         self.interrupt_mode = spec.interrupt_mode
         with tempfile.TemporaryDirectory(dir=os.path.dirname(self.flag)) as folder:
             path = os.path.join(folder, "connection.json")
             client = BlockingKernelClient(connection_file=path, ip="127.0.0.1")
             client.write_connection_file()
-            args = [part.replace("{connection_file}", path).replace("{resource_dir}", spec.resource_dir)
-                    .replace("{prefix}", sys.prefix) for part in spec.argv]
-            if args[0] in ("python", "python3", f"python3.{sys.version_info.minor}"):
-                args[0] = sys.executable
+            args = [part.replace("{connection_file}", path) for part in args]
             # Keep the subprocess in the adapter group. Jupyter's normal launcher
             # starts another session which would survive reset or forced stop.
             proc = self.proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL)

@@ -1,0 +1,70 @@
+{
+  "javascript": {
+    "darwin-arm64": {
+      "sha256": "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515",
+      "url": "https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz"
+    },
+    "darwin-x64": {
+      "sha256": "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32",
+      "url": "https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-x64.tar.gz"
+    },
+    "linux-arm64": {
+      "sha256": "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5",
+      "url": "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-arm64.tar.gz"
+    },
+    "linux-x64": {
+      "sha256": "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd",
+      "url": "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.gz"
+    },
+    "windows-arm64": {
+      "sha256": "149eaec8839d431e279706dd85edb1d3405571a1f70b40cea217ee6500929ba4",
+      "url": "https://nodejs.org/dist/v26.15.1/win-arm64/node.exe"
+    },
+    "windows-x64": {
+      "sha256": "b1ace379282a421fdd144e7b4b6870bec23daba268f8919e3405b307d7c5500e",
+      "url": "https://nodejs.org/dist/v26.15.1/win-x64/node.exe"
+    }
+  },
+  "julia": {
+    "darwin-arm64": {
+      "sha256": "558aedc261c9311fd79bea23794e0874c0c79a95b776207d1b0ef3ffc287d0f8",
+      "url": "https://julialang-s3.julialang.org/bin/mac/aarch64/1.13/julia-1.13.6-macaarch64.tar.gz"
+    },
+    "darwin-x64": {
+      "sha256": "6c096cfadfe33687c7b5ebaf805b98d4f42c6facacbea12da179dcd0f17f7314",
+      "url": "https://julialang-s3.julialang.org/bin/mac/x64/1.13/julia-1.13.6-mac64.tar.gz"
+    },
+    "linux-arm64": {
+      "sha256": "f440d9e04dfce9d2126e0332009d91ea9ac7f079b8712b022a2e07b0cdb28e94",
+      "url": "https://julialang-s3.julialang.org/bin/linux/aarch64/1.13/julia-1.13.6-linux-aarch64.tar.gz"
+    },
+    "linux-x64": {
+      "sha256": "5c923112d17f34613af246c216112d613d57d089a0bf7d36675b2b0af18b794d",
+      "url": "https://julialang-s3.julialang.org/bin/linux/x64/1.13/julia-1.13.6-linux-x86_64.tar.gz"
+    },
+    "windows-x64": {
+      "sha256": "87037fdf8c464f318c263789d98ff9124903fd422a56d95fa8880085bea1a28e",
+      "url": "https://julialang-s3.julialang.org/bin/winnt/x64/1.13/julia-1.13.6-win64.tar.gz"
+    }
+  },
+  "rust": {
+    "darwin-arm64": {
+      "sha256": "be7d6661bbd4009d90a8eb2fc792cb87a5fd8495d07ecb0de54d678e1d529ba8",
+      "url": "https://github.com/evcxr/evcxr/releases/download/v0.23.0/evcxr_jupyter-v0.23.0-aarch64-apple-darwin.tar.gz"
+    },
+    "linux-x64": {
+      "sha256": "71c629aeaa58275d1f835c722976ecf70534c41f093f4063a4a4fc81218a5f96",
+      "url": "https://github.com/evcxr/evcxr/releases/download/v0.23.0/evcxr_jupyter-v0.23.0-x86_64-unknown-linux-gnu.tar.gz"
+    },
+    "windows-x64": {
+      "sha256": "33456fc09f00588451ef3ce94d4e7b9533d814f9b96928ce8d553ac2a3a39839",
+      "url": "https://github.com/evcxr/evcxr/releases/download/v0.23.0/evcxr_jupyter-v0.23.0-x86_64-pc-windows-msvc.zip"
+    }
+  },
+  "typescript": {
+    "any": {
+      "sha512": "cb64efbb14993c3c906a490544f6472859be28a56a222b1d83dfc26709bd7edbca5cb3fc3515a3dfcfce0e335baf8dd2b285ea36e022b047f519d0b1a9671d07",
+      "url": "https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz"
+    }
+  }
+}

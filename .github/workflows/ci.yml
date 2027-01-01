@@ -207,6 +207,7 @@ jobs:
           (cd sdk/rust && cargo test --locked) || failed=1
           (cd sdk/typescript && npm ci --ignore-scripts --no-audit --no-fund && npm test) || failed=1
           python3 -B -m unittest discover -s tests -p test_languages.py || failed=1
+          IRIPPYBOX_TEST_TS_SETUP=1 python3 -B -m unittest discover -s tests -p test_runtime_setup.py || failed=1
           exit "$failed"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -338,6 +339,7 @@ jobs:
           (cd sdk/rust && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked) || failed=1
           (cd sdk/typescript && npm ci --ignore-scripts --no-audit --no-fund && npm test) || failed=1
           python -B -m unittest discover -s tests -p test_languages.py || failed=1
+          IRIPPYBOX_TEST_TS_SETUP=1 python -B -m unittest discover -s tests -p test_runtime_setup.py || failed=1
           exit "$failed"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -410,6 +412,7 @@ jobs:
         run: |
           (cd sdk/typescript && npm ci --ignore-scripts --no-audit --no-fund && npm run typecheck && npm test && npm pack --pack-destination ../../dist)
           python -B -m unittest discover -s tests -p test_languages.py
+          IRIPPYBOX_TEST_TS_SETUP=1 python -B -m unittest discover -s tests -p test_runtime_setup.py
           (cd dist && for file in *.whl *.tgz; do sha256sum "$file" > "$file.sha256"; done)
           mkdir "$RUNNER_TEMP/consumer"
           npm install --prefix "$RUNNER_TEMP/consumer" --offline --ignore-scripts --no-audit --no-fund "$PWD"/dist/*.tgz

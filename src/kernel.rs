@@ -56,6 +56,8 @@ const WORKER: &str = concat!(
     "\nEMBEDDED_HELPERS = {'mcp': mcp, 'irc': irc, 'wait_any':wait_any, 'watch':watch}\n",
     include_str!("../python/workflows.py"),
     "\n",
+    include_str!("../python/kernel_spec.py"),
+    "\n",
     include_str!("../python/kernels.py"),
     "\n",
     include_str!("../python/worker.py")
@@ -108,6 +110,9 @@ pub fn write_frame(mut writer: impl Write, value: &Value) -> Result<()> {
 
 pub fn python() -> Result<Command> {
     let Some(configured) = std::env::var_os("IRIPPYBOX_PYTHON") else {
+        if let Some(dir) = crate::languages::active("python") {
+            return Ok(Command::new(crate::languages::venv_python(&dir)));
+        }
         return Ok(Command::new(system::python()));
     };
     // Preserve venv symlinks. Never resolve an override relative to the
@@ -252,23 +257,19 @@ impl Worker {
         };
         let info_guest = info.as_ref().map(|(_, guest)| guest);
         let mut cmd = if language == "node" {
-            let mut cmd = if let Some(path) = std::env::var_os("IRIPPYBOX_NODE") {
-                let node = std::path::PathBuf::from(path);
-                ensure!(
-                    node.is_absolute() && node.is_file(),
-                    "IRIPPYBOX_NODE must be an absolute path to Node.js"
-                );
-                Command::new(node)
-            } else {
-                Command::new("node")
-            };
+            let mut cmd = crate::languages::node()?;
             cmd.args(["--input-type=commonjs", "-e", NODE_WORKER])
                 .stdin(std::process::Stdio::null());
             cmd
         } else {
             let source = crate::files::unnamed(WORKER.as_bytes())
                 .context("cannot write the worker for Python to a temporary file")?;
-            let mut cmd = crate::profile::worker(python()?, info_guest)?;
+            let interpreter = if language == "python" {
+                python()?
+            } else {
+                crate::languages::adapter(language)?
+            };
+            let mut cmd = crate::profile::worker(interpreter, info_guest)?;
             cmd.args(["-u", "-X", "faulthandler", "-c", START])
                 .env("IRIPPYBOX_WORKER", language)
                 .stdin(source);

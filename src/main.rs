@@ -3,6 +3,7 @@ mod files;
 mod ipc;
 mod jobs;
 mod kernel;
+mod languages;
 mod mcp;
 mod process;
 mod profile;
@@ -249,8 +250,23 @@ enum Action {
     },
     /// Find SDKs for scripts and applications that control local sessions.
     Sdk,
-    /// Check Python availability, selected profile and session configuration.
-    Doctor,
+    /// Check the session configuration or inspect optional runtimes.
+    Doctor {
+        /// Check all six languages, including the TypeScript compiler.
+        #[arg(long, conflicts_with = "language")]
+        languages: bool,
+        /// Check just one language.
+        #[arg(long = "lang", value_parser = kernel::LANGUAGES)]
+        language: Option<String>,
+    },
+    /// Preview setup of a language. Add --apply to install missing components.
+    Setup {
+        #[arg(long = "lang", value_parser = kernel::LANGUAGES)]
+        language: String,
+        /// Download and configure the missing runtime in a private user directory.
+        #[arg(long)]
+        apply: bool,
+    },
     #[command(hide = true)]
     Daemon,
     #[cfg(target_os = "macos")]
@@ -380,9 +396,25 @@ fn run() -> Result<ExitCode> {
             show(io::stdout(), &lines.join("\n"))?;
             return Ok(ExitCode::SUCCESS);
         }
-        Action::Doctor => {
+        Action::Doctor {
+            languages,
+            language,
+        } => {
+            let result = if languages || language.is_some() {
+                languages::run(language.as_deref(), languages::Mode::Check)
+            } else {
+                provision::doctor(&name)
+            };
+            return display(result.unwrap_or_else(session::error), cli.json);
+        }
+        Action::Setup { language, apply } => {
+            let mode = if apply {
+                languages::Mode::Apply
+            } else {
+                languages::Mode::Preview
+            };
             return display(
-                provision::doctor(&name).unwrap_or_else(session::error),
+                languages::run(Some(&language), mode).unwrap_or_else(session::error),
                 cli.json,
             );
         }

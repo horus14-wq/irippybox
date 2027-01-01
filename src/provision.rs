@@ -40,6 +40,11 @@ fn probe(mut command: Command) -> Result<Interpreter> {
     Ok(Interpreter { path, version })
 }
 
+/// Check the same interpreter that client setup would use.
+pub fn check_python(command: Command) -> Result<()> {
+    probe(command).map(drop)
+}
+
 fn managed_python() -> Result<Interpreter> {
     let status = Command::new("uv")
         .args(["python", "install", "--no-config", "--no-bin", MANAGED])

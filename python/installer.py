@@ -1,0 +1,201 @@
+"""Per-language provisioning, embedded before languages.py."""
+
+import hashlib
+import http.client
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+
+
+def venv_python(home):
+    return home / ("venv/Scripts/python.exe" if os.name == "nt" else "venv/bin/python")
+
+
+def host():
+    machine = platform.machine().lower()
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}.get(machine, machine)
+    return ("windows" if os.name == "nt" else sys.platform) + "-" + arch
+
+
+def installation_plan(name, active, downloads):
+    plan = []
+    if name in ("javascript", "typescript"):
+        try:
+            node_info(active)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            if "IRIPPYBOX_NODE" in os.environ:
+                raise RuntimeError("Correct or unset IRIPPYBOX_NODE first") from error
+            if host() not in downloads["javascript"]:
+                raise RuntimeError(f"Install Node.js 22.13+ manually on {host()}") from error
+            plan.append(("javascript", "Install Node.js 26.15.1"))
+        if name == "typescript":
+            if "IRIPPYBOX_TYPESCRIPT" in os.environ:
+                if not plan:
+                    raise RuntimeError("Correct or unset IRIPPYBOX_TYPESCRIPT first")
+            else:
+                plan.append(("typescript", "Install TypeScript 6.0.3 if the compiler is missing"))
+        return plan
+    key = f"IRIPPYBOX_{name.upper()}_KERNEL"
+    if key in os.environ:
+        raise RuntimeError(f"Correct or unset {key} to use managed setup")
+    adapter = "Create a private Python environment with jupyter-client"
+    if name == "julia":
+        if shutil.which("julia"):
+            runtime = "use Julia on PATH"
+        elif host() in downloads[name]:
+            runtime = "install Julia 1.13.6"
+        else:
+            raise RuntimeError(f"Install Julia on PATH first on {host()}")
+        step = f"{adapter}, {runtime} and register IJulia"
+    elif name == "rust":
+        if not shutil.which("rustc") or not shutil.which("cargo"):
+            raise RuntimeError("Install a Rust toolchain including cargo and rustc first")
+        if shutil.which("evcxr_jupyter"):
+            runtime = "use evcxr_jupyter on PATH"
+        else:
+            runtime = ("install" if host() in downloads[name] else "build with cargo") + " evcxr_jupyter 0.23.0"
+        step = f"{adapter}, {runtime} and register the Rust kernel"
+    elif name == "mojo":
+        if host() not in ("linux-x64", "darwin-arm64"):
+            raise RuntimeError(f"No tested Mojo and mojokernel wheel pair for {host()}")
+        step = f"{adapter} and install mojo 0.26.1.0 with mojokernel 26.1.0.post4"
+    else:
+        raise RuntimeError(f"Unknown language {name}")
+    return [(name, step)]
+
+
+def download(source, home):
+    """Stream into a new private directory. Check the whole file before unpacking."""
+    algorithm = "sha512" if "sha512" in source else "sha256"
+    digest = hashlib.new(algorithm)
+    archive = home / "download"
+    with urllib.request.urlopen(source["url"], timeout=60) as response, archive.open("xb") as output:
+        while block := response.read(1024 * 1024):
+            digest.update(block)
+            output.write(block)
+    if digest.hexdigest() != source[algorithm]:
+        raise RuntimeError(f"Checksum mismatch for {source['url']}")
+    return archive
+
+
+def binary(source, home, name):
+    archive = download(source, home)
+    target = home / (name + (".exe" if os.name == "nt" else ""))
+    if source["url"].endswith(".exe"):
+        archive.rename(target)
+    elif source["url"].endswith(".zip"):
+        with zipfile.ZipFile(archive) as package:
+            member = next((m for m in package.namelist() if Path(m).name == target.name), None)
+            if member is None:
+                raise RuntimeError(f"Missing {name} in download")
+            with package.open(member) as file, target.open("xb") as output:
+                shutil.copyfileobj(file, output)
+    else:
+        with tarfile.open(archive) as package:
+            member = next((m for m in package if m.isfile() and Path(m.name).name == name), None)
+            if member is None:
+                raise RuntimeError(f"Missing {name} in download")
+            with package.extractfile(member) as file, target.open("xb") as output:
+                shutil.copyfileobj(file, output)
+    archive.unlink(missing_ok=True)
+    target.chmod(0o755)
+    return target
+
+
+def unpack(source, home):
+    if not hasattr(tarfile, "data_filter"):
+        raise RuntimeError("Use a patched Python with tarfile's data filter (3.11.4+)")
+    archive = download(source, home)
+    with tarfile.open(archive) as package:
+        package.extractall(home, filter="data")
+    archive.unlink()
+
+
+def run_install(home, env, *args):
+    # Keep package manager logs off stdout, which is a single CLI reply.
+    result = subprocess.run(args, cwd=home, env=env, stdin=subprocess.DEVNULL,
+                            stdout=sys.stderr, stderr=sys.stderr, timeout=1800)
+    if result.returncode:
+        raise RuntimeError(f"{Path(args[0]).name} exited {result.returncode}. Check installation output")
+
+
+def install_jupyter(name, home, sources, spec_source):
+    tools = {}
+    exec(spec_source, tools)
+    env = tools["kernel_environment"](home, name)
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    bindir = venv_python(home).parent
+    interpreter = venv_python(home)
+    packages = ["jupyter-client>=8,<9"]
+    if name == "mojo":
+        packages.extend(["mojo==0.26.1.0", "mojokernel==26.1.0.post4"])
+    uv = shutil.which("uv")
+    if uv:
+        base = "3.12" if name == "mojo" else sys.executable
+        run_install(home, env, uv, "venv", "--no-config", "--no-project", "--python", base, home / "venv")
+        run_install(home, env, uv, "pip", "install", "--no-config", "--python", interpreter, *packages)
+    else:
+        run_install(home, env, sys.executable, "-I", "-m", "venv", home / "venv")
+        run_install(home, env, interpreter, "-I", "-m", "pip", "install", *packages)
+    if name == "julia":
+        julia = shutil.which("julia")
+        if not julia:
+            unpack(sources[host()], home)
+            # The macOS tarball wraps the runtime in an application bundle.
+            filename = "julia.exe" if os.name == "nt" else "julia"
+            julia = next(home.glob(f"**/bin/{filename}"), None)
+            if not julia:
+                raise RuntimeError("Julia executable missing from download")
+        env["JUPYTER"] = str(bindir / ("jupyter.exe" if os.name == "nt" else "jupyter"))
+        env.setdefault("JULIA_NUM_PRECOMPILE_TASKS", "4")
+        run_install(home, env, julia, "--startup-file=no", "--history-file=no",
+                    "-e", 'using Pkg; Pkg.add("IJulia"); Pkg.build("IJulia"); import IJulia')
+    elif name == "rust":
+        evcxr = shutil.which("evcxr_jupyter")
+        if not evcxr:
+            if host() in sources:
+                evcxr = binary(sources[host()], home, "evcxr_jupyter")
+            else:
+                run_install(home, env, "cargo", "install", "--locked", "--root", home,
+                            "--version", "=0.23.0", "evcxr_jupyter")
+                evcxr = home / "bin" / ("evcxr_jupyter.exe" if os.name == "nt" else "evcxr_jupyter")
+            (home / "evcxr-version").write_text("0.23.0", encoding="utf-8")
+        run_install(home, env, evcxr, "--install")
+    else:
+        run_install(home, env, interpreter, "-I", "-m", "mojokernel", "install", "--sys-prefix")
+
+
+def provision(name, active, request):
+    root = Path(request["root"])
+    sources = request["downloads"].get(name, {})
+    home = Path(tempfile.mkdtemp(prefix=name + "-", dir=root))
+    pointer = root / (name + ".current")
+    try:
+        if name == "javascript":
+            binary(sources[host()], home, "node")
+        elif name == "typescript":
+            unpack(sources["any"], home)
+        else:
+            install_jupyter(name, home, sources, request["spec"])
+        report = check(name, {**active, name: home}, request["spec"])
+        if not report["available"]:
+            raise RuntimeError(report["reason"])
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as selection:
+            selection.write(home.name.encode("ascii"))
+        try:
+            os.replace(selection.name, pointer)
+        finally:
+            Path(selection.name).unlink(missing_ok=True)
+    except BaseException:
+        shutil.rmtree(home, ignore_errors=True)
+        raise
+    active[name] = home
+    return report
