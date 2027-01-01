@@ -12,8 +12,6 @@ mod system;
 #[path = "process/unix.rs"]
 mod unix;
 
-#[cfg(target_os = "macos")]
-pub use system::guard;
 #[cfg(unix)]
 pub use system::{DEFERRED_INTERRUPT, ignores_interrupts};
 pub use system::{
@@ -24,6 +22,8 @@ pub use system::{
     exit_status, in_group, interpreter, kill_group, kill_session, lead_group, let_go, outcome,
     parent, remarks, restore_signals, shell, start, start_detached,
 };
+#[cfg(target_os = "macos")]
+pub use system::{guard, stop_detached_evaluators};
 #[cfg(unix)]
 pub use unix::{
     exit_status, in_group, interpreter, kill_child_sessions, kill_group, kill_session, lead_group,

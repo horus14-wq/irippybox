@@ -244,6 +244,10 @@ impl WorkerProcess {
         #[cfg(unix)]
         if self.owns_terminal {
             process::kill_child_sessions(self.pid);
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = &self.cancellation {
+                process::stop_detached_evaluators(self.pid, &dir.path().join("interrupt"));
+            }
         }
     }
 }

@@ -10,6 +10,8 @@ import tempfile
 import time
 import unittest
 
+from support import runs
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("IRIPPYBOX_BIN", ROOT / "target/debug/irippybox")).resolve()
@@ -239,6 +241,7 @@ class LanguageTests(unittest.TestCase):
         self.call("exec", "--lang", "mojo", "from std.sys.ffi import external_call")
         pid = int(self.call("exec", "--lang", "mojo", 'print(external_call["getpid", Int32]())'))
         self.assertGreater(pid, 1)
+        self.assertTrue(runs(pid), "Mojo evaluator did not start")
         self.call("exec", "answer = 42")
         code = 'with open("ready", "w") as f:\n    f.write("ok")\n    while True:\n        pass'
         with self.running("mojo", code) as pending:
@@ -246,10 +249,9 @@ class LanguageTests(unittest.TestCase):
             self.interrupt(pending, "mojo", error="worker_lost")
         self.assertEqual(self.call("exec", "answer"), "42")
         deadline = time.monotonic() + 5
-        while True:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            self.assertLess(time.monotonic(), deadline, "Mojo process survived a forced stop")
+        while runs(pid):
+            if time.monotonic() >= deadline:
+                state = subprocess.run(["ps", "-o", "pid=,ppid=,pgid=,stat=,comm=", "-p", str(pid)],
+                                       capture_output=True, text=True)
+                self.fail(f"Mojo process survived a forced stop: {state.stdout.strip()}")
             time.sleep(.05)

@@ -113,6 +113,65 @@ pub fn environment(pid: Pid) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// A debugger can ask launchd to start the evaluator in another session.
+/// That process inherits the per-worker interrupt path, but can have no
+/// parent in either the terminal's session or the Jupyter worker's.
+pub fn stop_detached_evaluators(worker: Pid, flag: &Path) {
+    let Some(owner) = look_up(worker) else {
+        return;
+    };
+    let mut marker = b"IRIPPYBOX_INTERRUPT=".to_vec();
+    marker.extend_from_slice(flag.as_os_str().as_bytes());
+    let targets: Vec<_> = matching(|pid| {
+        // SAFETY: getsid only reads the session ID. The normal cleanup
+        // handles processes that still belong to the worker's session.
+        pid != worker && unsafe { libc::getsid(pid) } != worker
+    })
+    .into_iter()
+    .filter(|p| p.started >= owner.started)
+    .filter(|p| {
+        environment(p.pid)
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == marker)
+    })
+    .filter_map(Handle::open)
+    .collect();
+    for target in &targets {
+        target.signal(libc::SIGKILL);
+    }
+    let end = std::time::Instant::now() + Duration::from_millis(250);
+    for target in targets {
+        target.wait(Some(
+            end.saturating_duration_since(std::time::Instant::now()),
+        ));
+    }
+}
+
+#[test]
+fn detached_evaluator_cleanup_matches_the_entire_worker_marker() {
+    let home = tempfile::tempdir().unwrap();
+    let flag = home.path().join("interrupt");
+    let launch = |path: &Path| {
+        let mut command = Command::new("sleep");
+        command.arg("30").env("IRIPPYBOX_INTERRUPT", path);
+        detach(&mut command);
+        command.spawn().unwrap()
+    };
+    let mut ours = launch(&flag);
+    let mut other = launch(&flag.with_extension("other"));
+    super::until(|| {
+        program_name(ours.id() as Pid) == "sleep" && program_name(other.id() as Pid) == "sleep"
+    });
+    stop_detached_evaluators(std::process::id() as Pid, &flag);
+    let stopped = ours.try_wait().unwrap().is_some();
+    let isolated = other.try_wait().unwrap().is_none();
+    for child in [&mut ours, &mut other] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(stopped && isolated);
+}
+
 /// Skip the number of arguments, the program, its padding and the arguments.
 fn variables(data: &[u8]) -> Option<&[u8]> {
     let (count, data) = data.split_first_chunk()?;
