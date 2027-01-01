@@ -4,6 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A manual check also installs and exercises the external Jupyter kernels.
+  # Ordinary CI and release builds skip the large runtime downloads.
+  workflow_dispatch:
+    inputs:
+      system:
+        description: Native kernels on Apple silicon (darwin) or Windows x64
+        type: choice
+        options: [darwin, windows]
+        required: true
   workflow_call:
     # Without these, all systems are checked.
     inputs:
@@ -74,7 +83,7 @@ jobs:
           ref: 14fa4f313f4b2e6193906c31e032b519a15646f8
           path: mairc-src
           persist-credentials: false
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         if: matrix.arch == 'amd64'
         with:
           go-version-file: mairc-src/go.mod
@@ -123,7 +132,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.arch && format('["{0}"]', inputs.arch) || '["amd64", "arm64"]') }}
+        arch: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["arm64"]' || inputs.arch && format('["{0}"]', inputs.arch) || '["amd64", "arm64"]') }}
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
       IRIPPYBOX_BUILD_TARGET: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-apple-darwin
@@ -193,7 +202,7 @@ jobs:
         if: matrix.arch == 'arm64'
         with:
           node-version: '22.18.0'
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         if: matrix.arch == 'arm64'
         with:
           go-version: '1.25'
@@ -209,6 +218,11 @@ jobs:
           python3 -B -m unittest discover -s tests -p test_languages.py || failed=1
           IRIPPYBOX_TEST_TS_SETUP=1 python3 -B -m unittest discover -s tests -p test_runtime_setup.py || failed=1
           exit "$failed"
+      - name: Set up and test native Jupyter kernels
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          IRIPPYBOX_RUNTIME_DIR: ${{ runner.temp }}/runtimes
+        run: bash scripts/check-kernels.sh rust mojo julia
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: dist-darwin-${{ matrix.arch }}
@@ -225,7 +239,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.arch && format('["{0}"]', inputs.arch) || '["amd64", "arm64"]') }}
+        arch: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["amd64"]' || inputs.arch && format('["{0}"]', inputs.arch) || '["amd64", "arm64"]') }}
     defaults:
       run:
         shell: bash
@@ -328,7 +342,7 @@ jobs:
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '22.18.0'
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: '1.25'
           cache: false
@@ -341,6 +355,11 @@ jobs:
           python -B -m unittest discover -s tests -p test_languages.py || failed=1
           IRIPPYBOX_TEST_TS_SETUP=1 python -B -m unittest discover -s tests -p test_runtime_setup.py || failed=1
           exit "$failed"
+      - name: Set up and test native Jupyter kernels
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          IRIPPYBOX_RUNTIME_DIR: ${{ runner.temp }}/runtimes
+        run: bash scripts/check-kernels.sh rust julia
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: dist-windows-${{ matrix.arch }}

@@ -263,6 +263,14 @@ To run the optional integration tests from the source tree, set
 `IRIPPYBOX_TEST_KERNELS=julia,rust,mojo` (or a subset) and run
 `python -m unittest discover -s tests -p test_languages.py`.
 
+To exercise setup as well, set `IRIPPYBOX_BIN` to an absolute executable path and
+`IRIPPYBOX_RUNTIME_DIR` to a disposable absolute directory. Run
+`bash scripts/check-kernels.sh rust mojo julia` with the languages to test.
+This installs missing components and can download several hundred megabytes.
+The public CI workflow has a manual run option for Apple silicon and Windows x64.
+Both test Julia and Rust. The Apple silicon run also tests Mojo. Ordinary pushes
+and release builds skip these external kernel downloads.
+
 ## How it works
 
 ```text
