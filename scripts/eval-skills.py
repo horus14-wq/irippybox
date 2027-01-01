@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -80,7 +81,7 @@ class Session:
     def cell(self, code):
         return self.cli("exec", code)["text"].strip()
 
-    def examples(self, name, *flags):
+    def examples(self, name, *flags, language="python"):
         install = self.cli("skill", "--client", "codex", "--apply", *flags)
         path = self.home / ".agents" / "skills" / name / "SKILL.md"
         require(Path(install["path"]) == path and install["applied"], f"missing {name} installation")
@@ -88,7 +89,7 @@ class Session:
         require(path.read_text().startswith(bundled) and bundled.startswith(f"---\nname: {name}\n"),
                 f"wrong installed skill for {name}")
         # Only run examples from the selected trusted executable, never from a user's skill folder.
-        return re.findall(r"^```python\n(.*?)^```$", bundled, re.MULTILINE | re.DOTALL)
+        return re.findall(rf"^```{language}\n(.*?)^```$", bundled, re.MULTILINE | re.DOTALL)
 
     def mcp_result(self, job_id, run_id):
         arguments = {"id": job_id, "run_id": run_id, "grep": "FAIL marker", "stream": "stderr"}
@@ -97,6 +98,26 @@ class Session:
         run = subprocess.run([*self.command, "mcp"], cwd=self.home, env=self.env, check=True,
                              input=json.dumps(request) + "\n", capture_output=True, text=True, timeout=15)
         return json.loads(run.stdout)["result"]
+
+
+def check_runtimes(owner):
+    diagnostics, _ = owner.examples("irippybox-runtimes", "--runtimes", language="sh")
+    for line in diagnostics.splitlines():
+        binary, command, *args = shlex.split(line)
+        require(binary == "irippybox" and command in ("doctor", "setup") and "--apply" not in args,
+                "runtime diagnosis must be read-only")
+        reply = owner.cli(command, *args)
+        require(reply["languages"]["python"]["available"] and not reply.get("applied"),
+                "the runtime skill failed to identify an available Python")
+    # A system Python may have a working global Jupyter kernel even with a fresh HOME.
+    owner.env["IRIPPYBOX_MOJO_KERNEL"] = f"absent-{secrets.token_hex(8)}"
+    try:
+        missing = owner.cli("doctor", "--lang", "mojo", ok=False)
+    finally:
+        del owner.env["IRIPPYBOX_MOJO_KERNEL"]
+    require("hint" in missing["languages"]["mojo"] and not Path(missing["directory"]).exists(),
+            "missing runtime diagnosis must give a next step without installing")
+    print("PASS  runtime skill discovery, available Python and missing Mojo without installation")
 
 
 def check_jobs(owner):
@@ -181,6 +202,7 @@ def agent_trial(command, session, binary, mairc):
     owner = session("builder")
     home = owner.home
     owner.examples("irippybox")
+    owner.examples("irippybox-runtimes", "--runtimes", language="sh")
     tools = home / "bin"
     tools.mkdir()
     (tools / "irippybox").symlink_to(binary)
@@ -274,6 +296,7 @@ def main():
             agent_trial(args.agent, session, args.binary, args.mairc)
             return
         owner = session("builder")
+        check_runtimes(owner)
         job_id = check_jobs(owner)
         if args.mairc:
             check_handoff(owner, session("reader"), session("other"), job_id)

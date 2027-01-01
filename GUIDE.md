@@ -9,7 +9,7 @@
 
 **Run only trusted code and connect only trusted clients.** Developer mode runs cells, shell commands, recipes and configured MCP servers with your user permissions. The optional [restricted profile](#execution-profiles) limits file, network and environment access on supported Linux hosts.
 
-**[Download RC6](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6)** for your machine.
+**[Download RC7](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc7)** for your machine.
 Python is the default. You can [set up additional languages](#optional-languages) from the same executable.
 The commands below download and verify the x86-64 Linux archive in a fresh directory.
 For another Linux computer or a Mac, change the second line. The exports affect only this shell.
@@ -28,7 +28,7 @@ On a Mac, also replace `sha256sum` with `shasum -a 256`. Each archive is added t
 have passed on that system, so one can appear later than the others.
 
 ```sh
-release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc6
+release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc7
 archive=irippybox_linux_amd64.tar.gz
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/$archive.sha256" &&
@@ -57,7 +57,7 @@ Install [Git for Windows](https://gitforwindows.org) too if your agents should r
 Without it they use PowerShell. Then enter this in PowerShell, in the folder where irippybox should stay:
 
 ```powershell
-$release = "https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc6"
+$release = "https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc7"
 $archive = "irippybox_windows_amd64.zip"
 curl.exe -fLO "$release/$archive"
 curl.exe -fLO "$release/$archive.sha256"
@@ -142,7 +142,7 @@ server, global npm installation or edits to your project's dependencies are requ
 | `julia` | Use Julia on PATH or download 1.13.6 on supported platforms. Install IJulia in a separate depot. |
 | `rust` | Requires cargo and rustc. Use an existing evcxr_jupyter, download Evcxr 0.23.0 or build it with Cargo. |
 | `go` | Requires Go 1.26+ on PATH. Build a private [iXGo](https://github.com/goplus/ixgo) 1.3.1 worker. Add `--package PATH` for a compiled package. |
-| `mojo` | Experimental. Install Mojo 0.26.1.0 with mojokernel 26.1.0.post4 on Linux x86-64 or macOS ARM64. Use uv for a Python 3.12 environment. |
+| `mojo` | Experimental. Install Mojo 1.3.0 with mojokernel 26.1.0.post4 on Linux x86-64 or macOS ARM64. Use uv for a Python 3.12 environment. |
 
 For Julia, Rust and Mojo, setup also creates a virtual environment for the Jupyter client.
 It prefers uv and falls back to Python's `venv` and pip. See [manual setup](#manual-setup)
@@ -155,8 +155,44 @@ Local AppData on Windows). To change the base, set `IRIPPYBOX_RUNTIME_DIR` to an
 absolute directory before setup and keep the same setting when starting the CLI or MCP.
 The CLI appends `v1`. Explicit runtime paths and kernelspec names take priority over
 managed installs. Otherwise a managed install takes priority over PATH and local packages.
-Save any work and stop existing sessions before switching runtimes. Reconnect MCP clients
-after changing their environment.
+Running kernels keep their current version. Reconnect MCP clients after changing their environment.
+
+### Upgrade or restore Mojo
+
+Mojo 0.26.1.0 can silently corrupt strings between cells. Check the runtime for new kernels
+with `irippybox doctor --lang mojo`. If Mojo is missing, run `irippybox setup --lang mojo --apply`.
+Installing a new CLI or repeating ordinary setup leaves a working runtime in place.
+
+To upgrade a managed installation, preview the change and apply it when ready.
+
+```sh
+irippybox setup --lang mojo --upgrade
+irippybox setup --lang mojo --upgrade --apply
+```
+
+Setup installs Mojo 1.3.0 in a separate directory. It creates a string in one cell and
+reads it in another before selecting the new runtime. A failed check leaves the old selection
+in place. Repeating the upgrade skips an equal or newer version. These options apply only
+to managed Mojo. If you set `IRIPPYBOX_MOJO_KERNEL`, manage that kernel separately.
+
+Test in a fresh session with an unused name. The second call should print `irippybox`.
+
+```sh
+irippybox --session mojo_check exec --lang mojo 'var prefix = String("irippy")'
+irippybox --session mojo_check exec --lang mojo 'print(prefix + "box")'
+irippybox --session mojo_check stop
+```
+
+An existing Mojo kernel keeps its variables and version. Save its data before using
+`irippybox reset --lang mojo` in that session. The next Mojo cell starts the selected runtime.
+Other kernels and shell jobs stay active.
+
+Older programs may need [updated imports](https://mojolang.org/releases/v0.26.2/), including
+`from std.ffi import external_call` in place of `from std.sys.ffi import external_call`.
+To restore the previous managed installation, run `irippybox setup --lang mojo --rollback`
+and review the version. Repeat with `--apply` to switch without downloading packages.
+Restoring 0.26.1.0 brings back the string bug. Rollback changes the runtime selection only.
+It cannot recover lost values.
 
 ### Run cells
 
@@ -268,7 +304,7 @@ JUPYTER="$(command -v jupyter)" julia -e 'using Pkg; Pkg.add("IJulia"); Pkg.buil
 cargo install --locked evcxr_jupyter
 evcxr_jupyter --install
 # Mojo (tested with this pair on Linux x86-64)
-python -m pip install 'mojo==0.26.1.0' 'mojokernel==26.1.0.post4'
+python -m pip install 'mojo==1.3.0' 'mojokernel==26.1.0.post4'
 mojokernel install --sys-prefix
 jupyter kernelspec list
 ```
@@ -278,8 +314,9 @@ and connects over loopback. If several match, select the registered name with
 `IRIPPYBOX_JULIA_KERNEL`, `IRIPPYBOX_RUST_KERNEL` or `IRIPPYBOX_MOJO_KERNEL`.
 Set these in the environment that launches the session. Stop and restart the session after changes.
 Julia and Rust list variables with `inspect`. Use a cell to display an individual value.
-Mojo uses mojokernel's pexpect engine by default. It depends on the terminal REPL,
-can time out on long expressions and has no variable inspector. Use `print` for values.
+Managed Mojo uses mojokernel's pexpect engine. The native server bundled with this wheel
+targets an older Mojo version. The [terminal REPL](https://mojolang.org/docs/cli/repl/)
+is experimental, can time out on long expressions and has no variable inspector. Use `print` for values.
 Jupyter replies include plain text and omit graphical output.
 
 **Reset and interruption.** Optional kernels require the developer profile.
@@ -375,6 +412,15 @@ Restart or reload the client after applying a change. To undo it, run `irippybox
 To remove the skill, preview `irippybox skill --client codex --remove` and repeat it with
 `--apply`. Local edits are protected. Run `irippybox skill` without options to read the bundled instructions.
 
+For setup and troubleshooting, add the [irippybox-runtimes skill](skills/irippybox-runtimes/SKILL.md).
+It covers language selection, missing dependencies, Mojo upgrades and checking a fresh kernel.
+Installing the instructions leaves the runtimes and client configuration alone.
+
+```sh
+irippybox skill --runtimes --client codex
+irippybox skill --runtimes --client codex --apply
+```
+
 For agents working together, add the [irippybox-mairc skill](skills/irippybox-mairc/SKILL.md).
 It covers private job receipts, notifications and peer reviews. It does not enable chat,
 send messages or change your MCP configuration. Preview it separately and repeat with
@@ -446,6 +492,8 @@ Setup probes the selected Python in isolation and pins its executable for the cl
 | Check all seven languages | `irippybox doctor --languages` |
 | Preview setup for one language | `irippybox setup --lang julia` |
 | Install missing components | `irippybox setup --lang julia --apply` |
+| Preview a managed Mojo upgrade | `irippybox setup --lang mojo --upgrade` |
+| Preview restoring the previous Mojo runtime | `irippybox setup --lang mojo --rollback` |
 | Run a Rust cell | `irippybox exec --lang rust '6 * 7'` |
 | Find compatible SDKs and release files | `irippybox sdk` |
 | Evaluate a Python cell | `irippybox exec 'sum(range(10))'` |
@@ -580,7 +628,7 @@ Launch the MCP server from the intended working directory. CLI and MCP calls sha
 
 The same stdio command accepts legacy MCP handshakes for `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`. Clients using `2026-07-28` can call `server/discover` or send requests directly with per-request metadata. Discovery and the tool list carry private, one-hour cache hints.
 
-* **Skills** are available through the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills). Modern clients can use `skills/list` and `skills/get` for the two manifests, including each file’s SHA-256 and byte count. All supported versions can use `resources/read` on `skill://irippybox/SKILL.md` or `skill://irippybox-mairc/SKILL.md`. The server reads only the embedded instructions. Discovery leaves the filesystem, Python and MAIRC alone.
+* **Skills** are available through the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills). Modern clients can use `skills/list` and `skills/get` for the manifests, including each file’s SHA-256 and byte count. All supported versions can use `resources/read` on `skill://irippybox/SKILL.md`, `skill://irippybox-runtimes/SKILL.md` or `skill://irippybox-mairc/SKILL.md`. The server reads only the embedded instructions. Discovery leaves the filesystem, Python and MAIRC alone.
 
 * **Tasks** require a private `IRIPPYBOX_STATE_DIR` and modern client opt-in. Use `run_task` with a shell command or `verify` with a recipe. Keep the opaque task ID to reconnect from any session, inspect partial output with `tasks/get` or cancel with `tasks/cancel`. A completed task can contain a tool error. A task result is held for ten minutes after completion, even with a shorter job TTL, and counts against `IRIPPYBOX_MAX_TASKS` for that time. Call `release_task` with the task ID to give a finished result up early. Use `bg` for ordinary job handles.
 * **Events** support `events/list`, `events/poll` and `events/stream`. Subscribe to `job.started` or `job.finished` with an optional numeric `id`, `session.started`, `session.reset`, `artifact.created` or `file.changed` with a relative `path`. Add `session` to follow a session other than the current one. A stream stays with its session when you move. Files are sampled at poll time or by a live stream. Changes between samples can be missed. Save the cursor for reconnect. On `truncated`, refresh the current state. Each daemon keeps 1,024 events and 128 file observations.
@@ -660,7 +708,7 @@ PY
 
 A generated session stops when the context exits. `Session(name="work", cwd="/path/to/workspace")`
 attaches to a named session and leaves it running by default. You can also install
-`irippybox-0.9.0rc6-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.9.0rc6-py3-none-any.whl`.
+`irippybox-0.9.0rc7-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.9.0rc7-py3-none-any.whl`.
 The wheel needs a separate executable. Both installation methods include `py.typed` for
 editors and type checkers. If you previously copied the standalone file, use the whole
 `python/irippybox/` directory now. The imports stay the same.
@@ -950,7 +998,8 @@ team: used by you (2 min ago), codex-9f31b0aa (just now); running a cell for cod
 **After an update.** A running MCP server and a running session keep the build that they started with. Reconnect irippybox in each client to get the new one. `irippybox --version` ends with a build ID, such as `(build 8e34f61a)`, which is the start of the program file's SHA-256 checksum. `irippybox sessions` points out each session that runs another build. Save what you need from such a session and run `irippybox --session NAME stop`. Its next cell or job starts it with the new build.
 
 If you installed the [agent skills](#connect-a-coding-agent), preview their updates with
-`irippybox skill --client codex` and `irippybox skill --collaboration --client codex`.
+`irippybox skill --client codex`, `irippybox skill --runtimes --client codex` and
+`irippybox skill --collaboration --client codex`.
 Substitute your client and repeat with `--apply` for each skill you use. The installer
 preserves local edits. Run `irippybox sdk` to find the matching [client libraries](#client-sdks).
 
@@ -1053,7 +1102,7 @@ The Python end-to-end tests use `target/debug/irippybox` by default; set `IRIPPY
 ### Test the agent skills
 
 From a source checkout, use a trusted matching executable. Run the first command for a
-standalone check or the second to include the collaboration skill. The tests use a fresh
+check of the everyday and runtime skills or the second to include the collaboration skill. The tests use a fresh
 home and workspace, a generated failing suite and, when requested, a temporary loopback hub.
 They run the installed examples, verify a numbered excerpt and check recovery and evidence.
 They use no model services or real chat accounts.
@@ -1090,19 +1139,19 @@ After `cargo build --release --locked`, run `python3 scripts/benchmark.py --runs
 
 ## Release status
 
-**[0.9.0-rc6](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6)** is a release candidate
+**[0.9.0-rc7](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc7)** is a release candidate
 for Linux, macOS and Windows. Testing on macOS and Windows has used GitHub runners only.
 The CLI, MCP extensions and archive format may change before 1.0. Keep important source and results outside the session.
 
 ## License and packaging
 
-irippybox uses the [Apache License 2.0](LICENSE). The archive includes the executable, Python SDK, both agent skills and [dependency notices](THIRD_PARTY_NOTICES.md). It requires a compatible system Python.
+irippybox uses the [Apache License 2.0](LICENSE). The archive includes the executable, Python SDK, all three agent skills and [dependency notices](THIRD_PARTY_NOTICES.md). It requires a compatible system Python.
 
 After building on Linux with the locked Cargo sources available locally, package and test the archive on the same architecture. Use `arm64` in place of `amd64` on ARM64. These commands run locally and publish nothing.
 
 ```sh
 python3 scripts/package.py --binary target/release/irippybox --output irippybox_linux_amd64.tar.gz
-python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.9.0-rc6
+python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.9.0-rc7
 ```
 
 The local example above uses the native GNU target. The [release workflow](https://github.com/horus14-wq/irippybox/blob/main/.github/workflows/ci.yml)

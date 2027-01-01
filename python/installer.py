@@ -6,6 +6,7 @@ import http.client
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,10 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+
+
+MOJO_VERSION = "1.3.0"
+MOJOKERNEL_VERSION = "26.1.0.post4"
 
 
 def venv_python(home):
@@ -66,7 +71,8 @@ def installation_plan(name, active, downloads):
     elif name == "mojo":
         if host() not in ("linux-x64", "darwin-arm64"):
             raise RuntimeError(f"No tested Mojo and mojokernel wheel pair for {host()}")
-        step = f"{adapter} and install mojo 0.26.1.0 with mojokernel 26.1.0.post4"
+        step = (f"{adapter} and install Mojo {MOJO_VERSION} with mojokernel {MOJOKERNEL_VERSION}. "
+                "Check that a string survives across two cells before activation.")
     else:
         raise RuntimeError(f"Unknown language {name}")
     return [(name, step)]
@@ -151,6 +157,22 @@ Tar.extract(archive, destination)
         archive.unlink()
 
 
+# Exercise the same terminal engine as the managed kernel. Reading a version
+# or evaluating both expressions in one cell misses the RC6 string bug.
+MOJO_SMOKE = """
+from mojokernel.engines.pexpect_engine import PexpectEngine
+engine = PexpectEngine()
+try:
+    engine.start()
+    first = engine.execute('var prefix = String("irippy")')
+    second = engine.execute('print(prefix + "box")')
+    if not (first.success and second.success and second.stdout.strip() == "irippybox"):
+        raise SystemExit("Mojo did not preserve a string across cells. Runtime not activated.")
+finally:
+    engine.shutdown()
+"""
+
+
 def install_jupyter(name, home, sources, request):
     tools = {}
     exec(request["spec"], tools)
@@ -161,7 +183,7 @@ def install_jupyter(name, home, sources, request):
     interpreter = venv_python(home)
     packages = ["jupyter-client>=8,<9"]
     if name == "mojo":
-        packages.extend(["mojo==0.26.1.0", "mojokernel==26.1.0.post4"])
+        packages.extend([f"mojo=={MOJO_VERSION}", f"mojokernel=={MOJOKERNEL_VERSION}"])
     uv = shutil.which("uv")
     if uv:
         base = "3.12" if name == "mojo" else sys.executable
@@ -202,6 +224,7 @@ def install_jupyter(name, home, sources, request):
         run_install(home, env, evcxr, "--install")
     else:
         run_install(home, env, interpreter, "-I", "-m", "mojokernel", "install", "--sys-prefix")
+        run_install(home, env, interpreter, "-I", "-c", MOJO_SMOKE)
 
 
 def select_runtime(root, name, home):
@@ -211,6 +234,58 @@ def select_runtime(root, name, home):
         os.replace(selection.name, root / (name + ".current"))
     finally:
         Path(selection.name).unlink(missing_ok=True)
+
+
+def previous_mojo(home):
+    # Store the predecessor inside the new installation. A single atomic
+    # .current switch then commits the new runtime and its rollback path.
+    marker = home / "previous"
+    if not marker.is_file() or marker.is_symlink():
+        raise RuntimeError("No previous managed Mojo installation to restore")
+    entry = marker.read_text(encoding="ascii")
+    if not re.fullmatch(r"mojo-[a-zA-Z0-9_]+", entry) or entry == home.name:
+        raise RuntimeError("Invalid previous Mojo selection")
+    previous = home.parent / entry
+    if previous.is_symlink() or not previous.is_dir():
+        raise RuntimeError("Previous Mojo installation is missing or unsafe")
+    return previous
+
+
+def change_mojo(request, active, reply):
+    home = active.get("mojo")
+    if "IRIPPYBOX_MOJO_KERNEL" in os.environ:
+        raise RuntimeError("Unset IRIPPYBOX_MOJO_KERNEL to change the managed Mojo installation")
+    if not home or home.is_symlink() or not home.is_dir():
+        raise RuntimeError("A managed Mojo installation is required. Use irippybox setup --lang mojo first")
+    current = reply["languages"]["mojo"]
+    lines = [describe("mojo", current)]
+    version = current.get("version")
+    if request["change"] == "rollback":
+        previous = previous_mojo(home)
+        target = check("mojo", {"mojo": previous}, request["spec"])
+        if not target["available"] or not target.get("version"):
+            raise RuntimeError("Cannot restore previous Mojo installation. " + target.get("reason", "Unknown version"))
+        plan = [f"Restore the previous managed Mojo {target['version']} from {previous}"]
+        if target.get("hint"):
+            plan.append(target["hint"])
+    else:
+        if not version or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
+            raise RuntimeError("Cannot determine the managed Mojo version. Check irippybox doctor --lang mojo")
+        if tuple(map(int, version.split("."))) >= tuple(map(int, MOJO_VERSION.split("."))):
+            return [*lines, "Managed Mojo is already at or above the bundled version. No changes needed."]
+        plan = [f"Upgrade managed Mojo {version} to {MOJO_VERSION} and keep {version} for rollback.",
+                *[step for _, step in installation_plan("mojo", active, request["downloads"])]]
+    reply["plan"] = plan
+    if request["mode"] == "preview":
+        return [*lines, *plan, "Preview only. Add --apply to switch runtimes."]
+    if request["change"] == "rollback":
+        select_runtime(home.parent, "mojo", previous)
+        active["mojo"] = previous
+    else:
+        target = provision("mojo", active, request)
+    reply["languages"]["mojo"] = target
+    reply["changed"] = True
+    return [describe("mojo", target), "New Mojo kernels will use this installation. Running kernels keep their state."]
 
 
 def provision(name, active, request):
@@ -227,6 +302,11 @@ def provision(name, active, request):
         report = check(name, {**active, name: home}, request["spec"])
         if not report["available"]:
             raise RuntimeError(report["reason"])
+        if name == "mojo":
+            if report.get("version") != MOJO_VERSION or report.get("mojokernel") != MOJOKERNEL_VERSION:
+                raise RuntimeError("Mojo installation does not match the requested versions")
+            if request.get("change") == "upgrade":
+                (home / "previous").write_text(active[name].name, encoding="ascii")
         select_runtime(root, name, home)
     except BaseException:
         shutil.rmtree(home, ignore_errors=True)

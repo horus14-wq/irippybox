@@ -99,6 +99,9 @@ def jupyter_info(language, active, spec_source):
     result = probe([interpreter, "-B", "-P", "-c", spec_source + SPEC_PROBE, language], env=env)
     info = json.loads(result)
     info["managed"] = bool(home)
+    if language == "mojo" and info.get("version") == "0.26.1.0":
+        info["hint"] = "Mojo 0.26.1.0 can corrupt strings between cells. " + (
+            "Preview irippybox setup --lang mojo --upgrade" if home else "Check your external Mojo kernel")
     if language == "julia" and home:
         info["version"] = probe([info["path"], "--version"], env=env).removeprefix("julia version ")
     if language == "rust":
@@ -160,6 +163,8 @@ def describe(name, info):
             details.append("compiled packages " + ", ".join(info["packages"]))
     if "mojokernel" in info:
         details.append(f"mojokernel {info['mojokernel']}")
+    if info.get("hint"):
+        details.append("\n             " + info["hint"])
     return f"{name:<12} {source:<8} " + "  ".join(filter(None, details))
 
 
@@ -173,11 +178,12 @@ def main(request):
     reply = {"ok": ready, "languages": reports, "directory": request["root"]}
     if mode != "check":
         reply.update(changed=request["installed_python"], applied=False, plan=[])
-        if selected == "go":
+        if selected == "go" or request.get("change"):
             try:
-                lines = go_setup(request, active, reply)
+                lines = (go_setup if selected == "go" else change_mojo)(request, active, reply)
                 reply["ok"] = True
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, http.client.HTTPException,
+                    EOFError) as error:
                 reply["ok"] = False
                 lines.append(f"Setup failed. {error}")
         elif ready:

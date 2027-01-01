@@ -105,10 +105,32 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(self.runtimes.exists())
 
     def test_invalid_language_and_conflicting_options(self):
-        for args in [("setup", "--lang", "xyz"), ("doctor", "--lang", "ts", "--languages")]:
+        for args in [("setup", "--lang", "xyz"), ("doctor", "--lang", "ts", "--languages"),
+                     ("setup", "--lang", "mojo", "--apply", "--upgrade", "--rollback")]:
             result = subprocess.run([BINARY, *args], cwd=self.cwd, env=self.env, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.runtimes.exists())
+
+    def test_mojo_switch_requires_managed_install_and_explicit_intent(self):
+        for flag in ("--upgrade", "--rollback"):
+            self.call("setup", "--lang", "go", flag, "--apply", ok=False)
+            self.call("setup", "--lang", "python", flag, ok=False)
+            msg = self.call("setup", "--lang", "mojo", flag, ok=False)
+            self.assertIn("managed Mojo", msg["text"])
+            self.assertFalse(msg["changed"] or msg["applied"])
+            with patch.dict(self.env, IRIPPYBOX_MOJO_KERNEL="custom"):
+                reply = self.call("setup", "--lang", "mojo", flag, ok=False)
+                self.assertIn("IRIPPYBOX_MOJO_KERNEL", reply["text"])
+            with patch.dict(self.env, IRIPPYBOX_PROFILE="restricted"):
+                self.call("setup", "--lang", "mojo", flag, "--apply", ok=False)
+        self.assertFalse(self.runtimes.exists())
+
+    def test_managed_mojo_uses_terminal_engine_and_respects_external_kernel(self):
+        configure = runpy.run_path(ROOT / "python/kernel_spec.py")["kernel_environment"]
+        with patch.dict(os.environ, MOJO_KERNEL_ENGINE="server"):
+            self.assertEqual(configure(self.cwd, "mojo")["MOJO_KERNEL_ENGINE"], "pexpect")
+            self.assertEqual(configure(None, "mojo")["MOJO_KERNEL_ENGINE"], "server")
+            self.assertEqual(configure(self.cwd, "rust")["MOJO_KERNEL_ENGINE"], "server")
 
     def test_node_version_and_managed_selection(self):
         self.call("setup", "--lang", "python", "--apply")
@@ -214,6 +236,101 @@ class InstallerTests(unittest.TestCase):
     def install(self, source):
         request = {"root": str(self.root), "spec": "", "downloads": {"typescript": {"any": source}}}
         return self.tools["provision"]("typescript", {}, request)
+
+    def mojo_fixture(self, version="0.26.1.0"):
+        # Exercise the embedded dispatcher and real selection files without
+        # downloading Mojo or starting a REPL on every CI host.
+        original = self.root / "mojo-old"
+        original.mkdir()
+        (original / "version").write_text(version)
+        pointer = self.root / "mojo.current"
+        pointer.write_text(original.name)
+
+        def check(name, active, spec):
+            home = active[name]
+            if not (home / "version").exists():
+                return {"available": False, "reason": "broken kernel", "hint": "repair it"}
+            return {"available": True, "version": (home / "version").read_text(),
+                    "path": str(home), "managed": True, "mojokernel": self.tools["MOJOKERNEL_VERSION"]}
+
+        def install(name, home, sources, request):
+            self.assertEqual(pointer.read_text(), original.name)
+            (home / "version").write_text(self.tools["MOJO_VERSION"])
+
+        self.tools.update(host=lambda: "linux-x64", check=check, install_jupyter=install)
+
+        def run(change=None, mode="preview"):
+            return self.tools["main"]({
+                "language": "mojo", "mode": mode, "change": change, "installed_python": False,
+                "root": str(self.root), "spec": "", "downloads": {},
+                "active": {"mojo": str(self.root / pointer.read_text())},
+            })
+        return run, pointer, original
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_mojo_upgrade_and_rollback_preserve_installations(self):
+        run, pointer, original = self.mojo_fixture()
+        self.assertFalse(run(mode="apply")["changed"])
+        self.assertFalse(run("rollback")["ok"])
+        preview = run("upgrade")
+        self.assertTrue(preview["ok"] and preview["plan"])
+        self.assertFalse(preview["changed"] or preview["applied"])
+        self.assertEqual(set(self.root.iterdir()), {pointer, original})
+        result = run("upgrade", "apply")
+        self.assertTrue(result["ok"] and result["applied"] and result["changed"])
+        self.assertEqual(result["languages"]["mojo"]["version"], "1.3.0")
+        candidate = self.root / pointer.read_text()
+        self.assertNotEqual(candidate, original)
+        self.assertEqual((candidate / "previous").read_text(), original.name)
+        self.assertEqual((original / "version").read_text(), "0.26.1.0")
+        self.assertFalse(run("upgrade", "apply")["changed"])
+        self.assertTrue(run("rollback")["ok"])
+        self.assertEqual(pointer.read_text(), candidate.name)
+        # A damaged active install must not prevent restoring a working one.
+        (candidate / "version").unlink()
+        result = run("rollback", "apply")
+        self.assertTrue(result["ok"] and result["changed"])
+        self.assertEqual(pointer.read_text(), original.name)
+        self.assertTrue(candidate.is_dir())
+        self.assertFalse(run("rollback", "apply")["ok"])
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_mojo_upgrade_rejects_unknown_versions_and_never_downgrades(self):
+        run, pointer, original = self.mojo_fixture("2.0.0")
+        result = run("upgrade", "apply")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["changed"])
+        (original / "version").write_text("other")
+        self.assertFalse(run("upgrade", "apply")["ok"])
+        self.assertEqual(set(self.root.iterdir()), {pointer, original})
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_failed_mojo_upgrade_never_selects_a_broken_runtime(self):
+        run, pointer, original = self.mojo_fixture()
+        for version in ("", "0.26.1.0"):
+            def incomplete(name, home, sources, request):
+                if version:
+                    (home / "version").write_text(version)
+                else:
+                    raise RuntimeError("failed cross-cell check")
+            self.tools["install_jupyter"] = incomplete
+            result = run("upgrade", "apply")
+            self.assertFalse(result["ok"] or result["changed"] or result["applied"])
+            self.assertEqual(pointer.read_text(), original.name)
+            self.assertEqual(set(self.root.iterdir()), {pointer, original})
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_mojo_rollback_validates_the_target_before_selection(self):
+        run, pointer, original = self.mojo_fixture()
+        self.assertTrue(run("upgrade", "apply")["ok"])
+        latest = pointer.read_text()
+        marker = self.root / latest / "previous"
+        (original / "version").unlink()
+        for entry in ("../mojo-other", "python-other", latest, "mojo-missing", original.name):
+            marker.write_text(entry)
+            result = run("rollback", "apply")
+            self.assertFalse(result["ok"] or result["changed"] or result["applied"])
+            self.assertEqual(pointer.read_text(), latest)
 
     def test_downloads_are_pinned(self):
         for targets in DOWNLOADS.values():

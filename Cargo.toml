@@ -1,6 +1,6 @@
 [package]
 name = "irippybox"
-version = "0.9.0-rc6"
+version = "0.9.0-rc7"
 edition = "2024"
 rust-version = "1.89"
 description = "Persistent language kernels, queryable shell jobs and MCP tools for coding agents and humans"

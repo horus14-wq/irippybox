@@ -1,6 +1,6 @@
 {
   "name": "irippybox",
-  "version": "0.9.0-rc.6",
+  "version": "0.9.0-rc.7",
   "description": "Node.js client for irippybox language kernels, background jobs and verification receipts.",
   "license": "Apache-2.0",
   "type": "module",

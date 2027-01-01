@@ -711,24 +711,31 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(list(self.home.rglob("*.json")), [])
         self.assertFalse(self.codex.exists())
 
-    def test_collaboration_skill_is_independent_and_protects_both_names(self):
-        regular = Path(self.cli("skill", "codex", "--apply")["path"])
-        args = ["--collaboration", "--apply"]
-        joint = Path(self.cli("skill", "codex", *args)["path"])
-        self.assertEqual(joint, regular.parent.with_name("irippybox-mairc") / "SKILL.md")
-        self.assertTrue(joint.read_text().startswith((PROJECT / "skills/irippybox-mairc/SKILL.md").read_text()))
-        self.assertFalse(self.cli("skill", "codex", *args)["changed"])
-        for path, wrong in ((regular, args), (joint, ["--apply"])):
-            before = path.read_bytes()
-            for remove in ([], ["--remove"]):
-                result = self.cli("skill", "json", *wrong, *remove, path=path, check=False)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(path.read_bytes(), before)
-        edited = joint.read_text() + "My local instructions\n"
-        joint.write_text(edited)
-        for remove in ([], ["--remove"]):
-            self.assertNotEqual(self.cli("skill", "codex", *args, *remove, check=False).returncode, 0)
-        self.assertEqual(joint.read_text(), edited)
+    def test_skills_are_independent_and_protect_each_other(self):
+        flags = {"irippybox": [], "irippybox-mairc": ["--collaboration"], "irippybox-runtimes": ["--runtimes"]}
+        conflict = self.cli("skill", "codex", "--runtimes", "--collaboration", "--apply", check=False)
+        self.assertNotEqual(conflict.returncode, 0)
+        for name, args in flags.items():
+            path = self.home / ".agents" / "skills" / name / "SKILL.md"
+            self.assertFalse(path.exists())
+            self.assertEqual(Path(self.cli("skill", "codex", *args, "--apply")["path"]), path)
+            self.assertTrue(path.read_text().startswith((PROJECT / "skills" / name / "SKILL.md").read_text()))
+            self.assertFalse(self.cli("skill", "codex", *args, "--apply")["changed"])
+            for other, wrong in flags.items():
+                if other == name:
+                    continue
+                before = path.read_bytes()
+                for remove in ([], ["--remove"]):
+                    result = self.cli("skill", "json", *wrong, *remove, "--apply", path=path, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(path.read_bytes(), before)
+            if args:
+                edited = path.read_text() + "My local instructions\n"
+                path.write_text(edited)
+                for remove in ([], ["--remove"]):
+                    result = self.cli("skill", "codex", *args, *remove, "--apply", check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(path.read_text(), edited)
         self.assertFalse(self.cli("skill", "codex", "--apply")["changed"])
 
     def test_skill_managed_updates_keep_private_edits_and_avoid_links(self):

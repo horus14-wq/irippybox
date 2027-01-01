@@ -51,6 +51,7 @@ class PackageTests(unittest.TestCase):
             names = set(tar.getnames())
             for path in ("bin/irippybox", "python/irippybox/__init__.py", "python/irippybox/py.typed",
                          "skills/irippybox/SKILL.md", "skills/irippybox-mairc/SKILL.md",
+                         "skills/irippybox-runtimes/SKILL.md",
                          "LICENSE", "README.md", "GUIDE.md", "COOLIDEAS.md", "THIRD_PARTY_NOTICES.md",
                          "Cargo.lock", "DEPENDENCIES.json"):
                 self.assertIn("irippybox/" + path, names)

@@ -1,4 +1,4 @@
-//! Install the same agent instructions distributed in the Linux archive.
+//! Install the same agent instructions distributed in every platform archive.
 
 use super::{lock_directory, read_config, target, unchanged, write_config};
 use crate::ClientTarget;
@@ -7,13 +7,17 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-pub(crate) const BUNDLED: [(&str, &str); 2] = [
-    ("irippybox", include_str!("../../skills/irippybox/SKILL.md")),
-    (
-        "irippybox-mairc",
-        include_str!("../../skills/irippybox-mairc/SKILL.md"),
-    ),
-];
+type Skill = (&'static str, &'static str);
+pub(crate) const EVERYDAY: Skill = ("irippybox", include_str!("../../skills/irippybox/SKILL.md"));
+pub(crate) const COLLABORATION: Skill = (
+    "irippybox-mairc",
+    include_str!("../../skills/irippybox-mairc/SKILL.md"),
+);
+pub(crate) const RUNTIMES: Skill = (
+    "irippybox-runtimes",
+    include_str!("../../skills/irippybox-runtimes/SKILL.md"),
+);
+pub(crate) const BUNDLED: [Skill; 3] = [EVERYDAY, COLLABORATION, RUNTIMES];
 const MARKER: &str = "\n<!-- irippybox managed skill sha256=";
 
 fn skill_path(client: &str, path: Option<&Path>, name: &str) -> Result<PathBuf> {
@@ -54,8 +58,7 @@ fn is_managed(text: &str, name: &str) -> bool {
             .is_some_and(|(body, _)| managed(body) == text)
 }
 
-pub(crate) fn configure(target: ClientTarget, collaboration: bool, remove: bool) -> Result<Value> {
-    let (name, skill) = BUNDLED[usize::from(collaboration)];
+pub(crate) fn configure(target: ClientTarget, (name, skill): Skill, remove: bool) -> Result<Value> {
     let Some(client) = target.client.as_deref() else {
         return Ok(json!({"ok":true, "text":skill, "changed":false, "applied":false}));
     };

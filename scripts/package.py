@@ -153,6 +153,7 @@ def package(binary, output, target, meta=None, *, rust_docs=None):
         ("python/irippybox/py.typed", (ROOT / "python/irippybox/py.typed").read_bytes(), 0o644),
         ("skills/irippybox/SKILL.md", (ROOT / "skills/irippybox/SKILL.md").read_bytes(), 0o644),
         ("skills/irippybox-mairc/SKILL.md", (ROOT / "skills/irippybox-mairc/SKILL.md").read_bytes(), 0o644),
+        ("skills/irippybox-runtimes/SKILL.md", (ROOT / "skills/irippybox-runtimes/SKILL.md").read_bytes(), 0o644),
         ("README.md", (ROOT / "README.md").read_bytes(), 0o644),
         ("GUIDE.md", (ROOT / "GUIDE.md").read_bytes(), 0o644),
         ("COOLIDEAS.md", (ROOT / "COOLIDEAS.md").read_bytes(), 0o644),

@@ -174,7 +174,8 @@ class ProtocolTests(unittest.TestCase):
         for key in (4, 5, 6):
             self.assertEqual(replies[key]["error"]["code"], -32602)
         entries = replies[2]["result"]["skills"]
-        self.assertEqual({e["frontmatter"]["name"] for e in entries}, {"irippybox", "irippybox-mairc"})
+        self.assertEqual({e["frontmatter"]["name"] for e in entries},
+                         {"irippybox", "irippybox-mairc", "irippybox-runtimes"})
         resources = {r["uri"]: r["mimeType"] for r in replies[3]["result"]["resources"]}
         self.assertIn("ui://irippybox/dashboard.html", resources)
         for entry in entries:

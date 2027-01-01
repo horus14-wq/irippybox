@@ -59,7 +59,7 @@ def verify(archive, version):
     require(Path(archive).name == expected, f"archive must be named {expected} for this host")
     required = {
         PROGRAM, "python/irippybox/__init__.py", "python/irippybox/py.typed",
-        "skills/irippybox/SKILL.md", "skills/irippybox-mairc/SKILL.md",
+        "skills/irippybox/SKILL.md", "skills/irippybox-mairc/SKILL.md", "skills/irippybox-runtimes/SKILL.md",
         "README.md", "GUIDE.md", "COOLIDEAS.md", "SECURITY.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
         "Cargo.lock", "DEPENDENCIES.json",
     }
@@ -164,7 +164,8 @@ def verify(archive, version):
             require("irippybox" not in tomllib.loads(config.read_text("utf-8")).get("mcp_servers", {}), "MCP entry remains")
             require(not cli("uninstall", "--client", "codex", "--apply")["changed"], "uninstall is not idempotent")
 
-            for name, flags in (("irippybox", []), ("irippybox-mairc", ["--collaboration"])):
+            for name, flags in (("irippybox", []), ("irippybox-mairc", ["--collaboration"]),
+                                ("irippybox-runtimes", ["--runtimes"])):
                 relative = f"skills/{name}/SKILL.md"
                 skill = files[relative].decode("utf-8")
                 require(run(str(binary), "skill", *flags) == skill, f"embedded {name} differs from archive")

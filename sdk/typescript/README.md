@@ -8,8 +8,8 @@ runtime npm dependencies. It calls the local `irippybox --json` executable.
 
 Use Node.js 22.18 or newer and Python 3.11 or newer on Linux, macOS or Windows. Download the CLI,
 the npm tarball and the checksums from the
-[v0.9.0-rc6 release](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6).
-The npm version is `0.9.0-rc.6`. You can also [build from source](#develop-from-source).
+[v0.9.0-rc7 release](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc7).
+The npm version is `0.9.0-rc.7`. You can also [build from source](#develop-from-source).
 
 Run the following commands in a fresh directory on x86-64 Linux.
 For ARM64, set `archive=irippybox_linux_arm64.tar.gz`. On macOS, choose
@@ -19,9 +19,9 @@ replace `sha256sum` with `shasum -a 256`. On Windows, install the CLI as the
 download the npm tarball and install it with `npm install`.
 
 ```sh
-release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc6
+release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc7
 archive=irippybox_linux_amd64.tar.gz
-sdk=irippybox-0.9.0-rc.6.tgz
+sdk=irippybox-0.9.0-rc.7.tgz
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/$sdk" &&
 curl -fLO "$release/$archive.sha256" &&

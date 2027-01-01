@@ -5,10 +5,10 @@ a synchronous Rust program on Linux, macOS or Windows. The client invokes the ir
 directly. It uses `serde` and `serde_json` to decode its replies and `getrandom` for session names.
 
 Use Rust 1.88 or newer. Install the matching
-[RC6 executable](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6) and Python
+[RC7 executable](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc7) and Python
 3.11+, then put `irippybox` on `PATH` or set `IRIPPYBOX_BIN` to its absolute path.
 To use the released source from an existing Cargo project, run
-`cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc6`.
+`cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc7`.
 With a local irippybox checkout beside your project, add the following dependency instead.
 
 ```toml

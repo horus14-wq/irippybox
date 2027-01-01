@@ -2,17 +2,17 @@
 
 Run cells in persistent interpreters and follow shell jobs from Go. The client uses
 the standard library and the local CLI's JSON interface. It needs Go 1.22+, Python 3.11+ on Linux, macOS or Windows,
-and a matching [RC6 executable](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6).
+and a matching [RC7 executable](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc7).
 Set `IRIPPYBOX_BIN` to its path or put it on `PATH`. To select a Python environment, set
 `IRIPPYBOX_PYTHON` to the interpreter's absolute path.
 
 ## Install
 
 From your application's Go module, use the module version corresponding to the repository
-tag `sdk/go/v0.9.0-rc6`.
+tag `sdk/go/v0.9.0-rc7`.
 
 ```sh
-go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc6
+go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc7
 ```
 
 To try a local checkout before installing from a tag, use a local replacement in your application.

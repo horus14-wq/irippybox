@@ -1,6 +1,6 @@
 ---
 name: irippybox
-description: Use irippybox for persistent Python, JavaScript, TypeScript, Julia, Rust, Go or experimental Mojo sessions. Share live data, run background jobs, search logs, verify checks and hand off work.
+description: Use irippybox to run persistent Python, JavaScript, TypeScript, Julia, Rust, Go or Mojo cells, share live data, track shell jobs, search logs and verify results.
 ---
 
 # irippybox
@@ -13,13 +13,15 @@ description: Use irippybox for persistent Python, JavaScript, TypeScript, Julia,
 
 ## Choose a language
 
-Check one runtime with `irippybox doctor --lang rust` or all seven with `irippybox doctor --languages`. A missing optional runtime makes the full check exit with status 1. Preview setup with `irippybox setup --lang rust`. Add `--apply` to install missing components when authorized. Optional languages require developer mode.
+Check one runtime with `irippybox doctor --lang rust`. Preview setup with `irippybox setup --lang rust` and add `--apply` for an authorized install. Optional languages require developer mode. For missing kernels, upgrades and rollback, use **irippybox-runtimes** or `irippybox skill --runtimes`.
 
 Use `python`, `js`, `ts`, `julia`, `rust`, `go` or experimental `mojo`. For example, call `execute(language="rust", code="let x = 42;")` and then `execute(language="rust", code="x")` in the same session. In a terminal, select the language with `irippybox --session mywork exec --lang rust '6 * 7'`. Pass the same language to `inspect`, `interrupt` or `reset`.
 
 Each kernel keeps its own variables. JavaScript and TypeScript share a Node.js kernel and reset together. The TypeScript compiler checks each TS cell before it runs. Use files to exchange data between kernels. The Python examples and helpers below run in Python cells.
 
-Go uses iXGo. Setup requires Go 1.26+. Import pure Go packages from a module directly. For trusted Cgo packages, preview `irippybox setup --lang go --package ./native`. Repeat `--package` for the full set. A new build takes effect at the next Go start or reset. Reset discards Go variables.
+Go uses iXGo. Import pure Go packages from a module directly. Compiled packages such as Cgo dependencies need setup in that directory.
+
+Mojo 0.26.1.0 can corrupt strings between cells. Check `irippybox doctor --lang mojo` before relying on retained strings. Preview a managed upgrade with `irippybox setup --lang mojo --upgrade`. A running kernel keeps its version. Use `print` to inspect Mojo values.
 
 For cancellable Node.js calls, pass `{signal: irippyboxSignal}`. In long Rust and Mojo loops, exit when the file named by `IRIPPYBOX_INTERRUPT` appears. An Evcxr interrupt can drop Rust values. Check `:vars` before continuing. An optional kernel that stays blocked is stopped and loses its variables. No cells are replayed.
 

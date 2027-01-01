@@ -5,11 +5,11 @@ their logs from synchronous scripts or asyncio applications. The SDK uses the
 Python 3.11+ standard library and calls the local executable on Linux, macOS or Windows.
 
 Download the matching executable and wheel from the
-[RC6 release](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6). Install the wheel
+[RC7 release](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc7). Install the wheel
 and put the executable on `PATH`, or set `IRIPPYBOX_BIN` to its absolute path.
 
 ```sh
-python3 -m pip install ./irippybox-0.9.0rc6-py3-none-any.whl
+python3 -m pip install ./irippybox-0.9.0rc7-py3-none-any.whl
 irippybox doctor
 ```
 

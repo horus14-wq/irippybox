@@ -53,7 +53,7 @@ jobs:
           echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/src/irippybox --remap-path-prefix=$HOME=/builder" >> "$GITHUB_ENV"
       - name: Check formatting, lints, Rust, Python and MCP
         run: scripts/check.sh
-      - name: Package and test the native executable, Python SDK and both skills
+      - name: Package and test the native executable, Python SDK and bundled skills
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -159,7 +159,7 @@ jobs:
         run: |
           sleep 2
           if pgrep -fl 'irippybox.* (daemon|guard)'; then exit 1; fi
-      - name: Package and test the native executable, Python SDK and both skills
+      - name: Package and test the native executable, Python SDK and bundled skills
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -304,7 +304,7 @@ jobs:
           Start-Sleep 2
           $left = Get-CimInstance Win32_Process | Where-Object CommandLine -Match 'irippybox.* (daemon|guard)'
           if ($left) { $left | Format-List ProcessId, CommandLine; exit 1 }
-      - name: Package and test the native executable, Python SDK and both skills
+      - name: Package and test the native executable, Python SDK and bundled skills
         env:
           ARCH: ${{ matrix.arch }}
         run: |

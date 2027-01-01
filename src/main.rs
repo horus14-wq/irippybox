@@ -242,8 +242,11 @@ enum Action {
         #[command(flatten)]
         target: ClientTarget,
         /// Select the optional irippybox-mairc skill for cross-agent handoffs.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "runtimes")]
         collaboration: bool,
+        /// Select the irippybox-runtimes skill for setup and kernel troubleshooting.
+        #[arg(long)]
+        runtimes: bool,
         /// Remove an unmodified skill installed by irippybox.
         #[arg(long, requires = "client")]
         remove: bool,
@@ -259,14 +262,20 @@ enum Action {
         #[arg(long = "lang", value_parser = kernel::LANGUAGES)]
         language: Option<String>,
     },
-    /// Preview setup of a language. Add --apply to install missing components.
+    /// Preview runtime setup. Add --apply to make the proposed changes.
     Setup {
         #[arg(long = "lang", value_parser = kernel::LANGUAGES)]
         language: String,
         /// Compile a package into this folder's Go worker. Repeat for the full set.
         #[arg(long = "package", value_name = "PATH")]
         packages: Vec<String>,
-        /// Download and configure the missing runtime in a private user directory.
+        /// Upgrade an existing managed Mojo installation, keeping the previous version.
+        #[arg(long, conflicts_with = "rollback")]
+        upgrade: bool,
+        /// Restore the managed Mojo installation saved by the last upgrade.
+        #[arg(long)]
+        rollback: bool,
+        /// Apply the installation, upgrade or rollback in the private runtime directory.
         #[arg(long)]
         apply: bool,
     },
@@ -404,7 +413,7 @@ fn run() -> Result<ExitCode> {
             language,
         } => {
             let result = if languages || language.is_some() {
-                languages::run(language.as_deref(), languages::Mode::Check, &[])
+                languages::run(language.as_deref(), languages::Mode::Check, &[], None)
             } else {
                 provision::doctor(&name)
             };
@@ -414,14 +423,24 @@ fn run() -> Result<ExitCode> {
             language,
             apply,
             packages,
+            upgrade,
+            rollback,
         } => {
             let mode = if apply {
                 languages::Mode::Apply
             } else {
                 languages::Mode::Preview
             };
+            let change = if upgrade {
+                Some(languages::Change::Upgrade)
+            } else if rollback {
+                Some(languages::Change::Rollback)
+            } else {
+                None
+            };
             return display(
-                languages::run(Some(&language), mode, &packages).unwrap_or_else(session::error),
+                languages::run(Some(&language), mode, &packages, change)
+                    .unwrap_or_else(session::error),
                 cli.json,
             );
         }
@@ -441,11 +460,18 @@ fn run() -> Result<ExitCode> {
         Action::Skill {
             target,
             collaboration,
+            runtimes,
             remove,
         } => {
+            let skill = if collaboration {
+                setup::skill::COLLABORATION
+            } else if runtimes {
+                setup::skill::RUNTIMES
+            } else {
+                setup::skill::EVERYDAY
+            };
             return display(
-                setup::skill::configure(target, collaboration, remove)
-                    .unwrap_or_else(session::error),
+                setup::skill::configure(target, skill, remove).unwrap_or_else(session::error),
                 cli.json,
             );
         }

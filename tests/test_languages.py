@@ -338,6 +338,15 @@ func (c *Counter) Add(x int) int {
                 self.assertEqual(self.call("exec", "--lang", language, read).strip(), "42")
                 if language != "mojo":
                     self.assertIn("x", self.call("inspect", "--lang", language))
+                else:
+                    # 0.26.1.0 returned success but corrupted strings across
+                    # cell boundaries, including some outputs without NULs.
+                    self.call("exec", "--lang", "mojo", 'var prefix = String("irippy")')
+                    self.assertEqual(self.call("exec", "--lang", "mojo", 'print(prefix + "box")'), "irippybox")
+                    word = "0123456789abcdef" * 3
+                    self.call("exec", "--lang", "mojo", f'var long_word = String("{word}")')
+                    self.call("exec", "--lang", "mojo", 'long_word += "!"')
+                    self.assertEqual(self.call("exec", "--lang", "mojo", "print(long_word)"), word + "!")
                 if language == "julia":
                     code = 'write("ready", "ok"); sleep(60)'
                 elif language == "rust":
@@ -352,6 +361,8 @@ func (c *Counter) Add(x int) int {
                 with self.running(language, code) as pending:
                     self.assertNotIn("state_lost", self.interrupt(pending, language))
                 self.assertEqual(self.call("exec", "--lang", language, read).strip(), "42")
+                if language == "mojo":
+                    self.assertEqual(self.call("exec", "--lang", "mojo", "print(prefix)"), "irippy")
                 if language == "rust":
                     self.call("exec", "--lang", language, "fn retained() -> i32 { 17 }")
                     code = ('std::fs::write("ready", "ok").unwrap(); '
@@ -370,7 +381,7 @@ func (c *Counter) Add(x int) int {
     def check_mojo_forced_stop(self):
         # The pexpect backend starts a terminal outside the worker's session.
         # Check its actual evaluator, which can outlive both parent processes.
-        self.call("exec", "--lang", "mojo", "from std.sys.ffi import external_call")
+        self.call("exec", "--lang", "mojo", "from std.ffi import external_call")
         pid = int(self.call("exec", "--lang", "mojo", 'print(external_call["getpid", Int32]())'))
         self.assertGreater(pid, 1)
         self.assertTrue(runs(pid), "Mojo evaluator did not start")

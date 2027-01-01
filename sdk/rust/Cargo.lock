@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "irippybox-sdk"
-version = "0.9.0-rc6"
+version = "0.9.0-rc7"
 dependencies = [
  "getrandom",
  "serde",

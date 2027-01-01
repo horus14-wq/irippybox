@@ -17,6 +17,13 @@ pub enum Mode {
     Apply,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Change {
+    Upgrade,
+    Rollback,
+}
+
 const NAMES: [&str; 7] = [
     "python",
     "javascript",
@@ -188,8 +195,17 @@ fn bootstrap(root: &Path) -> Result<()> {
 }
 
 /// Check one or all languages, or provision one on an explicit setup request.
-pub fn run(language: Option<&str>, mode: Mode, packages: &[String]) -> Result<Value> {
+pub fn run(
+    language: Option<&str>,
+    mode: Mode,
+    packages: &[String],
+    change: Option<Change>,
+) -> Result<Value> {
     profile::scope()?;
+    ensure!(
+        change.is_none() || language == Some("mojo"),
+        "--upgrade and --rollback require --lang mojo"
+    );
     ensure!(
         packages.is_empty() || language == Some("go"),
         "--package requires --lang go"
@@ -253,7 +269,7 @@ pub fn run(language: Option<&str>, mode: Mode, packages: &[String]) -> Result<Va
         "root":root, "active":active, "names":NAMES, "language":language,
         "go_key":key, "go_sources":go_sources(), "packages":packages,
         "mode": match mode { Mode::Check => "check", Mode::Preview => "preview", Mode::Apply => "apply" },
-        "installed_python":installed_python
+        "installed_python":installed_python, "change":change
     });
     let output = kernel::python()?
         .args([

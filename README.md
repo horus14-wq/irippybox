@@ -17,7 +17,7 @@ Your agent can search a build log and bring just the relevant lines into the con
 Connect your existing agent over [MCP](GUIDE.md#connect-a-coding-agent), use the terminal or
 write a script with one of [four client SDKs](GUIDE.md#client-sdks).
 
-**[Download RC6](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6)** for Linux, macOS or Windows.
+**[Download RC7](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc7)** for Linux, macOS or Windows.
 Start with Python. [Add JavaScript, TypeScript, Julia, Rust, Go or experimental Mojo](GUIDE.md#check-and-install-runtimes)
 as you need them.
 
@@ -72,7 +72,7 @@ and can exchange data through files.
 | `julia` | **Julia** via IJulia without a notebook server |
 | `rust` | **Rust** via Evcxr with Cargo and rustc |
 | `go` | **Go** via iXGo (Go 1.26+ for setup) with [module imports and compiled Cgo packages](GUIDE.md#go-cells-and-compiled-packages) |
-| `mojo` | **Mojo** (experimental) via mojokernel on Linux x86-64 and Apple silicon |
+| `mojo` | **Mojo 1.3** (experimental) via mojokernel on Linux x86-64 and Apple silicon |
 
 Run `irippybox doctor --languages` to check availability. Install only the runtimes you need.
 Here TypeScript creates a typed list and JavaScript joins its entries into `'parser, auth'`.
@@ -84,6 +84,9 @@ irippybox exec --lang ts 'const failed: string[] = ["parser", "auth"]'
 irippybox exec --lang js 'failed.join(", ")'
 irippybox stop
 ```
+
+Already using Mojo? Version 0.26.1.0 can corrupt strings between cells.
+Run `irippybox setup --lang mojo --upgrade` to [preview an upgrade](GUIDE.md#upgrade-or-restore-mojo).
 
 [Runtime setup and requirements](GUIDE.md#check-and-install-runtimes) · [Examples and interrupts](GUIDE.md#optional-languages) · [Startup and warm cell timings](https://github.com/horus14-wq/irippybox/blob/main/benchmarks/README.md)
 
@@ -111,7 +114,7 @@ Record the next step with `irippybox handoff` and read it with `irippybox resume
 
 - The [Python, TypeScript, Rust and Go SDKs](GUIDE.md#client-sdks) let a script prepare a session, run a check or inspect a job alongside an agent. Run `irippybox sdk` to find matching clients.
 - [MAIRC](GUIDE.md#optional-microagentirc-support) adds opt-in job notifications and peer reviews. Chat replies never authorize execution.
-- The bundle includes skills for [everyday use](skills/irippybox/SKILL.md) and [MAIRC collaboration](skills/irippybox-mairc/SKILL.md).
+- The bundle includes skills for [everyday use](skills/irippybox/SKILL.md), [runtime setup and troubleshooting](skills/irippybox-runtimes/SKILL.md) and [MAIRC collaboration](skills/irippybox-mairc/SKILL.md).
 
 ## Security and release status
 

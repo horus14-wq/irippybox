@@ -35,8 +35,12 @@ def kernel_environment(home, language):
             env["JULIA_LOAD_PATH"] = "@:@v#.#:@stdlib".replace(":", os.pathsep)
             env.pop("JULIA_PROJECT", None)
     if language == "mojo":
-        # The server engine in mojokernel 26.1 can lose bindings between cells.
-        env.setdefault("MOJO_KERNEL_ENGINE", "pexpect")
+        # The native server in the 26.1 wheel targets an older Mojo ABI and
+        # loses bindings. Managed installations use the tested terminal engine.
+        if home:
+            env["MOJO_KERNEL_ENGINE"] = "pexpect"
+        else:
+            env.setdefault("MOJO_KERNEL_ENGINE", "pexpect")
         env.setdefault("MOJO_KERNEL_LSP", "0")
     return env
 

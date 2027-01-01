@@ -218,7 +218,7 @@ fn skill_uri(name: &str) -> String {
 }
 
 fn skill_entry((name, body): (&str, &str)) -> Value {
-    // Both bundled documents have two plain, single-line frontmatter fields.
+    // Each bundled skill has two plain, single-line frontmatter fields.
     let description = body
         .lines()
         .nth(2)
