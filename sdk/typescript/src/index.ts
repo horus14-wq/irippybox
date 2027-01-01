@@ -14,7 +14,7 @@ export { IrippyboxError, TimeoutError };
 export type { CallOptions, Language, RequestOptions };
 export type * from "./replies.ts";
 
-export const VERSION = "0.9.0-rc.5";
+export const VERSION = "0.9.0-rc.6";
 const MAX_WAIT_MS = 5_000;
 
 export interface SessionOptions {

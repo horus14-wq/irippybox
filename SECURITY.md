@@ -17,7 +17,7 @@ Only the latest release and the `main` branch get security fixes.
 
 ## What counts as a vulnerability
 
-irippybox runs Python and shell commands with your user permissions. That is its purpose,
+irippybox runs all language kernels and shell commands with your user permissions. That is its purpose,
 so code that you or your agent choose to run is trusted. The following would be
 vulnerabilities:
 
@@ -26,6 +26,11 @@ vulnerabilities:
 - Data such as job output, an MCP reply or a chat line runs as code.
 - A private receipt, grant or stored job is readable by someone it was not shared with.
 - Setup changes or exposes files that it should not touch.
+
+Optional languages require developer mode. Use trusted executables, compiler packages,
+Jupyter kernelspecs and package sources. Language setup only installs dependencies with
+`--apply`. Direct downloads are checked against the digests embedded in the CLI. Python,
+Julia and Cargo package installation can run third-party code as your user.
 
 Other processes of the same user can reach that user's sessions. This is a known limit and
 not a vulnerability. The [guide](GUIDE.md#execution-profiles) describes the restricted

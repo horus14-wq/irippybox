@@ -15,7 +15,7 @@
 
 irippybox gives any coding agent a persistent Python session and background shell jobs on your own machine. Use it over MCP, from the terminal or from your own programs. It doesn't replace your agent or call a model. It's the place your agents work.
 
-[Source builds](GUIDE.md#optional-languages) can also keep JavaScript, TypeScript, Julia, Rust and experimental Mojo cells alive in the same session. JavaScript and TypeScript share a Node.js runtime. The TypeScript compiler checks each TS cell before it runs.
+The [RC6 source build](GUIDE.md#from-source) adds JavaScript, TypeScript, Julia, Rust and experimental Mojo. Each language keeps its own variables except JavaScript and TypeScript, which share Node.js. The TypeScript compiler checks each TS cell before it runs.
 
 ## Why use it
 
@@ -86,6 +86,17 @@ After following the [quickstart](GUIDE.md#quickstart), try it from a terminal:
 irippybox doctor
 irippybox exec 'numbers = [1, 2, 3]'
 irippybox exec 'sum(numbers)'
+irippybox stop
+```
+
+On RC6, [check the optional runtimes](GUIDE.md#optional-languages) and preview an install. Add `--apply` to the setup command to download missing components.
+
+```sh
+irippybox doctor --languages
+irippybox setup --lang ts
+irippybox setup --lang ts --apply
+irippybox exec --lang ts 'const count: number = 21'
+irippybox exec --lang js 'count * 2'
 irippybox stop
 ```
 

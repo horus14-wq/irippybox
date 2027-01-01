@@ -69,18 +69,12 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
             * \
-            --notes 'The download for each system appears here once its tests have passed. If yours is missing, look again later.
+            --notes 'RC6 adds persistent JavaScript, TypeScript, Julia, Rust and experimental Mojo alongside Python. JavaScript and TypeScript share a Node.js process. TypeScript checks each cell before running it.
 
-          irippybox now also runs on Windows, on x86-64 (`windows_amd64`) and ARM64 (`windows_arm64`). So do the clients for Python, TypeScript, Rust and Go. The Windows version has only been tested on the Windows machines of GitHub, so please report what does not work.
+          Run `irippybox doctor --languages` to see which runtimes are available. Preview an install with `irippybox setup --lang julia` and add `--apply` to install missing components. The [language guide](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc6/GUIDE.md#optional-languages) covers platforms, prerequisites and manual setup.
 
-          Differences on Windows:
+          Select a language in the CLI, MCP or any of the four SDKs. An interrupt targets one kernel. Rust and Mojo support cooperative cancellation. A forced stop can clear live values. No cell is replayed automatically.
 
-          - Shell commands run in Git Bash if Git for Windows is installed, else in PowerShell. `IRIPPYBOX_SHELL` chooses another shell.
-          - The restricted profile and the limits for memory and processor time are not available. irippybox refuses to start with them.
-          - The program is not signed. Windows can warn about a copy downloaded with a browser. The guide shows how to prevent that.
-          - A session can end together with the agent that started it, depending on that agent.
-          - Before an update, rename the old `irippybox.exe`, because Windows cannot overwrite a running program.
+          Use only trusted code and dependencies. The optional kernels run with your user permissions. Python 3.11+ is required. Save work, stop old sessions and reconnect MCP clients to use the new binary. Running sessions keep their original build.
 
-          The guide lists all differences and has the commands for Windows.
-
-          After updating, reconnect or restart your MCP clients. Running sessions keep the old build until they stop. Python 3.11 or newer is required. Each download has a `.sha256` file. Check the archive with it before extracting, as shown in the guide. Run `irippybox sdk` for the Python, TypeScript, Rust and Go clients. Report security problems privately as described in SECURITY.md.'
+          Archives for Linux, macOS and Windows appear as each platform passes its tests. Verify the matching `.sha256` file before extracting. The archives include the Python SDK and both agent skills. Run `irippybox sdk` for matching Python, TypeScript, Rust and Go clients.'

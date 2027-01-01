@@ -1,6 +1,6 @@
 # irippybox for Rust
 
-Run Python cells, inspect local shell jobs and share verification receipts from
+Run cells, inspect local shell jobs and share verification receipts from
 a synchronous Rust program on Linux, macOS or Windows. The client invokes the irippybox executable
 directly. It uses `serde` and `serde_json` to decode its replies and `getrandom` for session names.
 
@@ -8,7 +8,7 @@ Use Rust 1.88 or newer. Install the matching
 [executable](https://github.com/horus14-wq/irippybox/releases) and Python
 3.11+, then put `irippybox` on `PATH` or set `IRIPPYBOX_BIN` to its absolute path.
 To use the released source from an existing Cargo project, run
-`cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc5`.
+`cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc6`.
 With a local irippybox checkout beside your project, add the following dependency instead.
 
 ```toml
@@ -49,6 +49,31 @@ or `keep_running` before calling `build()?`.
 Only run trusted code. Developer mode uses your permissions. A session name
 provides no access control. Sessions can share state when the OS user,
 working directory, name, storage, profile and limits match.
+
+## Select a language
+
+Use a borrowed kernel handle to select a language without affecting other calls.
+The default is Python. JavaScript and TypeScript share Node. Julia, Rust and
+experimental Mojo run in separate kernels.
+
+```rust
+use irippybox_sdk::{Language, Result, Session};
+
+fn main() -> Result<()> {
+    let session = Session::new()?;
+    let js = session.kernel(Language::JavaScript);
+    js.doctor()?;
+    js.execute("const n = 21")?;
+    assert_eq!(js.execute("n * 2")?, "42");
+    js.reset()?;
+    session.stop()
+}
+```
+
+The same handle supports `inspect`, `interrupt` and `execute_result`.
+`session.languages()` checks all six runtimes. If any are missing, match
+`Error::Rejected(reply)` to inspect `reply.languages`. Rejected cells can
+carry `interrupted` and `state_lost`.
 
 ## Reconnect and handle timeouts
 

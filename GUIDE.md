@@ -9,7 +9,7 @@
 
 **Run only trusted code and connect only trusted clients.** Developer mode runs cells, shell commands, recipes and configured MCP servers with your user permissions. The optional [restricted profile](#execution-profiles) limits file, network and environment access on supported Linux hosts.
 
-**Release candidate 0.9.0-rc5.** In a fresh directory, download the bundle for x86-64 Linux and
+**Download a release.** For the six language kernels and automatic setup, build [RC6 from source](#from-source) until it appears on the [releases page](https://github.com/horus14-wq/irippybox/releases). The example uses the published RC5 bundle. In a fresh directory, download the bundle for x86-64 Linux and
 check its checksum. The exports affect only this shell. For another Linux computer or a Mac, change the
 second line. Windows has [its own commands](#on-windows).
 
@@ -107,9 +107,55 @@ The final expression remains available as `_` even when its display is clipped. 
 
 ## Optional languages
 
-In a [source build](#from-source), select a language on each call. Python remains the default.
+Starting with RC6, select a language on each call. Python remains the default.
 Each session starts kernels on first use. They share a working directory and session jobs.
 Use files to exchange data between kernels. Python helpers such as `bg` stay in Python.
+
+### Check and install runtimes
+
+```sh
+irippybox doctor --languages
+irippybox --json doctor --lang julia
+irippybox setup --lang julia
+irippybox setup --lang julia --apply
+```
+
+`doctor` alone checks the normal Python session. With `--languages`, it reports paths,
+versions, kernels and repair hints for all six languages. The command exits with status 1
+if any selected runtime is missing. Use `--lang NAME` to check just one. Diagnostics check
+dependencies without starting a REPL. Run a real cell to verify the kernel can start.
+
+`setup` previews the changes. Add `--apply` to install missing dependencies. A working
+runtime is kept. Setup uses a private directory per installation, checks downloaded
+archives against embedded digests and selects each new runtime only after its checks pass.
+Language package managers resolve their own dependencies. Only install from sources
+you trust. Downloads and first-time compilation can take several minutes. No notebook
+server, global npm installation or edits to your project's dependencies are required.
+
+| Selector | What setup does |
+|---|---|
+| `python` | If Python 3.11+ is missing, use [uv](https://docs.astral.sh/uv/) to install a private Python 3.13 environment. Do this first if the other diagnostics cannot run. |
+| `js` or `javascript` | Use Node.js 22.13+ or download Node.js 26.15.1. |
+| `ts` or `typescript` | Check Node.js and the compiler API. Set up Node if needed, then install TypeScript 6.0.3 if missing. |
+| `julia` | Use Julia on PATH or download 1.13.6 on supported platforms. Install IJulia in a separate depot. |
+| `rust` | Requires cargo and rustc. Use an existing evcxr_jupyter, download Evcxr 0.23.0 or build it with Cargo. |
+| `mojo` | Experimental. Install Mojo 0.26.1.0 with mojokernel 26.1.0.post4 on Linux x86-64 or macOS ARM64. Use uv for a Python 3.12 environment. |
+
+For Julia, Rust and Mojo, setup also creates a virtual environment for the Jupyter client.
+It prefers uv and falls back to Python's `venv` and pip. See [manual setup](#manual-setup)
+if your platform has no compatible download. The optional kernels and their setup
+commands require the developer profile.
+
+Managed runtimes live under `irippybox/runtimes/v1` in the user's data directory
+(`XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS,
+Local AppData on Windows). To change the base, set `IRIPPYBOX_RUNTIME_DIR` to an
+absolute directory before setup and keep the same setting when starting the CLI or MCP.
+The CLI appends `v1`. Explicit runtime paths and kernelspec names take priority over
+managed installs. Otherwise a managed install takes priority over PATH and local packages.
+Save any work and stop existing sessions before switching runtimes. Reconnect MCP clients
+after changing their environment.
+
+### Run cells
 
 ```sh
 irippybox exec --lang ts 'const n: number = await Promise.resolve(40)'
@@ -125,9 +171,11 @@ irippybox reset --lang julia
 ```
 
 MCP `execute`, `inspect`, `interrupt` and `reset` take an optional `language` string.
-The Python SDK accepts the same keyword, for example `session.execute("sum(a)", language="julia")`.
+All four [client SDKs](#client-sdks) can select a language and check its availability.
 Allow extra time for cold starts, package compilation and Rust dependencies.
 An SDK deadline can interrupt the kernel.
+
+### Manual setup
 
 **JavaScript and TypeScript** share one Node.js process on Linux, macOS and Windows.
 Install Node.js 22.13+ on PATH or set `IRIPPYBOX_NODE` to an absolute executable path.
@@ -322,6 +370,10 @@ Setup probes the selected Python in isolation and pins its executable for the cl
 | Goal | Command |
 |---|---|
 | Check setup | `irippybox doctor` |
+| Check all six runtimes | `irippybox doctor --languages` |
+| Preview setup for one language | `irippybox setup --lang julia` |
+| Install missing components | `irippybox setup --lang julia --apply` |
+| Run a Rust cell | `irippybox exec --lang rust '6 * 7'` |
 | Find compatible SDKs and release files | `irippybox sdk` |
 | Evaluate a Python cell | `irippybox exec 'sum(range(10))'` |
 | List variables and jobs | `irippybox inspect` and `irippybox jobs` |
@@ -484,14 +536,23 @@ If an abandoned Python cell ignores the interrupt for about one second, the supe
 Use a client library to include the same sessions and jobs in scripts or applications.
 Agents connected over MCP can use the tools directly. Every client needs the local
 executable and Python 3.11 or newer. Run `irippybox sdk` for version-matched downloads and
-the [client guides](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk).
+the [client guides](https://github.com/horus14-wq/irippybox/tree/main/sdk).
 
 | Client | How to use it |
 |---|---|
 | [Python](#python-client) | Use `Session` in a script or `AsyncSession` with asyncio. Deadlines use seconds. |
-| [TypeScript and JavaScript](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk/typescript) | Use `withSession` on Node 22.18+ with millisecond deadlines and an optional abort signal. |
-| [Rust](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk/rust) | Use the synchronous `irippybox-sdk` crate with Rust 1.88+ and `Duration` deadlines. |
-| [Go](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk/go) | Use Go 1.22+ and control each wait with a context. |
+| [TypeScript and JavaScript](https://github.com/horus14-wq/irippybox/tree/main/sdk/typescript) | Use `withSession` on Node 22.18+ with millisecond deadlines and an optional abort signal. |
+| [Rust](https://github.com/horus14-wq/irippybox/tree/main/sdk/rust) | Use the synchronous `irippybox-sdk` crate with Rust 1.88+ and `Duration` deadlines. |
+| [Go](https://github.com/horus14-wq/irippybox/tree/main/sdk/go) | Use Go 1.22+ and control each wait with a context. |
+
+Each selection is local to the call or kernel handle. Other calls still default to Python.
+
+| Client | Check Julia | Run a Julia cell |
+|---|---|---|
+| Python | `session.languages("julia")` | `session.execute("6 * 7", language="julia")` |
+| JavaScript / TypeScript | `await session.languages({language: "julia"})` | `await session.execute("6 * 7", {language: "julia"})` |
+| Rust | `session.kernel(Language::Julia).doctor()?` | `session.kernel(Language::Julia).execute("6 * 7")?` |
+| Go | `s.Kernel(irippybox.Julia).Doctor(ctx)` | `s.Kernel(irippybox.Julia).Execute(ctx, "6 * 7")` |
 
 Keep the job handle returned at launch. With the matching CLI and supervisor, the handle
 checks the run ID on every operation. Older versions may only allow a separate check before
@@ -526,7 +587,7 @@ PY
 
 A generated session stops when the context exits. `Session(name="work", cwd="/path/to/workspace")`
 attaches to a named session and leaves it running by default. You can also install
-`irippybox-0.9.0rc5-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.9.0rc5-py3-none-any.whl`.
+`irippybox-0.9.0rc6-py3-none-any.whl` from the release with `python3 -m pip install ./irippybox-0.9.0rc6-py3-none-any.whl`.
 The wheel needs a separate executable. Both installation methods include `py.typed` for
 editors and type checkers. If you previously copied the standalone file, use the whole
 `python/irippybox/` directory now. The imports stay the same.
@@ -545,7 +606,7 @@ Use the actual job ID and set the SDK timeout above the requested wait.
 
 From an external script, `session.start(command)` returns a job handle. Save its `id`
 and `run_id`. Use `session.job(job_id, run_id=saved_run_id)` to recover the same run, or
-`session.job(job_id)` to use the current job at that number. The [Python SDK guide](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc5/sdk/python)
+`session.job(job_id)` to use the current job at that number. The [Python SDK guide](https://github.com/horus14-wq/irippybox/tree/main/sdk/python)
 also covers async cleanup, error handling and resuming a named session.
 
 ```python
@@ -926,13 +987,23 @@ authorized model access. A temporary home alone does not sandbox commands or net
 
 ## Measure a session
 
+To compare the six cell languages, build a release binary and use
+`uv run scripts/benchmark_languages.py --runs 3 --warm 7`. Repeat `--language NAME`
+to select a subset. Pass `--binary PATH` for another build. The benchmark uses
+`psutil` to measure resident memory and needs the selected runtimes available
+from an empty working directory. It starts a fresh session for each trial, times
+the first assignment and repeated reads, and verifies the value after interrupting
+a running cell. Rust and Mojo use cooperative interruption. The JSON contains
+the samples and their medians. See the [measurements](https://github.com/horus14-wq/irippybox/blob/main/benchmarks/README.md)
+for details and limitations.
+
 Use `python3 scripts/benchmark.py --compare --runs 5` for a rotating comparison with installed CPython, ipybox and the Prime Agent kernel. Add `--baseline /path/to/prior/irippybox` to compare builds. Inspect accepted outcomes, failures, raw samples, startup and cleanup costs, transfer sizes and environment details before drawing conclusions. This local kernel workload makes no model calls. Reports include local paths and should be reviewed before sharing.
 
 After `cargo build --release --locked`, run `python3 scripts/benchmark.py --runs 7`. It uses this checkout's release executable in a temporary directory, times a cold CLI call and repeated warm calls, then checks the first and last lines of a 40,000-line job. The report counts text bytes in the selected excerpt. Transport headers, summaries and model tokens are outside that measurement.
 
 ## Release status
 
-**0.9.0-rc5** is a release candidate for Linux, macOS and Windows. Expect changes to the CLI, MCP extensions and
+**0.9.0-rc6** is the next release candidate for Linux, macOS and Windows. Expect changes to the CLI, MCP extensions and
 archive format before 1.0. Keep important source and results outside the session.
 
 ## License and packaging
@@ -943,7 +1014,7 @@ After building on Linux with the locked Cargo sources available locally, package
 
 ```sh
 python3 scripts/package.py --binary target/release/irippybox --output irippybox_linux_amd64.tar.gz
-python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.9.0-rc5
+python3 scripts/verify_release.py irippybox_linux_amd64.tar.gz 0.9.0-rc6
 ```
 
 The local example above uses the native GNU target. The [release workflow](https://github.com/horus14-wq/irippybox/blob/main/.github/workflows/ci.yml)

@@ -1,26 +1,44 @@
 # irippybox clients
 
-Use a client when a script, editor or agent needs to keep Python state, run a build once and
+Use a client when a script, editor or agent needs to keep interpreter state, run a build once and
 inspect the result later. A coding agent that already uses the MCP server can work directly
 with its tools. It doesn't need a client library.
 
 All four clients start the local `irippybox` CLI with structured arguments and read JSON.
-They need the [executable for Linux, macOS or Windows](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc5)
+They need the [executable for Linux, macOS or Windows](https://github.com/horus14-wq/irippybox/releases)
 and Python 3.11 or newer. Put the executable on `PATH` or set `IRIPPYBOX_BIN` to its absolute
 path. Run `irippybox doctor` to check the interpreter. Set `IRIPPYBOX_PYTHON` to choose another.
 
 ## Choose a client
 
+The examples target RC6. Until the release and its matching tags are available, use a
+[source checkout](#check-a-source-checkout) for the CLI and clients.
+
 | Client | Good for | Install from the matching release |
 |---|---|---|
-| [Python 3.11+](python/README.md) | Scripts and asyncio agents | Use the bundled package or `python3 -m pip install ./irippybox-0.9.0rc5-py3-none-any.whl` |
-| [TypeScript and JavaScript](typescript/README.md) | Node.js 22.18+ tools and editor extensions | `npm install ./irippybox-0.9.0-rc.5.tgz` |
-| [Rust 1.88+](rust/README.md) | Synchronous applications that need typed status and errors | `cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc5` |
-| [Go 1.22+](go/README.md) | Command-line tools with context cancellation | `go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc5` |
+| [Python 3.11+](python/README.md) | Scripts and asyncio agents | Use the bundled package or `python3 -m pip install ./irippybox-0.9.0rc6-py3-none-any.whl` |
+| [TypeScript and JavaScript](typescript/README.md) | Node.js 22.18+ tools and editor extensions | `npm install ./irippybox-0.9.0-rc.6.tgz` |
+| [Rust 1.88+](rust/README.md) | Synchronous applications that need typed status and errors | `cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc6` |
+| [Go 1.22+](go/README.md) | Command-line tools with context cancellation | `go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc6` |
 
 Download the wheel or npm tarball and its `.sha256` file from the release before running the local
 install command. Check it with `sha256sum --check *.sha256` in that directory. The Rust and Go clients use the source tags. Python, Node and Go have no external
 runtime library dependencies. Rust uses Serde, serde_json and getrandom.
+
+## Select a language
+
+Python is the default. All four clients can execute, inspect, interrupt and reset a
+specific kernel. JavaScript and TypeScript share one Node process. Julia, Rust and
+experimental Mojo each have a separate Jupyter kernel. Run `irippybox doctor --languages`
+and preview any missing dependencies with `irippybox setup --lang NAME`. See the
+[runtime guide](../GUIDE.md#optional-languages) for installation and interrupt behavior.
+
+| Client | Query installed runtimes | Evaluate a JavaScript cell |
+|---|---|---|
+| Python | `session.languages()` | `session.execute("6 * 7", language="js")` |
+| TypeScript | `await session.languages()` | `await session.execute("6 * 7", {language: "js"})` |
+| Rust | `session.languages()` | `session.kernel(Language::JavaScript).execute("6 * 7")` |
+| Go | `s.Languages(ctx)` | `s.Kernel(irippybox.JavaScript).Execute(ctx, "6 * 7")` |
 
 ## How a session works
 
@@ -61,7 +79,7 @@ Set `IRIPPYBOX_BIN` to the absolute path of a matching build. These checks run a
 local sessions. Use a fresh checkout for the npm install.
 
 ```sh
-test "$("$IRIPPYBOX_BIN" --version | cut -d' ' -f2)" = "0.9.0-rc5" || exit 1
+test "$("$IRIPPYBOX_BIN" --version | cut -d' ' -f2)" = "0.9.0-rc6" || exit 1
 PYTHONPATH=tests python3 -B -m unittest test_sdk
 (cd sdk/typescript && npm ci --ignore-scripts && npm run typecheck && npm test && npm run build)
 (cd sdk/rust && cargo test --locked)
@@ -70,7 +88,7 @@ PYTHONPATH=tests python3 -B -m unittest test_sdk
 
 For skill replay and an optional fresh-agent trial, see the [evaluation instructions](../GUIDE.md#test-the-agent-skills).
 
-For releases, tag the same commit with both `v0.9.0-rc5` and `sdk/go/v0.9.0-rc5`,
+For releases, tag the same commit with both `v0.9.0-rc6` and `sdk/go/v0.9.0-rc6`,
 substituting the new version on both tags. Push them together. The release workflow
 checks the nested Go module tag and publishes once x86-64 Linux and the packages pass. Every other
 system adds its archive when its own tests pass. If one fails, run its failed job again to add it later.

@@ -11,7 +11,9 @@ description: Use irippybox to keep Python variables between commands, run long b
 - **Terminal** — use `irippybox --session mywork exec 'print(6 * 7)'` or pipe a multiline cell to `exec -`. Keep the same working directory and session name on every call. Pick a distinct name per agent. To reach your MCP session from a shell, pass the name that `sessions()` shows as your own.
 - **Script** — run `irippybox sdk` for matching Python, TypeScript, Rust and Go clients. In an external Python script, `from irippybox import Session, AsyncSession` gives you the SDK. Inside a cell the helpers are already available.
 
-Python is the default. Where installed, use `execute(language="rust", code="let x = 42;")` or `irippybox exec --lang rust 'x'`. Other choices are `julia`, experimental `mojo`, `js` and `ts`. JS and TS share variables. TS checks each cell with the TypeScript compiler before running it. Pass the same language to inspect, interrupt or reset. The helpers below are Python only.
+Python is the default. Use `irippybox doctor --languages` to find installed runtimes. Preview missing dependencies with `irippybox setup --lang rust`. Adding `--apply` downloads and installs them for this user.
+
+Where installed, use `execute(language="rust", code="let x = 42;")` or `irippybox exec --lang rust 'x'`. Other choices are `julia`, experimental `mojo`, `js` and `ts`. JS and TS share variables. TS checks each cell with the TypeScript compiler before running it. Pass the same language to inspect, interrupt or reset. The helpers below are Python only.
 
 For cancellable Node.js calls, pass `{signal: irippyboxSignal}`. In long Rust and Mojo loops, exit when the file named by `IRIPPYBOX_INTERRUPT` appears. An Evcxr interrupt can drop Rust values. Check `:vars` before continuing. An optional kernel that stays blocked is stopped and loses its variables. No cells are replayed.
 

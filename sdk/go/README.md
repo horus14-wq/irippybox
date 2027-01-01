@@ -1,6 +1,6 @@
 # irippybox for Go
 
-Run Python cells in a persistent interpreter and follow shell jobs from Go. The client uses
+Run cells in persistent interpreters and follow shell jobs from Go. The client uses
 the standard library and the local CLI's JSON interface. It needs Go 1.22+, Python 3.11+ on Linux, macOS or Windows,
 and a matching [irippybox executable](https://github.com/horus14-wq/irippybox/releases).
 Set `IRIPPYBOX_BIN` to its path or put it on `PATH`. To select a Python environment, set
@@ -9,10 +9,10 @@ Set `IRIPPYBOX_BIN` to its path or put it on `PATH`. To select a Python environm
 ## Install
 
 From your application's Go module, use the module version corresponding to the repository
-tag `sdk/go/v0.9.0-rc5`.
+tag `sdk/go/v0.9.0-rc6`.
 
 ```sh
-go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc5
+go get github.com/horus14-wq/irippybox/sdk/go@v0.9.0-rc6
 ```
 
 To try a local checkout before installing from a tag, use a local replacement in your application.
@@ -85,6 +85,31 @@ The example prints `16` and `checked`. Only run trusted code. Developer mode use
 permissions. The SDK sends Python source on stdin and launches the CLI directly. The supervisor
 executes `Start` and `BG` command strings in a shell. Keep untrusted values and secrets out of
 those strings and other command arguments.
+
+## Select a language
+
+Select a kernel without changing the default Python interpreter. JavaScript and
+TypeScript share Node. Julia, Rust and experimental Mojo run in separate kernels.
+Inside the example's `run` function, use the same session and context.
+
+```go
+js := s.Kernel(irippybox.JavaScript)
+if _, err := js.Doctor(ctx); err != nil {
+    return err
+}
+if _, err := js.Execute(ctx, "const n = 21"); err != nil {
+    return err
+}
+answer, err := js.Execute(ctx, "n * 2")
+if err != nil {
+    return err
+}
+fmt.Println(answer) // 42
+```
+
+The handle also supports `Inspect`, `Interrupt`, `Reset` and `ExecuteResult`.
+Check `Interrupted` and `StateLost` on failed cells. `s.Languages(ctx)` returns
+a report for all six runtimes, including unavailable entries on a command error.
 
 ## Sessions and cancellation
 

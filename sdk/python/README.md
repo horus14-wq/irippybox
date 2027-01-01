@@ -1,6 +1,6 @@
 # irippybox for Python
 
-Run Python cells in a persistent local interpreter, start shell jobs and inspect
+Run cells in persistent local interpreters, start shell jobs and inspect
 their logs from synchronous scripts or asyncio applications. The SDK uses the
 Python 3.11+ standard library and calls the local executable on Linux, macOS or Windows.
 
@@ -9,7 +9,7 @@ Download the matching executable and wheel from the
 and put the executable on `PATH`, or set `IRIPPYBOX_BIN` to its absolute path.
 
 ```sh
-python3 -m pip install ./irippybox-0.9.0rc5-py3-none-any.whl
+python3 -m pip install ./irippybox-0.9.0rc6-py3-none-any.whl
 irippybox doctor
 ```
 
@@ -46,6 +46,28 @@ Clients share state when the OS user, working directory, name, storage, profile
 and limits match. A name provides no access control. Developer mode runs trusted
 Python and shell commands with your user permissions. Keep secrets out of commands
 and shared sessions.
+
+## Select a language
+
+RC6 adds `language=` to `execute`, `execute_result`, `inspect`, `interrupt` and
+`reset`. The default is Python. JavaScript and TypeScript share variables.
+Julia, Rust and experimental Mojo run in separate kernels. Use `session.languages()`
+for all runtimes, or select one. Async clients await the same methods.
+
+```python
+from irippybox import Session
+
+with Session() as session:
+    report = session.languages("ts")
+    if report["ok"]:
+        session.execute("const value: number = 21", language="ts")
+        print(session.execute("value * 2", language="js"))  # 42
+    else:
+        print(report["text"])
+```
+
+Check `interrupted`, `state_lost` and `error_code` on an unsuccessful
+`execute_result` before retrying code that may already have run.
 
 ## Use asyncio
 
