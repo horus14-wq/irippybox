@@ -1,5 +1,6 @@
 """Per-language provisioning, embedded before languages.py."""
 
+import gzip
 import hashlib
 import http.client
 import os
@@ -126,9 +127,33 @@ def run_install(home, env, *args):
         raise RuntimeError(f"{Path(args[0]).name} exited {result.returncode}. Check installation output")
 
 
-def install_jupyter(name, home, sources, spec_source):
+def install_julia_artifacts(home, env, julia, artifacts):
+    """Validate the original Unix file modes before Windows loses them on extraction."""
+    # The digests come from the Windows x64 entries in the JLL Artifacts.toml
+    # files. Verify both the compressed download and the original Git tree.
+    verify = """
+using Tar
+archive, expected, destination = ARGS
+Tar.tree_hash(archive; skip_empty=true) == expected || error("Julia artifact tree mismatch")
+Tar.extract(archive, destination)
+"""
+    folder = home / "depot/artifacts"
+    folder.mkdir(parents=True, exist_ok=True)
+    for source in artifacts.values():
+        tree = source["git-tree-sha1"]
+        compressed = download(source, home)
+        archive = home / "artifact.tar"
+        with gzip.open(compressed, "rb") as contents, archive.open("xb") as output:
+            shutil.copyfileobj(contents, output)
+        run_install(home, env, julia, "--startup-file=no", "--history-file=no",
+                    "-e", verify, archive, tree, folder / tree)
+        compressed.unlink()
+        archive.unlink()
+
+
+def install_jupyter(name, home, sources, request):
     tools = {}
-    exec(spec_source, tools)
+    exec(request["spec"], tools)
     env = tools["kernel_environment"](home, name)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
@@ -156,8 +181,14 @@ def install_jupyter(name, home, sources, spec_source):
                 raise RuntimeError("Julia executable missing from download")
         env["JUPYTER"] = str(bindir / ("jupyter.exe" if os.name == "nt" else "jupyter"))
         env.setdefault("JULIA_NUM_PRECOMPILE_TASKS", "4")
+        packages = '["IJulia"]'
+        if host() == "windows-x64":
+            install_julia_artifacts(home, env, julia, request["downloads"]["julia_windows_artifacts"])
+            packages = ('[Pkg.PackageSpec(name="IJulia"), '
+                        'Pkg.PackageSpec(name="ZeroMQ_jll", version=v"4.3.6+0"), '
+                        'Pkg.PackageSpec(name="libsodium_jll", version=v"1.0.21+0")]')
         run_install(home, env, julia, "--startup-file=no", "--history-file=no",
-                    "-e", 'using Pkg; Pkg.add("IJulia"); Pkg.build("IJulia"); import IJulia')
+                    "-e", f'using Pkg; Pkg.add({packages}); Pkg.build("IJulia"); import IJulia')
     elif name == "rust":
         evcxr = shutil.which("evcxr_jupyter")
         if not evcxr:
@@ -184,7 +215,7 @@ def provision(name, active, request):
         elif name == "typescript":
             unpack(sources["any"], home)
         else:
-            install_jupyter(name, home, sources, request["spec"])
+            install_jupyter(name, home, sources, request)
         report = check(name, {**active, name: home}, request["spec"])
         if not report["available"]:
             raise RuntimeError(report["reason"])

@@ -47,6 +47,18 @@
       "url": "https://julialang-s3.julialang.org/bin/winnt/x64/1.13/julia-1.13.6-win64.tar.gz"
     }
   },
+  "julia_windows_artifacts": {
+    "ZeroMQ": {
+      "git-tree-sha1": "d0478e2f61d89cde05a19b8019de57eda06d9e1b",
+      "sha256": "40eb209fcf2b91f5a364b57a5842c40660b83d08ef136d0d50d535d078a56690",
+      "url": "https://github.com/JuliaBinaryWrappers/ZeroMQ_jll.jl/releases/download/ZeroMQ-v4.3.6+0/ZeroMQ.v4.3.6.x86_64-w64-mingw32-cxx11.tar.gz"
+    },
+    "libsodium": {
+      "git-tree-sha1": "79f4b10488a13ea285eca6583d8eb63b77756a9e",
+      "sha256": "e10ad23de7df2e287718dff49494574413899fb842e212b911c0e6f56eeff709",
+      "url": "https://github.com/JuliaBinaryWrappers/libsodium_jll.jl/releases/download/libsodium-v1.0.21+0/libsodium.v1.0.21.x86_64-w64-mingw32.tar.gz"
+    }
+  },
   "rust": {
     "darwin-arm64": {
       "sha256": "be7d6661bbd4009d90a8eb2fc792cb87a5fd8495d07ecb0de54d678e1d529ba8",

@@ -1,6 +1,24 @@
 """Shared by language diagnostics and the Jupyter adapter."""
 
 
+def rust_library_path(env):
+    """Windows must find the same standard library that Evcxr links into each cell."""
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    rustc = shutil.which("rustc", path=env.get("PATH"))
+    if not rustc:
+        raise RuntimeError("Cannot find rustc on PATH")
+    result = subprocess.run([rustc, "--print", "target-libdir"], env=env, timeout=10,
+                            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+    directory = Path(result.stdout.strip())
+    if result.returncode or not directory.is_absolute() or not directory.is_dir():
+        raise RuntimeError("rustc did not report a usable target library directory")
+    return os.pathsep.join((str(directory), env.get("PATH", os.defpath)))
+
+
 def kernel_environment(home, language):
     import os
     from pathlib import Path
@@ -53,6 +71,8 @@ def kernel_spec(language):
     name = matches[0]
     spec = manager.get_kernel_spec(name)
     env.update({key: Template(value).safe_substitute(env) for key, value in spec.env.items()})
+    if language == "rust" and os.name == "nt":
+        env["PATH"] = rust_library_path(env)
     args = [part.replace("{resource_dir}", spec.resource_dir).replace("{prefix}", sys.prefix)
             for part in spec.argv]
     if not args or not any("{connection_file}" in arg for arg in args):

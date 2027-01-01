@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -110,6 +111,21 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn("too old", self.call("doctor", "--lang", "js", ok=False)["text"])
         pointer.write_text("javascript-abc123/../javascript-abc123")
         self.assertFalse(self.call("doctor", "--lang", "js", ok=False)["languages"]["javascript"]["available"])
+
+    def test_rust_library_directory_is_local_to_the_kernel(self):
+        locate = runpy.run_path(ROOT / "python/kernel_spec.py")["rust_library_path"]
+        libdir = self.cwd / "target libdir"
+        libdir.mkdir()
+        program(self.cwd / "rustc", f"""
+import sys
+assert sys.argv[1:] == ["--print", "target-libdir"]
+print({str(libdir)!r})
+""")
+        self.assertEqual(locate(self.env), os.pathsep.join([str(libdir), str(self.cwd)]))
+        self.assertEqual(self.env["PATH"], str(self.cwd))
+        libdir.rmdir()
+        with self.assertRaisesRegex(RuntimeError, "target library directory"):
+            locate(self.env)
 
     @unittest.skipIf(WINDOWS, "Windows can find the Python launcher independently of PATH")
     def test_python_bootstrap_is_explicit_and_idempotent(self):
