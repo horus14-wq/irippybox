@@ -8,10 +8,11 @@ runtime npm dependencies. It calls the local `irippybox --json` executable.
 
 Use Node.js 22.18 or newer and Python 3.11 or newer on Linux, macOS or Windows. Download the CLI,
 the npm tarball and the checksums from the
-[v0.9.0-rc6 release](https://github.com/horus14-wq/irippybox/releases).
-The npm version is `0.9.0-rc.6`. Until RC6 is published, [build from source](#develop-from-source).
-Once available, in a fresh directory on x86-64 Linux, run
-the following commands. For ARM64, set `archive=irippybox_linux_arm64.tar.gz`. On macOS, choose
+[v0.9.0-rc6 release](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6).
+The npm version is `0.9.0-rc.6`. You can also [build from source](#develop-from-source).
+
+Run the following commands in a fresh directory on x86-64 Linux.
+For ARM64, set `archive=irippybox_linux_arm64.tar.gz`. On macOS, choose
 `irippybox_darwin_arm64.tar.gz` for Apple silicon or `irippybox_darwin_amd64.tar.gz` for Intel, and
 replace `sha256sum` with `shasum -a 256`. On Windows, install the CLI as the
 [guide](https://github.com/horus14-wq/irippybox/blob/main/GUIDE.md#on-windows) shows, then
@@ -79,13 +80,13 @@ Reconnect using the same working directory, name and execution and storage
 settings. Use `session.job(id, runId)` to reattach to the saved run. A bare
 `session.job(id)` binds to the run on its first successful result or receipt.
 Use `await session.stop()` before closing to explicitly stop the session for
-everyone. A detached handle rejects `stop()`. A stopped session loses Python
-variables. Job results and notes can
+everyone. A detached handle rejects `stop()`. Stopping the session clears all
+kernels and ends running jobs. Job results and notes can
 survive a restart with [opt-in storage](https://github.com/horus14-wq/irippybox/blob/main/GUIDE.md#keep-job-results-across-restarts).
 
-**Run only trusted code.** Developer mode gives Python, recipes and shell jobs
+**Run only trusted code.** Developer mode gives cells, recipes and shell jobs
 your user permissions. A session name provides no access control. The client
-launches the CLI without a shell and sends Python source on stdin. The
+launches the CLI without a shell and sends cell source on stdin. The
 supervisor interprets `start(command)` as a shell command. Keep untrusted text
 and secrets out of command strings. The optional `env` setting replaces the
 entire child environment. By default the client snapshots `process.env` when
@@ -96,7 +97,7 @@ you create it.
 Pass the same `language` option to `execute`, `executeResult`, `inspect`,
 `interrupt` and `reset`. Python is the default. JS and TS share Node and reset
 together. Julia, Rust and experimental Mojo use separate Jupyter kernels.
-For Go, run `irippybox setup --lang go --apply` and use
+For Go, run `irippybox setup --lang go --apply` with Go 1.26+ and use
 `await session.execute("n := 42", { language: "go" })`.
 
 ```js
@@ -132,10 +133,10 @@ Pass `{ signal }` to cancel a request using an `AbortSignal`.
   Call `await job.cancel()` to request cancellation of its process group, then
   `await job.wait()` for the final status. Closing an auto-stopped session
   ends its active jobs.
-* A timeout or abort disconnects the CLI and can interrupt an active Python
+* A timeout or abort disconnects the CLI and can interrupt the running
   cell. A submitted operation may already have had effects. Check `jobs()`
-  or `inspect()` before retrying. `session.interrupt()` targets the session's
-  active cell, which could belong to someone else.
+  or `inspect()` before retrying. `session.interrupt({ language })` targets
+  the selected kernel's active cell, which could belong to someone else.
 * `job.result()` gets a snapshot. `job.tail(20)`, `job.grep("FAIL")` and
   `job.lines(2, 8)` return numbered excerpts. Line ranges are one-based and
   inclusive. Use `{ stderr: true }` as the last argument for the error stream.
@@ -204,8 +205,9 @@ the latest handoff, progress, retained jobs and warnings.
 | Task | Session methods |
 | --- | --- |
 | Check configuration and list state | `doctor()`, `sessions()`, `jobs()`, `inspect()`, `inspect(name)` |
-| Run Python | `execute(code)` returns text, `executeResult(code)` includes truncation and errors, `run(recipe, args)` runs a Python recipe |
-| Clear Python state while retaining jobs | `reset()` |
+| Run a cell | `execute(code, { language })` returns text. `executeResult(code, { language })` includes truncation and errors. Omit the options for Python. |
+| Run a Python recipe | `run(recipe, args)` |
+| Reset a kernel while retaining jobs | `reset({ language })` or `reset()` for Python |
 | Use job IDs directly | `bg(command)`, `result(id, { grep: "error" })`, `receipt(id)`, `cancel(id)` |
 | Preview or run a check | `describe(recipe)`, `verify(recipe, { wait, fresh })` |
 | Record decisions | `progress(message)`, `handoff(summary, { evidence, decisions, openQuestions, nextAction })`, `resume()` |

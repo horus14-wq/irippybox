@@ -5,7 +5,7 @@ their logs from synchronous scripts or asyncio applications. The SDK uses the
 Python 3.11+ standard library and calls the local executable on Linux, macOS or Windows.
 
 Download the matching executable and wheel from the
-[release page](https://github.com/horus14-wq/irippybox/releases). Install the wheel
+[RC6 release](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6). Install the wheel
 and put the executable on `PATH`, or set `IRIPPYBOX_BIN` to its absolute path.
 
 ```sh
@@ -43,15 +43,15 @@ you can retry. An already absent session counts as closed. If cleanup fails
 while another exception is active, the SDK adds a note to that exception.
 
 Clients share state when the OS user, working directory, name, storage, profile
-and limits match. A name provides no access control. Developer mode runs trusted
-Python and shell commands with your user permissions. Keep secrets out of commands
+and limits match. A name provides no access control. Developer mode runs cells
+and shell commands with your user permissions. Keep secrets out of commands
 and shared sessions.
 
 ## Select a language
 
-RC6 adds `language=` to `execute`, `execute_result`, `inspect`, `interrupt` and
-`reset`. The default is Python. JavaScript and TypeScript share variables.
-After `irippybox setup --lang go --apply`, use `session.execute("n := 40", language="go")`
+Pass `language=` to `execute`, `execute_result`, `inspect`, `interrupt` and
+`reset`. The default is Python. JavaScript and TypeScript share variables and reset together.
+After `irippybox setup --lang go --apply` with Go 1.26+, use `session.execute("n := 40", language="go")`
 and `session.execute("n+2", language="go")` to use a persistent iXGo worker.
 Julia, Rust and experimental Mojo run in separate kernels. Use `session.languages()`
 for all runtimes, or select one. Async clients await the same methods.
@@ -91,8 +91,8 @@ asyncio.run(run())
 ```
 
 Await every operation that talks to the CLI. `job(id)` creates a local handle
-and checks the ID on the first query. A session has one Python interpreter, so
-run its cells in sequence. Job queries can proceed while a cell runs.
+and checks the ID on the first query. Each kernel runs one cell at a time.
+Job queries can proceed while a cell runs.
 `await session.close()` lets submitted CLI requests finish before stopping
 an owned session. Finish or cancel any longer-running tasks before closing.
 
@@ -138,8 +138,9 @@ Each CLI call has its own timeout, 30 seconds by default. Set
 Cancelling an asyncio call or hitting a CLI timeout disconnects that request.
 The supervisor can interrupt its cell or replace an unresponsive interpreter.
 Check `inspect()`, `jobs()` and `resume()` before retrying work that may already
-have had side effects. `interrupt()` targets the session's active cell, which
-can belong to another client.
+have had side effects. `interrupt()` targets the active Python cell.
+Use `interrupt(language="go")` for Go. In a shared session, the active cell
+in that kernel can belong to another client.
 
 Replies are ordinary dictionaries with type hints. Check `ok` and `text`.
 `execute_result(code)` also exposes `truncated` on cell output. The checked
@@ -194,6 +195,6 @@ a compact receipt without log text. The owner can call `revoke(reference)`.
 To retain receipts, bounded output, progress and handoffs across stops, set
 `IRIPPYBOX_STATE_DIR` to an absolute private directory before starting the
 session and use the same setting on reconnect. The archive may contain
-sensitive output. Python variables and running processes do not survive a stop.
+sensitive output. Stopping a session clears all kernels and ends running jobs.
 See the [guide](https://github.com/horus14-wq/irippybox/blob/main/GUIDE.md)
 for storage limits, execution profiles and sharing.

@@ -5,14 +5,15 @@ inspect the result later. A coding agent that already uses the MCP server can wo
 with its tools. It doesn't need a client library.
 
 All four clients start the local `irippybox` CLI with structured arguments and read JSON.
-They need the [executable for Linux, macOS or Windows](https://github.com/horus14-wq/irippybox/releases)
+They need the [RC6 executable for Linux, macOS or Windows](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6)
 and Python 3.11 or newer. Put the executable on `PATH` or set `IRIPPYBOX_BIN` to its absolute
 path. Run `irippybox doctor` to check the interpreter. Set `IRIPPYBOX_PYTHON` to choose another.
 
 ## Choose a client
 
-The examples target RC6. Until the release and its matching tags are available, use a
-[source checkout](#check-a-source-checkout) for the CLI and clients.
+Choose the SDK for the program you are writing. Every client can run cells in all seven
+languages. For example, a Python script can run Go cells in a session shared with an agent.
+Run `irippybox sdk` for downloads and guides that match your executable.
 
 | Client | Good for | Install from the matching release |
 |---|---|---|
@@ -28,7 +29,8 @@ runtime library dependencies. Rust uses Serde, serde_json and getrandom.
 ## Select a language
 
 Python is the default. All four clients can execute, inspect, interrupt and reset a
-specific kernel. JavaScript and TypeScript share one Node process. Go uses
+specific kernel. JavaScript and TypeScript share one Node process and reset together.
+The Go SDK needs Go 1.22+. Setting up the Go kernel requires Go 1.26+. Go uses
 [iXGo with optional compiled packages](../GUIDE.md#go-cells-and-compiled-packages). Julia, Rust and
 experimental Mojo each have a separate Jupyter kernel. Run `irippybox doctor --languages`
 and preview any missing dependencies with `irippybox setup --lang NAME`. See the

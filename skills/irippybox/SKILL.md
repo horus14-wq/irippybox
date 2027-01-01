@@ -1,21 +1,25 @@
 ---
 name: irippybox
-description: Use irippybox to keep Python variables between commands, run long builds or tests in the background, search large logs for exact failures, verify checks or resume a local investigation.
+description: Use irippybox for persistent Python, JavaScript, TypeScript, Julia, Rust, Go or experimental Mojo sessions. Share live data, run background jobs, search logs, verify checks and hand off work.
 ---
 
 # irippybox
 
 ## Choose how to work
 
-- **MCP** — send Python to irippybox’s `execute(code=...)`. The Python blocks below are cells. Use the host’s `inspect(name="summary")` for a bounded preview. In Prime Agent’s host REPL use `mcp.call_tool("irippybox", "execute", {"code": "print(6 * 7)"})`.
+- **MCP** — send a cell with `execute(code=...)`. Python is the default. Use `language="go"`, for example, to select another kernel. In Prime Agent’s host REPL use `mcp.call_tool("irippybox", "execute", {"code": "print(6 * 7)"})`.
 - **Terminal** — use `irippybox --session mywork exec 'print(6 * 7)'` or pipe a multiline cell to `exec -`. Keep the same working directory and session name on every call. Pick a distinct name per agent. To reach your MCP session from a shell, pass the name that `sessions()` shows as your own.
 - **Script** — run `irippybox sdk` for matching Python, TypeScript, Rust and Go clients. In an external Python script, `from irippybox import Session, AsyncSession` gives you the SDK. Inside a cell the helpers are already available.
 
-Python is the default. Use `irippybox doctor --languages` to find installed runtimes. Preview missing dependencies with `irippybox setup --lang rust`. Adding `--apply` downloads and installs them for this user.
+## Choose a language
 
-Where installed, use `execute(language="rust", code="let x = 42;")` or `irippybox exec --lang rust 'x'`. Other choices are `go`, `julia`, experimental `mojo`, `js` and `ts`. JS and TS share variables. TS checks each cell with the TypeScript compiler before running it. Pass the same language to inspect, interrupt or reset. The helpers below are Python only.
+Check one runtime with `irippybox doctor --lang rust` or all seven with `irippybox doctor --languages`. A missing optional runtime makes the full check exit with status 1. Preview setup with `irippybox setup --lang rust`. Add `--apply` to install missing components when authorized. Optional languages require developer mode.
 
-Go uses iXGo. Import pure Go packages from a module directly. For trusted Cgo packages, preview `irippybox setup --lang go --package ./native`. Repeat `--package` for the full set. A new build takes effect at the next Go start or reset. Reset discards Go variables.
+Use `python`, `js`, `ts`, `julia`, `rust`, `go` or experimental `mojo`. For example, call `execute(language="rust", code="let x = 42;")` and then `execute(language="rust", code="x")` in the same session. In a terminal, select the language with `irippybox --session mywork exec --lang rust '6 * 7'`. Pass the same language to `inspect`, `interrupt` or `reset`.
+
+Each kernel keeps its own variables. JavaScript and TypeScript share a Node.js kernel and reset together. The TypeScript compiler checks each TS cell before it runs. Use files to exchange data between kernels. The Python examples and helpers below run in Python cells.
+
+Go uses iXGo. Setup requires Go 1.26+. Import pure Go packages from a module directly. For trusted Cgo packages, preview `irippybox setup --lang go --package ./native`. Repeat `--package` for the full set. A new build takes effect at the next Go start or reset. Reset discards Go variables.
 
 For cancellable Node.js calls, pass `{signal: irippyboxSignal}`. In long Rust and Mojo loops, exit when the file named by `IRIPPYBOX_INTERRUPT` appears. An Evcxr interrupt can drop Rust values. Check `:vars` before continuing. An optional kernel that stays blocked is stopped and loses its variables. No cells are replayed.
 
@@ -23,16 +27,16 @@ Developer mode runs trusted code with your user permissions. Keep secrets out. T
 
 ## Your own session or a shared one
 
-A session holds variables and jobs. Over MCP you start in your own, unless your setup names a shared one. These are host tool calls, not Python:
+A session holds variables and jobs. Over MCP you start in your own unless your setup names a shared one. Use these host tools to switch sessions or work in several.
 
 | Goal | Tool call |
 |---|---|
 | See the sessions here, who uses each and which one you are in | `sessions()` |
-| Move to a shared session, which starts if it is new | `sessions(use="parser-bug")` |
+| Move to a shared session, which starts if it is new | `sessions(use="team")` |
 | Return to your own | `sessions(use="own")` |
-| Use another session for one call | `execute(code=..., session="parser-bug")` |
+| Use another session for one call | `execute(code=..., session="team")` |
 
-- Work alone in your own session. Share one when agents need the same live data or jobs. Name it after the work and tell the others that name. You can use several, one for each piece of work.
+- To analyze the same dataset or follow a build together, use the same working directory and agree on a session name such as `team`. From a terminal, `irippybox --session team jobs` lists its jobs.
 - Everyone in a session can read and change its variables, and each kernel runs one cell at a time. Prefix names that are only yours. A reply outside your own session ends with `[session NAME]`.
 - `reset` and `interrupt` refuse to disturb another agent. Ask that agent before you repeat with `force=true`.
 - Subagents use your connection, so they share your current session. Give each one a `session` name to pass on every call.
@@ -45,7 +49,7 @@ summary = {"rows": len(data), "total": sum(data)}
 print(summary)
 ```
 
-Use `summary["total"]` in the next cell. Inspect unfamiliar data with `preview(value)`, `read(path, limit=8000)` or `find(pattern, path=".", limit=100)`.
+Use `summary["total"]` in the next cell. For a bounded preview, call the MCP tool `inspect(name="summary")`. Inside Python use `preview(value)`, `read(path, limit=8000)` or `find(pattern, path=".", limit=100)`.
 
 For a JSON report, build a dictionary from the actual values in the cell. Use `import json` and `from pathlib import Path`, then `path = Path("report.json")`, `path.write_text(json.dumps(report))` and `assert json.loads(path.read_text()) == report`. This avoids shell quoting errors and checks what the next reader will see.
 
@@ -90,7 +94,7 @@ print(hits.selection_truncated, hits.capture_truncated)
 
 Inspect a trusted recipe with `recipes.describe("smoke")`, then `check = verify("smoke")`. After `await check.finished(timeout=10)`, inspect `check.receipt()["checks"]["verdict"]`. Missing or skipped checks can mean incomplete coverage even at exit zero.
 
-Use `handoff.write("Investigated tests", evidence=[f"job:{job.id}"], next_action="Review failures")` for a local note. Use `resume()` on reconnect. Set a private `IRIPPYBOX_STATE_DIR` before starting for durable records. Python variables and running processes do not survive a session stop.
+Use `handoff.write("Investigated tests", evidence=[f"job:{job.id}"], next_action="Review failures")` for a local note. Use `resume()` on reconnect. Set a private `IRIPPYBOX_STATE_DIR` before starting for durable records. Stopping the session clears all kernels and ends running jobs.
 
 If advertised, use MCP `run_task` or `verify` for durable tasks. Save the task ID for `tasks/get` and `tasks/cancel`. After saving a finished result, `release_task(taskId=...)` frees the ten-minute hold early. Respect `retry_after_ms` on refusals.
 

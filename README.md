@@ -17,8 +17,9 @@ Your agent can search a build log and bring just the relevant lines into the con
 Connect your existing agent over [MCP](GUIDE.md#connect-a-coding-agent), use the terminal or
 write a script with one of [four client SDKs](GUIDE.md#client-sdks).
 
-**[Download RC5](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc5)** for Python.
-**[Build RC6 from source](GUIDE.md#from-source)** to add JavaScript, TypeScript, Julia, Rust, Go and experimental Mojo.
+**[Download RC6](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6)** for Linux, macOS or Windows.
+Start with Python. [Add JavaScript, TypeScript, Julia, Rust, Go or experimental Mojo](GUIDE.md#check-and-install-runtimes)
+as you need them.
 
 For example, an agent can start a test suite, work on something else and come back to the
 same `tests` object. Here it finds a failing test and pulls one line from the traceback.
@@ -37,11 +38,10 @@ AssertionError: None != []
 
 ## Quickstart
 
-Both versions need **Python 3.11+** on Linux, macOS or Windows (x86-64 or ARM64).
-Code runs with your user permissions by default.
-
-- **RC5 download.** [Verify and unpack the archive](GUIDE.md#quickstart), then add its `bin` directory to your `PATH`. See [PowerShell instructions](GUIDE.md#on-windows) for Windows.
-- **RC6 source.** With Rust 1.89+ installed, run `cargo build --locked` in a clone of this repository. Put [`target/debug` first on your `PATH`](GUIDE.md#from-source).
+You'll need **Python 3.11+**. Code runs with your user permissions by default.
+[Verify and unpack the archive](GUIDE.md#quickstart) for your machine (x86-64 or ARM64),
+then add its `bin` directory to your `PATH`. See the [PowerShell instructions](GUIDE.md#on-windows)
+for Windows or [build from source](GUIDE.md#from-source) with Rust 1.89+.
 
 Try this in a fresh directory. The second `exec` reads the list from the first and returns `[602]`.
 `stop` ends the session and clears its variables.
@@ -59,7 +59,7 @@ reload the client. See [other clients and uninstall instructions](GUIDE.md#conne
 
 ## Languages
 
-In **RC6**, use `irippybox exec --lang NAME` to choose a language for each call. Python is
+Use `irippybox exec --lang NAME` to choose a language for each call. Python is
 the default. Each runtime starts on first use and keeps its variables while the session runs.
 JavaScript and TypeScript share one Node.js runtime. Other languages have separate variables
 and can exchange data through files.
@@ -96,9 +96,13 @@ irippybox stop
 
 ## Working with other agents
 
-By default, each MCP agent starts in its own session. To investigate a bug together, ask both agents to
-join the irippybox session `parser-bug` in the same directory. Everyone in a
-[shared session](GUIDE.md#individual-and-shared-sessions) can read its data and run code there.
+Each MCP agent starts in its own session by default. Use a [shared session](GUIDE.md#individual-and-shared-sessions)
+whenever collaborators need the same live variables or jobs. One agent can load a dataset
+for another to analyze, or several agents can follow a single build.
+
+Pick a session name and use the same working directory. For example, ask each agent to
+“join the irippybox session `team`”. From a terminal, `irippybox --session team jobs`
+lists that session's jobs. Everyone who joins can read the data and run code.
 
 You can also grant another session temporary access to a receipt summary without sharing the logs.
 Record the next step with `irippybox handoff` and read it with `irippybox resume`.
@@ -119,4 +123,16 @@ Optional languages require developer mode. Receipts are local records and can be
 Interfaces may change before 1.0. So far, macOS and Windows testing has used GitHub runners only.
 Please [report issues](https://github.com/horus14-wq/irippybox/issues) from your own machine.
 
-[Apache License 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Project ideas](COOLIDEAS.md)
+## Credits
+
+Thanks to the [ipybox](https://github.com/gradion-ai/ipybox) team for showing how to combine
+Python, shell commands and MCP tools. [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
+informed our approach to persistent interpreters and cancellation.
+
+The optional runtimes use [Node.js](https://github.com/nodejs/node), [TypeScript](https://github.com/microsoft/TypeScript),
+[IJulia](https://github.com/JuliaLang/IJulia.jl), [Evcxr](https://github.com/evcxr/evcxr),
+[iXGo](https://github.com/goplus/ixgo) and [mojokernel](https://github.com/AnswerDotAI/mojokernel).
+See [third-party notices](THIRD_PARTY_NOTICES.md) for dependencies and
+[project ideas](COOLIDEAS.md#where-the-inspiration-came-from) for more sources of inspiration.
+
+[Apache License 2.0](LICENSE)

@@ -9,9 +9,11 @@
 
 **Run only trusted code and connect only trusted clients.** Developer mode runs cells, shell commands, recipes and configured MCP servers with your user permissions. The optional [restricted profile](#execution-profiles) limits file, network and environment access on supported Linux hosts.
 
-**Download a release.** For the six language kernels and automatic setup, build [RC6 from source](#from-source) until it appears on the [releases page](https://github.com/horus14-wq/irippybox/releases). The example uses the published RC5 bundle. In a fresh directory, download the bundle for x86-64 Linux and
-check its checksum. The exports affect only this shell. For another Linux computer or a Mac, change the
-second line. Windows has [its own commands](#on-windows).
+**[Download RC6](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6)** for your machine.
+Python is the default. You can [set up additional languages](#optional-languages) from the same executable.
+The commands below download and verify the x86-64 Linux archive in a fresh directory.
+For another Linux computer or a Mac, change the second line. The exports affect only this shell.
+Windows has [its own commands](#on-windows).
 
 | Computer | Archive |
 |---|---|
@@ -26,7 +28,7 @@ On a Mac, also replace `sha256sum` with `shasum -a 256`. Each archive is added t
 have passed on that system, so one can appear later than the others.
 
 ```sh
-release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc5
+release=https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc6
 archive=irippybox_linux_amd64.tar.gz
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/$archive.sha256" &&
@@ -55,7 +57,7 @@ Install [Git for Windows](https://gitforwindows.org) too if your agents should r
 Without it they use PowerShell. Then enter this in PowerShell, in the folder where irippybox should stay:
 
 ```powershell
-$release = "https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc5"
+$release = "https://github.com/horus14-wq/irippybox/releases/download/v0.9.0-rc6"
 $archive = "irippybox_windows_amd64.zip"
 curl.exe -fLO "$release/$archive"
 curl.exe -fLO "$release/$archive.sha256"
@@ -107,7 +109,7 @@ The final expression remains available as `_` even when its display is clipped. 
 
 ## Optional languages
 
-Starting with RC6, select a language on each call. Python remains the default.
+Select a language on each call. Python is the default.
 Each session starts kernels on first use. They share a working directory and session jobs.
 Use files to exchange data between kernels. Python helpers such as `bg` stay in Python.
 
@@ -919,23 +921,26 @@ With `IRIPPYBOX_STATE_DIR` set, a pending report and its grant survive a restart
 
 ### Individual and shared sessions
 
-Every agent connected over MCP starts in its own session. Agents can also share sessions, use several and move between them as the work changes. Ask an agent in plain words, for instance "join the irippybox session parser-bug", or let agents arrange it among themselves.
+Each MCP agent starts in its own session unless configured to join a named one.
+Share a session to work on a dataset, follow a build or hand over work in progress.
+Choose a session name, such as `team`, and use the same working directory and settings.
+Agents can switch sessions as the work changes or select one for a single call.
 
 | Goal | Agent over MCP | Terminal |
 |---|---|---|
 | See the sessions, who uses each and what runs there | `sessions()` | `irippybox sessions` |
-| Move to a shared session, which starts if it is new | `sessions(use="parser-bug")` | `export IRIPPYBOX_SESSION=parser-bug` |
+| Move to a shared session, which starts if it is new | `sessions(use="team")` | `export IRIPPYBOX_SESSION=team` |
 | See the sessions of all folders | | `irippybox sessions --all` |
 | Return to your own | `sessions(use="own")` | `unset IRIPPYBOX_SESSION` |
-| Use another session once | Add `session="parser-bug"` to any other tool | `irippybox --session parser-bug jobs` |
-| Start an agent in a shared session | | `IRIPPYBOX_SESSION=parser-bug claude` |
+| Use another session once | Add `session="team"` to any other tool | `irippybox --session team jobs` |
+| Start an agent in a shared session | | `IRIPPYBOX_SESSION=team claude` |
 
 A group of agents can therefore look like this:
 
 ```text
 claude-50d3a1f7 (your own, current): used by you (just now)
 claude-e80b6c24: used by claude-e80b6c24 (4 min ago); 1 running job
-parser-bug: used by you (2 min ago), codex-9f31b0aa (just now); running a cell for codex-9f31b0aa
+team: used by you (2 min ago), codex-9f31b0aa (just now); running a cell for codex-9f31b0aa
 ```
 
 **Names.** An own session is named after the agent program and its conversation. With Claude Code, Gemini CLI and Grok an agent that restarts in the same conversation finds its session again, and `irippybox` in its shell uses the same one. Other programs give no conversation ID, so there the name lasts as long as the program runs. A new conversation gets a new session. In a shell, `--session own` means the agent's own session.
@@ -944,7 +949,18 @@ parser-bug: used by you (2 min ago), codex-9f31b0aa (just now); running a cell f
 
 **After an update.** A running MCP server and a running session keep the build that they started with. Reconnect irippybox in each client to get the new one. `irippybox --version` ends with a build ID, such as `(build 8e34f61a)`, which is the start of the program file's SHA-256 checksum. `irippybox sessions` points out each session that runs another build. Save what you need from such a session and run `irippybox --session NAME stop`. Its next cell or job starts it with the new build.
 
-**What a session keeps.** The first command or tool call starts the session, which keeps the environment and the Python interpreter of that moment. A `PATH`, token or virtual environment that you set later does not reach it. Change `os.environ` in a cell, or stop the session so that the next call starts it anew. If `IRIPPYBOX_PYTHON` names another interpreter than the session runs, cells are refused with `python_differs`. A session ends after an hour without use, running jobs and connected clients. The next reply then says that your variables are gone.
+If you installed the [agent skills](#connect-a-coding-agent), preview their updates with
+`irippybox skill --client codex` and `irippybox skill --collaboration --client codex`.
+Substitute your client and repeat with `--apply` for each skill you use. The installer
+preserves local edits. Run `irippybox sdk` to find the matching [client libraries](#client-sdks).
+
+**What a session keeps.** A session keeps its starting environment, its jobs and the variables in each live kernel.
+JavaScript and TypeScript share variables. Other languages keep separate variables.
+Changes to your shell's `PATH`, tokens or virtual environment do not reach an existing session.
+For Python, change `os.environ` in a cell, or stop the session so the next call starts it anew.
+If `IRIPPYBOX_PYTHON` names another interpreter than the session runs, Python cells are refused with
+`python_differs`. A session ends after an hour without use, running jobs or connected clients.
+The next reply then says that your variables are gone.
 
 **Commands inside a session.** `irippybox` in a cell or job uses the session around it, unless you pass `--session`. The variable `IRIPPYBOX_INSIDE` tells it which one that is. In a shared session `--session own` is refused there, because any agent could have started the command.
 
@@ -1074,8 +1090,9 @@ After `cargo build --release --locked`, run `python3 scripts/benchmark.py --runs
 
 ## Release status
 
-**0.9.0-rc6** is the next release candidate for Linux, macOS and Windows. Expect changes to the CLI, MCP extensions and
-archive format before 1.0. Keep important source and results outside the session.
+**[0.9.0-rc6](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6)** is a release candidate
+for Linux, macOS and Windows. Testing on macOS and Windows has used GitHub runners only.
+The CLI, MCP extensions and archive format may change before 1.0. Keep important source and results outside the session.
 
 ## License and packaging
 

@@ -69,14 +69,23 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
             * \
-            --notes 'RC6 adds persistent JavaScript, TypeScript, Julia, Rust, Go and experimental Mojo alongside Python. JavaScript and TypeScript share a Node.js process. TypeScript checks each cell before running it.
+            --notes 'RC6 adds persistent JavaScript, TypeScript, Julia, Rust, Go and experimental Mojo alongside Python. Choose a language per call in the CLI, over MCP or from any of the [four SDKs](https://github.com/horus14-wq/irippybox/tree/v0.9.0-rc6/sdk).
 
-          Go uses one iXGo worker per session. With Go 1.26+ installed, run `irippybox setup --lang go --apply`. Add `--package PATH` to compile trusted Cgo or other packages into the worker for this directory.
+          ## Get started
 
-          Run `irippybox doctor --languages` to see which runtimes are available. Preview an install with `irippybox setup --lang julia` and add `--apply` to install missing components. The [language guide](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc6/GUIDE.md#optional-languages) covers platforms, prerequisites and manual setup.
+          Download the archive for your machine and verify its `.sha256` file before extracting. See the [quickstart](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc6/GUIDE.md#quickstart) for Linux, macOS and Windows. Python 3.11+ is required. Each platform archive appears here when its tests pass.
 
-          Select a language in the CLI, MCP or any of the four SDKs. An interrupt targets one kernel. Rust and Mojo support cooperative cancellation. A forced stop can clear live values. No cell is replayed automatically.
+          Run `irippybox doctor --languages` to check installed runtimes. Preview setup with `irippybox setup --lang julia` and add `--apply` to install missing components. Install only what you need. Use trusted code and dependencies. Optional kernels run with your user permissions.
 
-          Use only trusted code and dependencies. The optional kernels run with your user permissions. Python 3.11+ is required. Save work, stop old sessions and reconnect MCP clients to use the new binary. Running sessions keep their original build.
+          ## Working across languages
 
-          Archives for Linux, macOS and Windows appear as each platform passes its tests. Verify the matching `.sha256` file before extracting. The archives include the Python SDK and both agent skills. Run `irippybox sdk` for matching Python, TypeScript, Rust and Go clients.'
+          - JavaScript and TypeScript share a Node.js process. The TypeScript compiler checks each cell before execution.
+          - Go uses iXGo. With Go 1.26+ installed, run `irippybox setup --lang go --apply`. Add `--package PATH` to compile trusted packages, including Cgo dependencies, for this directory.
+          - Julia, Rust and experimental Mojo use local Jupyter kernels. See the [language guide](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc6/GUIDE.md#optional-languages) for supported platforms and prerequisites.
+          - An interrupt targets one kernel. Rust and Mojo support cooperative cancellation. A forced stop can discard live values. No cell is replayed automatically.
+
+          ## Upgrading
+
+          Save your work, stop old sessions and reconnect MCP clients after replacing the executable. Running sessions keep the build they started with. Run `irippybox sdk` for matching Python, TypeScript, Rust and Go clients. Archives include the Python SDK and both updated [agent skills](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc6/GUIDE.md#connect-a-coding-agent).
+
+          Testing on macOS and Windows has used GitHub runners only. Please [report problems](https://github.com/horus14-wq/irippybox/issues) from your machine.'

@@ -2,7 +2,7 @@
 
 Run cells in persistent interpreters and follow shell jobs from Go. The client uses
 the standard library and the local CLI's JSON interface. It needs Go 1.22+, Python 3.11+ on Linux, macOS or Windows,
-and a matching [irippybox executable](https://github.com/horus14-wq/irippybox/releases).
+and a matching [RC6 executable](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6).
 Set `IRIPPYBOX_BIN` to its path or put it on `PATH`. To select a Python environment, set
 `IRIPPYBOX_PYTHON` to the interpreter's absolute path.
 
@@ -82,17 +82,17 @@ func main() {
 ```
 
 The example prints `16` and `checked`. Only run trusted code. Developer mode uses your account's
-permissions. The SDK sends Python source on stdin and launches the CLI directly. The supervisor
+permissions. The SDK sends cell source on stdin and launches the CLI directly. The supervisor
 executes `Start` and `BG` command strings in a shell. Keep untrusted values and secrets out of
 those strings and other command arguments.
 
 ## Select a language
 
 Select a kernel without changing the default Python interpreter. JavaScript and
-TypeScript share Node. Julia, Rust and experimental Mojo run in separate kernels.
-Use `s.Kernel(irippybox.Go)` for Go after `irippybox setup --lang go --apply`.
-The Go worker uses iXGo and can include compiled packages. The SDK itself
-does not require the worker to run other languages.
+TypeScript share Node and reset together. Julia, Rust and experimental Mojo run in separate kernels.
+To execute Go cells, build the iXGo worker with Go 1.26+ and `irippybox setup --lang go --apply`.
+Then use `s.Kernel(irippybox.Go)`. The worker can include compiled packages.
+To call other languages from a Go program, only the SDK's Go 1.22+ requirement applies.
 Inside the example's `run` function, use the same session and context.
 
 ```go
@@ -128,9 +128,10 @@ a report for all seven languages, including unavailable entries on a command err
   the total wait. After an immediate status check, `job.Wait(ctx)` lets the supervisor wait for
   completion in intervals up to five seconds. Older CLIs use local checks starting 100 ms apart
   and backing off to one second.
-- A cancelled request disconnects its CLI process and can interrupt its Python cell.
+- A cancelled request disconnects its CLI process and can interrupt its running cell.
   Cancelling `job.Wait(ctx)` leaves the job running. Call `job.Cancel(ctx)` with a live context
-  to stop the process group. `s.Interrupt(ctx)` targets the whole session's active cell.
+  to stop the process group. `s.Interrupt(ctx)` targets the active Python cell.
+  Use `s.Kernel(irippybox.Go).Interrupt(ctx)` for Go.
 - Calls never retry submissions. On a timeout or lost reply, inspect `s.Jobs(ctx)` or
   `s.Resume(ctx)` before submitting more work.
 

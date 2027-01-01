@@ -87,7 +87,8 @@ func (s *Session) Sessions(ctx context.Context) ([]string, error) {
 	return r.Sessions, err
 }
 
-// Interrupt targets the session's active cell, which can belong to another client.
+// Interrupt targets the active Python cell, which can belong to another client.
+// Use s.Kernel(language).Interrupt(ctx) to target a different kernel.
 func (s *Session) Interrupt(ctx context.Context) (Reply, error) {
 	return s.Kernel(Python).Interrupt(ctx)
 }

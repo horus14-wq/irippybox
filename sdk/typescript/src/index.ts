@@ -332,11 +332,12 @@ export class Session {
     return this.#call("route", ["--", routeLabel(label)], { ...options, stdin: grant });
   }
 
-  /** Interrupt the session's active cell, which can belong to another client. */
+  /** Interrupt the selected kernel's active cell, which can belong to another client. Defaults to Python. */
   async interrupt(options: KernelOptions = {}): Promise<Reply> {
     return this.#call("interrupt", languageArgs(options.language), options);
   }
 
+  /** Clear the selected kernel's variables. JavaScript and TypeScript reset together. */
   async reset(options: KernelOptions = {}): Promise<Reply> {
     return this.#call("reset", languageArgs(options.language), options);
   }

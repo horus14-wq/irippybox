@@ -276,7 +276,8 @@ impl Session {
         self.call("audit", &[], None)
     }
 
-    /// Interrupt the active cell, possibly another client's.
+    /// Interrupt the active Python cell, possibly another client's.
+    /// Use `session.kernel(language).interrupt()` for other languages.
     pub fn interrupt(&self) -> Result<Reply> {
         self.kernel(Language::Python).interrupt()
     }

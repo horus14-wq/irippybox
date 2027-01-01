@@ -5,7 +5,7 @@ a synchronous Rust program on Linux, macOS or Windows. The client invokes the ir
 directly. It uses `serde` and `serde_json` to decode its replies and `getrandom` for session names.
 
 Use Rust 1.88 or newer. Install the matching
-[executable](https://github.com/horus14-wq/irippybox/releases) and Python
+[RC6 executable](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc6) and Python
 3.11+, then put `irippybox` on `PATH` or set `IRIPPYBOX_BIN` to its absolute path.
 To use the released source from an existing Cargo project, run
 `cargo add irippybox-sdk --git https://github.com/horus14-wq/irippybox --tag v0.9.0-rc6`.
@@ -41,7 +41,7 @@ fn main() -> Result<()> {
 
 `Session::new()` generates a private name and attempts to stop the session
 on drop. `stop()` consumes the handle and reports shutdown errors. Stopping a
-session ends its active jobs and Python interpreter for every client.
+session ends its active jobs and clears every kernel for all clients.
 `Session::named("work")?` shares a name and leaves that session running on drop.
 Use `Session::builder()` to set `name`, `cwd`, `binary`, `timeout`, `stop_on_drop`
 or `keep_running` before calling `build()?`.
@@ -53,8 +53,8 @@ working directory, name, storage, profile and limits match.
 ## Select a language
 
 Use a borrowed kernel handle to select a language without affecting other calls.
-The default is Python. JavaScript and TypeScript share Node. Julia, Rust and
-experimental Mojo run in separate kernels. For Go, run
+The default is Python. JavaScript and TypeScript share Node and reset together. Julia, Rust and
+experimental Mojo run in separate kernels. With Go 1.26+ installed, run
 `irippybox setup --lang go --apply` and select `session.kernel(Language::Go)`.
 
 ```rust
@@ -115,9 +115,10 @@ leaves the job available to inspect or cancel. Use `job.cancel()?` to stop
 the process group and `job.wait(duration)?` to observe its final status.
 Keep the session running if you intend to reconnect after a wait timeout.
 
-A timeout disconnects the affected CLI call and can interrupt its Python
-cell. Code may already have had side effects. Check `inspect(None)?`,
-`jobs()?` and `resume()?` before retrying.
+A timeout disconnects the affected CLI call and can interrupt its running
+cell. Code may already have had side effects. Inspect the selected kernel,
+`jobs()?` and `resume()?` before retrying. `session.interrupt()?` targets Python.
+Use `session.kernel(Language::Go).interrupt()?` for Go.
 
 * `job.result()?` gives the current status. A query can succeed for a failed
   command. Inspect `status` and `returncode` separately.
@@ -154,7 +155,7 @@ session temporary access to a compact receipt through
 Use `progress`, `handoff` and `resume` to record evidence and revisit warnings.
 For recovery across session stops, set `IRIPPYBOX_STATE_DIR` to the same private
 absolute directory for every caller. Retained job output can contain secrets.
-Python variables and running processes do not survive a stop.
+Stopping a session clears all kernels and ends running jobs.
 
 ## Test the client
 
