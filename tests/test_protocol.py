@@ -58,6 +58,23 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(replies), len(requests), (replies, result.stderr))
         return {reply["id"]: reply for reply in replies}
 
+    def test_language_selection_is_explicit_and_validated(self):
+        replies = self.exchange(
+            request(1, "tools/list", modern_params()),
+            request(2, "tools/call", modern_params(name="execute",
+                    arguments={"language": "unknown", "code": "open('ran', 'w')"})),
+            request(3, "tools/call", modern_params(name="execute",
+                    arguments={"language": "python", "code": "6 * 7"})),
+        )
+        tools = {tool["name"]: tool for tool in replies[1]["result"]["tools"]}
+        for name in ("execute", "inspect", "interrupt", "reset"):
+            language = tools[name]["inputSchema"]["properties"]["language"]
+            self.assertEqual(language["default"], "python")
+            self.assertTrue({"julia", "mojo", "rust", "javascript", "typescript"} <= set(language["enum"]))
+        self.assertTrue(replies[2]["result"]["isError"])
+        self.assertFalse((self.cwd / "ran").exists())
+        self.assertEqual(replies[3]["result"]["content"][0]["text"].strip(), "42")
+
     def test_legacy_handshake_and_tool_catalog_for_all_versions(self):
         for version in LEGACY:
             with self.subTest(version=version):

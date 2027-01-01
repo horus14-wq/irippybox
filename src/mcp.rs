@@ -65,7 +65,7 @@ struct Lane {
     active: Option<(Value, Arc<Mutex<Cancellation>>)>,
 }
 
-/// A lane exists while its session has work. A slow cell in one session does
+/// A lane exists while a kernel has work. A slow cell in one kernel does
 /// not hold up the others.
 #[derive(Default)]
 struct Lanes(HashMap<String, Lane>);
@@ -87,11 +87,11 @@ impl Lanes {
         }
         let new = !self.0.contains_key(session);
         if new && self.0.len() >= 8 {
-            return Err("cells already run in 8 sessions");
+            return Err("cells already run in 8 kernels");
         }
         let lane = self.0.entry(session.to_owned()).or_default();
         if lane.pending.len() >= 8 {
-            return Err("Python queue full");
+            return Err("kernel queue full");
         }
         lane.pending.push_back((id.clone(), call, protocol));
         Ok(new)
@@ -146,7 +146,7 @@ fn run_lane(session: &str, lanes: &Mutex<Lanes>, dispatch: &Dispatch, output: &M
     }
 }
 
-const INSTRUCTIONS: &str = "Run only trusted code. Python and shell commands use your permissions. \
+const INSTRUCTIONS: &str = "Run only trusted code. Cells and shell commands use your permissions. \
 Variables and jobs live in a session. You start in your own, unless your setup names a shared one. \
 Call sessions to see who uses which session here and to move between your own and shared ones. \
 Any tool takes session=\"NAME\" to use another session for one call.";
@@ -410,6 +410,8 @@ pub fn serve(
                 if call["op"] == "verify" && protocol == Protocol::Modern && tasks::available() && tasks::enabled(&params) {
                     write_value(&output, &tasks::start(id, call, &*dispatch))?;
                 } else if matches!(call["op"].as_str(), Some("execute" | "inspect" | "reset")) {
+                    let backend = crate::kernel::backend(call["language"].as_str().unwrap_or("python"));
+                    let session = format!("{session}\0{backend}");
                     let queued = lanes.lock().unwrap().enqueue(&session, &id, call, protocol);
                     match queued {
                         Err(message) => {
@@ -535,17 +537,17 @@ fn parse_call(params: &Value) -> std::result::Result<Value, String> {
             call.insert("action".into(), json!("receipt"));
         }
         "execute" => {
-            only_keys(&args, &["code"])?;
+            only_keys(&args, &["code", "language"])?;
             required_string(&args, "code")?;
         }
         "inspect" => {
-            only_keys(&args, &["name"])?;
+            only_keys(&args, &["name", "language"])?;
             optional_string(&args, "name")?;
         }
         "jobs" => only_keys(&args, &[])?,
         "sessions" => only_keys(&args, &["use"])?,
         "interrupt" | "reset" => {
-            only_keys(&args, &["force"])?;
+            only_keys(&args, &["force", "language"])?;
             // Others can share the session, so ask before disturbing them.
             let force = match args.remove("force") {
                 None => false,
@@ -624,6 +626,15 @@ fn parse_call(params: &Value) -> std::result::Result<Value, String> {
             }
         }
         _ => return Err(format!("unknown tool: {name}")),
+    }
+    if let Some(language) = args.get("language")
+        && !language
+            .as_str()
+            .is_some_and(|name| crate::kernel::LANGUAGES.contains(&name))
+    {
+        return Err(
+            "language must be python, julia, rust, mojo, javascript (js) or typescript (ts)".into(),
+        );
     }
     for (key, value) in args {
         call.insert(key, value);
@@ -840,7 +851,7 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
     let mut tools = vec![
         (
             "execute",
-            "Execute trusted Python with user permissions. Variables persist. Use sh(command), bg(command), jobs[id], workspace(), preview(value) and top-level await. Start servers and long commands with bg, because sh waits until the command and its background children end. Return small excerpts.",
+            "Execute trusted code with user permissions. Python is the default. Variables persist per kernel. JavaScript and TypeScript share Node.js. Julia, Rust and experimental Mojo need local Jupyter kernels. In Python use sh(command), bg(command), jobs[id], workspace(), preview(value) and top-level await. Start servers and long commands with bg, because sh waits until the command and its background children end. Return small excerpts.",
             json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         ),
         (
@@ -865,7 +876,7 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
         ),
         (
             "inspect",
-            "Inspect session state or one name.",
+            "Inspect Python or Node.js state or one name. Julia and Rust support variable lists.",
             json!({"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}),
         ),
         (
@@ -886,12 +897,12 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
         ("cancel", "Cancel a background job.", job_schema(json!({}))),
         (
             "interrupt",
-            "Interrupt your running cell. In a shared session, force=true also stops another agent's cell.",
+            "Interrupt your running cell. Rust may lose values. Unresponsive optional kernels are stopped and lose state. In a shared session, force=true also stops another agent's cell.",
             json!({"type":"object","properties":{"force":{"type":"boolean"}},"additionalProperties":false}),
         ),
         (
             "reset",
-            "Clear all Python variables. Jobs stay. In a shared session, force=true also clears what other agents made.",
+            "Clear one language (default Python). Jobs stay. In a shared session, force=true also clears what other agents made.",
             json!({"type":"object","properties":{"force":{"type":"boolean"}},"additionalProperties":false}),
         ),
         (
@@ -900,6 +911,12 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
             json!({"type":"object","properties":{"use":{"type":"string","minLength":1}},"additionalProperties":false}),
         ),
     ];
+    for (name, _, schema) in &mut tools {
+        if matches!(*name, "execute" | "inspect" | "reset" | "interrupt") {
+            schema["properties"]["language"] =
+                json!({"type":"string","enum":crate::kernel::LANGUAGES,"default":"python"});
+        }
+    }
     if interactive::rules_enabled() {
         tools.push((
             "revoke_verification",

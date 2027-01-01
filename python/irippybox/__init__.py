@@ -120,6 +120,8 @@ class Reply(_Outcome, _JobDetails, total=False):
     returncode: int | None
     truncated: bool
     interrupted: bool
+    state_lost: bool
+    session_note: str
     jobs: list[JobInfo]
     lines: list[JobLine]
     selection_truncated: bool
@@ -236,8 +238,14 @@ def _check_close(reply: Reply) -> None:
     _require_ok(reply, "Could not stop session")
 
 
-def _cell_text(reply: Reply) -> str:
-    _require_ok(reply, "Python execution failed")
+def _kernel_args(language: str) -> tuple[str, ...]:
+    _require_string(language, "language")
+    return () if language == "python" else ("--lang", language)
+
+
+def _cell_text(reply: Reply, language: str) -> str:
+    label = "Python" if language == "python" else language
+    _require_ok(reply, f"{label} execution failed")
     return reply.get("text", "")
 
 
@@ -355,16 +363,16 @@ class _Commands(ABC, Generic[_Response]):
                 timeout: float | None = None) -> _Response:
         """Issue one CLI request with an optional per-call timeout override."""
 
-    def execute_result(self, code: str) -> _Response:
+    def execute_result(self, code: str, *, language: str = "python") -> _Response:
         """Return the full reply for a cell, including status and truncation metadata."""
         _require_string(code, "code")
         if len(code.encode("utf-8")) >= 8 * 1024 * 1024:
-            raise ValueError("Python source must be smaller than 8 MiB")
-        return self.request("exec", "-", stdin=code)
+            raise ValueError("Cell source must be smaller than 8 MiB")
+        return self.request("exec", *_kernel_args(language), "-", stdin=code)
 
-    def inspect(self, name: str | None = None) -> _Response:
-        """Preview one Python variable or list the session's variables."""
-        return self.request("inspect", *(("--", name) if name is not None else ()))
+    def inspect(self, name: str | None = None, *, language: str = "python") -> _Response:
+        """Inspect variables where the selected kernel supports it."""
+        return self.request("inspect", *_kernel_args(language), *(("--", name) if name is not None else ()))
 
     def doctor(self) -> _Response:
         """Check whether the CLI can run the configured Python interpreter."""
@@ -474,13 +482,13 @@ class _Commands(ABC, Generic[_Response]):
         """Cancel the current job at this number. Use a bound handle after reconnecting."""
         return self.request("cancel", str(_job_id(job_id)))
 
-    def interrupt(self) -> _Response:
-        """Interrupt the session's active Python cell, whoever submitted it."""
-        return self.request("interrupt")
+    def interrupt(self, *, language: str = "python") -> _Response:
+        """Interrupt the selected kernel. Rust or a forced stop can lose state."""
+        return self.request("interrupt", *_kernel_args(language))
 
-    def reset(self) -> _Response:
-        """Restart the session's Python interpreter, discarding its variables."""
-        return self.request("reset")
+    def reset(self, *, language: str = "python") -> _Response:
+        """Reset only the selected kernel, discarding its variables."""
+        return self.request("reset", *_kernel_args(language))
 
 
 class Session(_Commands[Reply]):
@@ -492,7 +500,7 @@ class Session(_Commands[Reply]):
 
     Pass cwd for the workspace and binary for the executable. Each CLI call
     has a separate 30-second timeout by default. A timeout can interrupt the
-    running Python cell. Use job(id).wait(timeout=...) to bound a local wait
+    running cell. Use job(id).wait(timeout=...) to bound a local wait
     without cancelling a background command.
     """
 
@@ -543,9 +551,9 @@ class Session(_Commands[Reply]):
             raise
         return _decode(command, completed.stdout, completed.stderr, completed.returncode)
 
-    def execute(self, code: str) -> str:
+    def execute(self, code: str, *, language: str = "python") -> str:
         """Return the cell's text output or raise RuntimeError on a cell failure."""
-        return _cell_text(self.execute_result(code))
+        return _cell_text(self.execute_result(code, language=language), language)
 
     def share(self, job_id: int, to: str, *, ttl: int = 600) -> str:
         """Grant a live session access to the current job's receipt for ttl seconds."""
@@ -729,9 +737,9 @@ class AsyncSession(_Commands[_AsyncReply]):
         return _decode(command, process.stdout.decode(errors="replace"),
                        process.stderr.decode(errors="replace"), process.returncode)
 
-    async def execute(self, code: str) -> str:
+    async def execute(self, code: str, *, language: str = "python") -> str:
         """Return cell output or raise RuntimeError on a cell failure."""
-        return _cell_text(await self.execute_result(code))
+        return _cell_text(await self.execute_result(code, language=language), language)
 
     async def share(self, job_id: int, to: str, *, ttl: int = 600) -> str:
         """Grant a live session access to the current job's receipt for ttl seconds."""

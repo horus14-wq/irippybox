@@ -1,5 +1,5 @@
 //! How Linux and macOS start, read and interrupt the worker.
-use super::Python;
+use super::WorkerProcess;
 use crate::ipc::{self, Stream};
 use crate::process::{self, Handle};
 use std::fs::File;
@@ -43,37 +43,40 @@ impl Pipe {
 pub struct Alarm;
 
 impl Alarm {
-    pub fn interrupt(&self, python: &Python, can_wake: bool) {
+    pub fn interrupt(&self, worker: &WorkerProcess, can_wake: bool) {
         // While os.system waits, Python ignores SIGINT and would go on with
         // the cell. The worker answers this other signal afterwards.
-        let signal = if can_wake && process::ignores_interrupts(python.pid) {
+        let signal = if can_wake && process::ignores_interrupts(worker.pid) {
             process::DEFERRED_INTERRUPT
         } else {
             libc::SIGINT
         };
-        python.handle.signal(signal);
+        worker.handle.signal(signal);
     }
 
     /// Wake a native call once, so that Python notices the interrupt.
-    pub fn nudge(&self, python: &Python) {
-        python.handle.signal(libc::SIGURG);
+    pub fn nudge(&self, worker: &WorkerProcess) {
+        worker.handle.signal(libc::SIGURG);
     }
 }
+
+pub type Control = Stream;
 
 /// Start the worker with its end of the control socket. A sandbox reports the
 /// ID of Python through the other socket.
 pub fn start(
     mut command: Command,
-    guest: &Stream,
     info: Option<&Stream>,
-) -> io::Result<(Child, Pipe, Alarm)> {
+    _node: bool,
+) -> io::Result<(Child, Pipe, Alarm, Control)> {
+    let (server, guest) = ipc::pair()?;
     let fd = guest.as_raw_fd();
     let info = info.map(AsRawFd::as_raw_fd);
     command
         .env("IRIPPYBOX_FD", fd.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    // SAFETY: the caller keeps both sockets open. Only the forked child
+    // SAFETY: both sockets stay open until spawn. Only the forked child
     // changes its descriptors, using async-signal-safe kernel operations.
     unsafe {
         command.pre_exec(move || {
@@ -94,7 +97,7 @@ pub fn start(
     let mut child = crate::spawn_child(command)?;
     let output = child.stderr.take().ok_or(io::ErrorKind::BrokenPipe);
     match output.map_err(io::Error::from).and_then(Pipe::new) {
-        Ok(output) => Ok((child, output, Alarm)),
+        Ok(output) => Ok((child, output, Alarm, server)),
         Err(error) => {
             let _ = child.kill();
             let _ = child.wait();

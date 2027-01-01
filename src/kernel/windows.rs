@@ -1,7 +1,10 @@
 //! How Windows starts, reads and interrupts the worker.
-use super::Python;
+use super::WorkerProcess;
+#[path = "windows_node.rs"]
+mod node;
 use crate::ipc::Stream;
 use crate::process::{self, Handle};
+pub use node::Control;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -165,32 +168,36 @@ fn at_end(error: io::Error) -> io::Result<usize> {
 pub struct Alarm(OwnedHandle);
 
 impl Alarm {
-    pub fn interrupt(&self, _python: &Python, _can_wake: bool) {
+    pub fn interrupt(&self, _worker: &WorkerProcess, _can_wake: bool) {
         // SAFETY: the handle is live.
         unsafe { SetEvent(self.0.as_raw_handle()) };
     }
 
     /// No native call can be woken here.
-    pub fn nudge(&self, _python: &Python) {}
+    pub fn nudge(&self, _worker: &WorkerProcess) {}
 }
 
 /// Start the worker with its end of the control socket.
 pub fn start(
     mut command: Command,
-    guest: &Stream,
     _info: Option<&Stream>,
-) -> io::Result<(Child, Pipe, Alarm)> {
+    node: bool,
+) -> io::Result<(Child, Pipe, Alarm, Control)> {
     let alarm = event(false)?;
     let (output, writer) = Pipe::new()?;
+    command.stdout(writer.try_clone()?).stderr(writer);
+    if node {
+        let (child, pipe) = node::start(command)?;
+        return Ok((child, output, Alarm(alarm), Control::Node(pipe)));
+    }
+    let (server, guest) = crate::ipc::pair()?;
     let shared = [
         guest.as_raw_socket() as usize,
         alarm.as_raw_handle() as usize,
     ];
     command
         .env("IRIPPYBOX_FD", shared[0].to_string())
-        .env("IRIPPYBOX_EVENT", shared[1].to_string())
-        .stdout(writer.try_clone()?)
-        .stderr(writer);
+        .env("IRIPPYBOX_EVENT", shared[1].to_string());
     let share = move |flags| {
         for handle in shared {
             // SAFETY: only a flag changes. The caller waits for the start and
@@ -206,7 +213,7 @@ pub fn start(
         share(0);
         child
     })?;
-    Ok((child, output, Alarm(alarm)))
+    Ok((child, output, Alarm(alarm), Control::Socket(server)))
 }
 
 /// Say how a process ended that did so by itself.

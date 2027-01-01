@@ -416,7 +416,17 @@ fn activity(state: &Value, own: Option<&str>) -> String {
     } else {
         format!("used by {}", users.join(", "))
     }];
-    if state["busy"] == true {
+    if let Some(cells) = state["active_cells"].as_array()
+        && cells.iter().any(|cell| cell["kernel"] != "python")
+    {
+        for cell in cells {
+            let kernel = cell["kernel"].as_str().unwrap_or("unknown");
+            parts.push(match cell["agent"].as_str() {
+                Some(name) => format!("running a {kernel} cell for {name}"),
+                None => format!("running a {kernel} cell"),
+            });
+        }
+    } else if state["busy"] == true {
         parts.push(match state["busy_agent"].as_str() {
             Some(name) if Some(name) == own => "running your cell".into(),
             Some(name) => format!("running a cell for {name}"),
@@ -502,9 +512,9 @@ pub fn entered(name: &str, own: &str) -> Value {
 #[derive(Default)]
 struct Member {
     last_used: u64,
-    /// It ran Python since the last reset, so it can have variables here.
+    /// It ran a cell since the last reset, so it can have variables here.
     has_state: bool,
-    /// Why its variables are gone, until it has been told.
+    /// A warning about lost state, until it has been told.
     lost: Option<String>,
     /// The other members it has been told about.
     met: HashSet<String>,
@@ -528,15 +538,17 @@ impl Members {
         }
     }
 
-    /// Python ended together with everyone's variables.
-    fn lose(&mut self, reason: &str) {
+    /// A native interrupt may leave definitions alive. Only lift the
+    /// shared reset guard if the entire kernel has gone away.
+    fn report_loss(&mut self, reason: &str, ended: bool) {
         let unnamed = &mut self.1;
         let states = self
             .0
             .values_mut()
             .map(|member| (&mut member.has_state, &mut member.lost));
         for (has_state, lost) in states.chain([(&mut unnamed.has_state, &mut unnamed.lost)]) {
-            if std::mem::take(has_state) {
+            if *has_state {
+                *has_state = !ended;
                 *lost = Some(reason.to_owned());
             }
         }
@@ -550,7 +562,7 @@ impl Members {
         }
     }
 
-    fn record(&mut self, agent: &str, ran_python: bool) {
+    fn record(&mut self, agent: &str, ran_cell: bool) {
         if self.0.len() >= 64
             && !self.0.contains_key(agent)
             && let Some(oldest) = self
@@ -563,7 +575,7 @@ impl Members {
         }
         let member = self.0.entry(agent.to_owned()).or_default();
         member.last_used = crate::events::now();
-        member.has_state |= ran_python;
+        member.has_state |= ran_cell;
     }
 
     fn others_with_state(&self, agent: &str) -> Vec<&str> {
@@ -576,9 +588,10 @@ impl Members {
 
     fn reset(&mut self, by: Option<&str>) {
         let who = by.unwrap_or("another client");
-        self.lose(&format!(
-            "{who} reset this session, your variables are gone"
-        ));
+        self.report_loss(
+            &format!("{who} reset this session, your variables are gone"),
+            true,
+        );
         self.loss(by);
     }
 
@@ -632,16 +645,31 @@ fn everyone_with_variables_learns_once_that_they_are_gone() {
     members.record("a", true);
     members.record("b", false);
     members.record_cell(None);
-    members.lose("gone");
+    members.report_loss("gone", true);
     assert_eq!(members.news("a")[0], "gone");
     assert_eq!(members.loss(Some("a")), None);
     assert_eq!(members.loss(Some("b")), None);
     assert_eq!(members.loss(None).as_deref(), Some("gone"));
-    members.lose("again");
+    members.report_loss("again", true);
     assert_eq!(members.loss(None), None);
     members.record_cell(None);
     members.reset(None);
     assert_eq!(members.loss(None), None);
+}
+
+#[test]
+fn partial_loss_warns_members_and_keeps_the_reset_guard() {
+    let mut members = Members::default();
+    members.record("a", true);
+    members.record_cell(None);
+    members.report_loss("check :vars", false);
+    assert_eq!(members.news("a"), ["check :vars"]);
+    assert!(members.news("a").is_empty());
+    assert_eq!(members.loss(None).as_deref(), Some("check :vars"));
+    assert_eq!(members.others_with_state("b"), ["a"]);
+    members.report_loss("gone", true);
+    assert_eq!(members.news("a"), ["gone"]);
+    assert!(members.others_with_state("b").is_empty());
 }
 
 #[test]
@@ -803,8 +831,14 @@ pub fn call_cancellable(
             request["python"] = json!(python.to_string_lossy());
         }
     }
+    let language = request["language"].as_str().unwrap_or("python").to_owned();
+    let execute = request["op"] == "execute";
+    if language != "python" {
+        request["operation"] = request["op"].take();
+        request["op"] = json!("kernel");
+    }
     let mut reply = exchange(conn, &request, cancellation)?;
-    if started && request["op"] == "execute" {
+    if started && execute {
         // Python may not have started, for example because it is too old. End
         // the session, or it would keep this interpreter after a better one
         // is installed. It refuses if anything was used in it.
@@ -816,7 +850,12 @@ pub fn call_cancellable(
         {
             return Ok(reply);
         }
-        let mut note = format!("Started session '{name}' with a fresh Python");
+        let label = if language == "python" {
+            "Python"
+        } else {
+            &language
+        };
+        let mut note = format!("Started session '{name}' with a fresh {label}");
         for more in [remarks, earlier_path()].into_iter().flatten() {
             note.push_str(&format!(". {more}"));
         }
@@ -899,11 +938,15 @@ fn only_explain_legacy_id_refusals_when_a_run_was_requested() {
     }
 }
 
-struct Service {
+struct Interpreter {
     kernel: Kernel,
+    members: Mutex<Members>,
+}
+
+struct Service {
+    interpreters: BTreeMap<&'static str, Interpreter>,
     jobs: Jobs,
     workspace: Workspace,
-    members: Mutex<Members>,
     stop_reply: Mutex<Option<Stream>>,
     name: String,
     /// When this session began. A new session of the same name differs.
@@ -950,6 +993,7 @@ impl Service {
             ));
         }
         if req["op"] == "execute"
+            && crate::kernel::backend(req["language"].as_str().unwrap_or("python")) != "node"
             && let Some(theirs) = req["python"].as_str()
             && let ours = interpreter()
             && theirs != ours
@@ -964,18 +1008,31 @@ impl Service {
         Ok(())
     }
 
-    /// Run a cell and remember who can lose variables with this Python.
-    fn execute(&self, req: &Value, agent: Option<&str>, client: &Stream) -> Result<Value> {
-        let reply = self
+    /// Run a cell and remember who can lose variables with this interpreter.
+    fn execute(
+        &self,
+        interpreter: &Interpreter,
+        req: &Value,
+        agent: Option<&str>,
+        client: &Stream,
+    ) -> Result<Value> {
+        let reply = interpreter
             .kernel
             .request(req, &self.jobs, client, &self.workspace);
-        if let Err(error) = &reply
-            && let Some(refusal) = error.downcast_ref::<Refusal>()
-            && refusal.code == "worker_lost"
-        {
-            let mut members = self.members.lock().unwrap();
-            members
-                .lose("Python ended unexpectedly or was stopped by force, your variables are gone");
+        let loss = match &reply {
+            Err(error) if error.downcast_ref::<Refusal>().is_some_and(|r| r.code == "worker_lost") => Some((
+                format!("{} ended unexpectedly or was stopped by force, your variables are gone", interpreter.kernel.label()),
+                true,
+            )),
+            Ok(value) if value["state_lost"] == true => Some((
+                "Evcxr was interrupted and may have discarded live Rust variables. Check :vars before continuing".to_owned(),
+                false,
+            )),
+            _ => None,
+        };
+        if let Some((reason, ended)) = loss {
+            let mut members = interpreter.members.lock().unwrap();
+            members.report_loss(&reason, ended);
             // This reply already tells its reader, if it still has one.
             if !ipc::disconnected(client).unwrap_or(true) {
                 members.loss(agent);
@@ -985,25 +1042,44 @@ impl Service {
     }
 
     fn peek(&self) -> Value {
-        let members = self.members.lock().unwrap();
-        let agents: Vec<_> = members
-            .0
-            .iter()
-            .map(|(name, member)| json!({"name":name,"last_used":member.last_used}))
+        let mut seen = BTreeMap::<String, u64>::new();
+        for interpreter in self.interpreters.values() {
+            for (name, member) in &interpreter.members.lock().unwrap().0 {
+                let last = seen.entry(name.clone()).or_default();
+                *last = (*last).max(member.last_used);
+            }
+        }
+        let agents: Vec<_> = seen
+            .into_iter()
+            .map(|(name, last)| json!({"name":name,"last_used":last}))
             .collect();
-        drop(members);
-        let running = self.kernel.running();
+        let active: Vec<_> = self
+            .interpreters
+            .values()
+            .filter_map(|interpreter| {
+                interpreter
+                    .kernel
+                    .running()
+                    .map(|agent| json!({"kernel": interpreter.kernel.language(),"agent":agent}))
+            })
+            .collect();
         let jobs = self.jobs.snapshot();
-        json!({"ok":true,"text":"","build":build(),"agents":agents,"busy":running.is_some(),
-            "busy_agent":running.flatten(),"jobs":jobs.len(),
+        json!({"ok":true,"text":"","build":build(),"agents":agents,"busy":!active.is_empty(),
+            "busy_agent":active.first().map(|cell| &cell["agent"]), "active_cells":active,"jobs":jobs.len(),
             "running_jobs":jobs.iter().filter(|job| job["status"] == "running").count(),
             "handoff":self.workspace.handoff_line()})
     }
 
-    fn reset(&self, req: &Value, agent: Option<&str>, client: &Stream) -> Result<Value> {
-        // A cell records its agent before it reaches Python. Holding the lock
+    fn reset(
+        &self,
+        interpreter: &Interpreter,
+        req: &Value,
+        agent: Option<&str>,
+        client: &Stream,
+    ) -> Result<Value> {
+        // A cell records its agent before it reaches the kernel. Holding the lock
         // keeps an agent that starts now from losing state it was not asked about.
-        let mut members = self.members.lock().unwrap();
+        let mut members = interpreter.members.lock().unwrap();
         if req["guard"] == true
             && let others = members.others_with_state(agent.unwrap_or_default())
             && !others.is_empty()
@@ -1011,27 +1087,31 @@ impl Service {
             return Err(refuse(
                 "others_present",
                 format!(
-                    "{} also ran Python in this session since the last reset, and would lose those variables. Ask first, then repeat with force=true, or use another session",
-                    others.join(", ")
+                    "{} also ran {} in this session since the last reset, and would lose those variables. Ask first, then repeat with force=true, or use another session",
+                    others.join(", "),
+                    interpreter.kernel.label()
                 ),
             ));
         }
-        let response = self
+        let response = interpreter
             .kernel
             .request(req, &self.jobs, client, &self.workspace)?;
         members.reset(agent);
-        crate::events::publish("session.reset", json!({}));
+        crate::events::publish(
+            "session.reset",
+            json!({"language":interpreter.kernel.language()}),
+        );
         Ok(response)
     }
 
-    fn handle(&self, req: &Value, client: &Stream) -> Result<Value> {
+    fn handle(&self, interpreter: &Interpreter, req: &Value, client: &Stream) -> Result<Value> {
         let agent = req["agent"]
             .as_str()
             .filter(|name| validate_name(name).is_ok());
         let op = req["op"].as_str();
         if matches!(op, Some("execute" | "run" | "verify")) && req["describe"] != true {
             self.check_place(req)?;
-            let mut members = self.members.lock().unwrap();
+            let mut members = interpreter.members.lock().unwrap();
             if op == Some("execute") {
                 members.record_cell(agent);
             } else if let Some(agent) = agent {
@@ -1039,12 +1119,10 @@ impl Service {
             }
         }
         match op {
-            Some("execute") => self.execute(req, agent, client),
-            Some("inspect" | "workspace") => {
-                self.kernel
-                    .request(req, &self.jobs, client, &self.workspace)
+            Some("execute" | "inspect" | "workspace") => {
+                self.execute(interpreter, req, agent, client)
             }
-            Some("reset") => self.reset(req, agent, client),
+            Some("reset") => self.reset(interpreter, req, agent, client),
             Some("peek") => Ok(self.peek()),
             Some("events") => crate::events::poll(req),
             Some("shared_receipt") => {
@@ -1056,11 +1134,30 @@ impl Service {
             // Python cells: a cell can use a route but never registers one.
             Some("route") => Ok(self.jobs.route(req)),
             Some("interrupt") => {
+                // An unresponsive optional kernel may have to be stopped.
+                if req["guard"] == true
+                    && interpreter.kernel.language() != "python"
+                    && interpreter.kernel.running().is_some()
+                {
+                    let members = interpreter.members.lock().unwrap();
+                    let others = members.others_with_state(agent.unwrap_or_default());
+                    if !others.is_empty() {
+                        return Err(refuse(
+                            "others_present",
+                            format!(
+                                "Interrupting {} could discard variables used by {}. Ask first, then repeat with force=true",
+                                interpreter.kernel.label(),
+                                others.join(", ")
+                            ),
+                        ));
+                    }
+                }
                 let interrupted = if req["guard"] == true {
-                    self.kernel
+                    interpreter
+                        .kernel
                         .interrupt_own(agent.unwrap_or_default(), &self.jobs)?
                 } else {
-                    self.kernel.interrupt(false, &self.jobs)
+                    interpreter.kernel.interrupt(false, &self.jobs)
                 };
                 Ok(
                     json!({"ok":true,"text":if interrupted {"Interrupt sent"} else {"No running cell"}}),
@@ -1074,10 +1171,33 @@ impl Service {
         check_peer(&socket)?;
         socket.set_read_timeout(Some(Duration::from_secs(10)))?;
         socket.set_write_timeout(Some(Duration::from_secs(10)))?;
-        let request = read_frame(&mut BufReader::new(&socket))?;
+        let mut request = read_frame(&mut BufReader::new(&socket))?;
+        // A pre-language daemon must reject these operations, especially reset.
+        if request["op"] == "kernel" {
+            let op = request["operation"].take();
+            ensure!(
+                matches!(
+                    op.as_str(),
+                    Some("execute" | "interrupt" | "inspect" | "workspace" | "reset")
+                ),
+                "invalid kernel operation"
+            );
+            request["op"] = op;
+        }
+        let language = request["language"].as_str().unwrap_or("python");
+        let Some(interpreter) = self.interpreters.get(crate::kernel::backend(language)) else {
+            return write_frame(
+                &mut socket,
+                &json!({"ok":false,"text":"Unknown language","error_code":"invalid_arguments"}),
+            );
+        };
         if request["op"] == "stop" {
             if request["if_unused"] == true
-                && (self.kernel.started() || !self.jobs.snapshot().is_empty())
+                && (self
+                    .interpreters
+                    .values()
+                    .any(|interpreter| interpreter.kernel.started())
+                    || !self.jobs.snapshot().is_empty())
             {
                 return write_frame(&mut socket, &json!({"ok":false,"text":"session in use"}));
             }
@@ -1086,7 +1206,9 @@ impl Service {
             let _ = addr.connect();
             return Ok(());
         }
-        let mut response = self.handle(&request, &socket).unwrap_or_else(error);
+        let mut response = self
+            .handle(interpreter, &request, &socket)
+            .unwrap_or_else(error);
         if request["run_id_guard"] == true && response["run_id"].is_string() {
             response["run_id_guard"] = json!(true);
         }
@@ -1101,7 +1223,7 @@ impl Service {
             if let Some(agent) = request["agent"].as_str()
                 && matches!(request["op"].as_str(), Some("execute" | "run" | "verify"))
             {
-                notices.extend(self.members.lock().unwrap().news(agent));
+                notices.extend(interpreter.members.lock().unwrap().news(agent));
             }
             if !notices.is_empty() {
                 response["text"] = json!(format!(
@@ -1112,7 +1234,11 @@ impl Service {
             }
             response["session_began"] = json!(self.began);
         } else if request["op"] == "execute"
-            && let Some(loss) = self.members.lock().unwrap().loss(request["agent"].as_str())
+            && let Some(loss) = interpreter
+                .members
+                .lock()
+                .unwrap()
+                .loss(request["agent"].as_str())
         {
             response["session_note"] = json!(loss);
         }
@@ -1150,10 +1276,20 @@ pub fn daemon(name: &str) -> Result<()> {
         thread::spawn(build);
     }
     let service = Arc::new(Service {
-        kernel: Kernel::default(),
+        interpreters: crate::kernel::BACKENDS
+            .into_iter()
+            .map(|lang| {
+                (
+                    lang,
+                    Interpreter {
+                        kernel: Kernel::new(lang),
+                        members: Mutex::default(),
+                    },
+                )
+            })
+            .collect(),
         jobs,
         workspace,
-        members: Mutex::default(),
         stop_reply: Mutex::new(None),
         name: name.to_owned(),
         began: crate::events::now(),
@@ -1169,7 +1305,9 @@ pub fn daemon(name: &str) -> Result<()> {
         if let Some(reply) = service.stop_reply.lock().unwrap().take() {
             // Other threads can still hold the service, so dropping it would
             // not end Python and the processes of its cells in time.
-            service.kernel.shutdown(&service.jobs);
+            for interpreter in service.interpreters.values() {
+                interpreter.kernel.shutdown(&service.jobs);
+            }
             let result = service.jobs.shutdown(true);
             crate::files::leave();
             drop(listener);
@@ -1205,7 +1343,9 @@ pub fn daemon(name: &str) -> Result<()> {
             let _ = shared.serve(socket, &addr);
         });
     };
-    service.kernel.shutdown(&service.jobs);
+    for interpreter in service.interpreters.values() {
+        interpreter.kernel.shutdown(&service.jobs);
+    }
     service.jobs.shutdown(false)?;
     outcome
 }

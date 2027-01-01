@@ -15,6 +15,8 @@
 
 irippybox gives any coding agent a persistent Python session and background shell jobs on your own machine. Use it over MCP, from the terminal or from your own programs. It doesn't replace your agent or call a model. It's the place your agents work.
 
+[Source builds](GUIDE.md#optional-languages) can also keep JavaScript, TypeScript, Julia, Rust and experimental Mojo cells alive in the same session. JavaScript and TypeScript share a Node.js runtime. The TypeScript compiler checks each TS cell before it runs.
+
 ## Why use it
 
 A shell tool forgets everything between calls and pours whole logs into the conversation. irippybox keeps the data, the jobs and the evidence, and hands back only what the agent asks for.

@@ -26,8 +26,8 @@ pub use system::{
 };
 #[cfg(unix)]
 pub use unix::{
-    exit_status, in_group, interpreter, kill_group, kill_session, lead_group, let_go, outcome,
-    parent, remarks, restore_signals, shell, start, start_detached,
+    exit_status, in_group, interpreter, kill_child_sessions, kill_group, kill_session, lead_group,
+    let_go, outcome, parent, remarks, restore_signals, shell, start, start_detached,
 };
 
 #[cfg(test)]

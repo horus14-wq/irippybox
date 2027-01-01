@@ -48,6 +48,10 @@ pub fn look_up(pid: Pid) -> Option<Process> {
     })
 }
 
+pub(super) fn parent_of(pid: Pid) -> Option<Pid> {
+    Some(basics(pid)?.pbi_ppid as Pid)
+}
+
 pub(super) fn matching(selected: impl Fn(Pid) -> bool) -> Vec<Process> {
     // SAFETY: without a buffer this only counts. Then the buffer is writable
     // for the given size. New processes can start in between.

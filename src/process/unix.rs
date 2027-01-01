@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The shell for commands that are given as text.
 pub fn interpreter() -> &'static Path {
@@ -60,6 +60,34 @@ pub fn in_group(group: Pid) -> Vec<Process> {
 pub(super) fn in_session(session: Pid) -> Vec<Process> {
     // SAFETY: getsid only takes a process ID. It fails for one that is gone.
     system::matching(|pid| unsafe { libc::getsid(pid) } == session)
+}
+
+/// A pseudoterminal starts a separate session. Find it while its parent
+/// still belongs to our worker. The terminal leader is not our child and
+/// can be reaped at any time, so never signal its numeric group ID.
+pub fn kill_child_sessions(worker: Pid) {
+    let belongs = |pid| {
+        // SAFETY: getsid only queries the session of an existing PID.
+        let session = |pid| unsafe { libc::getsid(pid) };
+        session(pid) == pid
+            && system::parent_of(pid).is_some_and(|parent| parent > 0 && session(parent) == worker)
+    };
+    for leader in system::matching(belongs) {
+        let handles: Vec<_> = in_session(leader.pid)
+            .into_iter()
+            .filter_map(Handle::open)
+            .collect();
+        if system::look_up(leader.pid) != Some(leader) || !belongs(leader.pid) {
+            continue;
+        }
+        for handle in &handles {
+            handle.signal(libc::SIGKILL);
+        }
+        let end = Instant::now() + Duration::from_millis(250);
+        for handle in handles {
+            handle.wait(Some(end.saturating_duration_since(Instant::now())));
+        }
+    }
 }
 
 /// Kill all processes of a group. The caller has not reaped its leader yet,

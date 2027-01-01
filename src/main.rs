@@ -98,8 +98,10 @@ impl JobTarget {
 enum Action {
     /// Serve MCP on stdin/stdout.
     Mcp,
-    /// Execute Python in this session. Use - to read a multiline cell from stdin.
+    /// Execute a cell in this session. Use - to read a multiline cell from stdin.
     Exec {
+        #[arg(long = "lang", value_parser = kernel::LANGUAGES, default_value = "python")]
+        language: String,
         #[arg(allow_hyphen_values = true)]
         code: String,
     },
@@ -110,7 +112,11 @@ enum Action {
         args: Vec<String>,
     },
     /// Show the workspace or inspect a variable by name.
-    Inspect { name: Option<String> },
+    Inspect {
+        #[arg(long = "lang", value_parser = kernel::LANGUAGES, default_value = "python")]
+        language: String,
+        name: Option<String>,
+    },
     /// Start a shell command in the background.
     Bg {
         /// Report the job's end through this registered route.
@@ -195,11 +201,17 @@ enum Action {
     },
     /// Cancel a running shell job and its process group.
     Cancel(JobTarget),
-    /// Interrupt the current Python cell.
-    Interrupt,
-    /// Clear Python state but retain shell jobs and results.
-    Reset,
-    /// Stop the session. Archived job results survive, Python variables do not.
+    /// Interrupt a cell. Unresponsive optional kernels may lose state.
+    Interrupt {
+        #[arg(long = "lang", value_parser = kernel::LANGUAGES, default_value = "python")]
+        language: String,
+    },
+    /// Clear one kernel but retain shell jobs and results.
+    Reset {
+        #[arg(long = "lang", value_parser = kernel::LANGUAGES, default_value = "python")]
+        language: String,
+    },
+    /// Stop the session. Archived job results survive, variables do not.
     Stop {
         /// Stop the session of another folder, given as its path or the ID that
         /// `sessions --all` shows. This also works after the folder was moved.
@@ -443,7 +455,7 @@ fn run() -> Result<ExitCode> {
             show(io::stdout(), &serde_json::to_string_pretty(&config)?)?;
             return Ok(ExitCode::SUCCESS);
         }
-        Action::Exec { mut code } => {
+        Action::Exec { mut code, language } => {
             if code == "-" {
                 code.clear();
                 io::stdin()
@@ -454,14 +466,20 @@ fn run() -> Result<ExitCode> {
                     code.remove(0);
                 }
             }
-            json!({"op":"execute","code":code})
+            json!({"op":"execute","code":code,"language":language})
         }
         Action::Run { name: recipe, args } => match recipes::load(&recipe, &args) {
             Ok(request) => request,
             Err(error) => return display(session::error(error), cli.json),
         },
-        Action::Inspect { name: Some(key) } => json!({"op":"inspect","name":key}),
-        Action::Inspect { name: None } => json!({"op":"workspace"}),
+        Action::Inspect {
+            language,
+            name: Some(key),
+        } => json!({"op":"inspect","language":language,"name":key}),
+        Action::Inspect {
+            language,
+            name: None,
+        } => json!({"op":"workspace","language":language}),
         Action::Bg { command, route } => {
             let mut request =
                 json!({"op":"run","command":command,"background":true,"run_id_guard":true});
@@ -553,8 +571,8 @@ fn run() -> Result<ExitCode> {
             return display(response, cli.json);
         }
         Action::Cancel(job) => json!({"op":"cancel","id":job.key()}),
-        Action::Interrupt => json!({"op":"interrupt"}),
-        Action::Reset => json!({"op":"reset"}),
+        Action::Interrupt { language } => json!({"language":language,"op":"interrupt"}),
+        Action::Reset { language } => json!({"language":language,"op":"reset"}),
         Action::Stop {
             folder: Some(folder),
         } => {

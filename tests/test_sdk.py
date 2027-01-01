@@ -59,6 +59,9 @@ class SessionSdkTests(unittest.TestCase):
             )
             self.assertEqual(session.execute("print('hello')"), "hello")
             raw = session.request("inspect", "answer")
+            self.assertEqual(session.execute("40 + 2", language="rust"), "hello")
+            self.assertEqual(calls[-1][0][4:], ["exec", "--lang", "rust", "-"])
+            self.assertEqual(calls[-1][1]["input"], "40 + 2")
 
         argv, kwargs = calls[0]
         self.assertNotIn("print('hello')", argv)
@@ -573,6 +576,8 @@ print(json.dumps(response))
         session = self.session()
         self.assertEqual(await session.execute("print('π')"), "print('π')")
         self.assertEqual((await session.execute_result(""))["argv"], ["exec", "-"])
+        self.assertEqual((await session.execute_result("1", language="julia"))["argv"],
+                         ["exec", "--lang", "julia", "-"])
         self.assertEqual((await session.run("-recipe", "--"))["argv"], ["run", "--", "-recipe", "--"])
         self.assertEqual((await session.job(4).grep("-dash", stderr=True))["argv"],
                          ["result", "4", "--grep=-dash", "--stderr"])

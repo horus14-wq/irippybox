@@ -1,13 +1,13 @@
 # irippybox user guide
 
-[Quickstart](#quickstart) · [Coding agents](#connect-a-coding-agent) · [Commands](#commands-at-a-glance) ·
+[Quickstart](#quickstart) · [Languages](#optional-languages) · [Coding agents](#connect-a-coding-agent) · [Commands](#commands-at-a-glance) ·
 [Logs](#shell-jobs) · [MCP](#mcp-server) · [Client SDKs](#client-sdks) · [Recipes](#recipes) ·
 [MAIRC](#optional-microagentirc-support) · [Sharing](#individual-and-shared-sessions) ·
 [Profiles](#execution-profiles) · [Tests](#limits-and-tests) · [License](#license-and-packaging)
 
 ## Quickstart
 
-**Run only trusted code and connect only trusted clients.** Developer mode runs Python, shell commands, recipes and configured MCP servers with your user permissions. The optional [restricted profile](#execution-profiles) limits file, network and environment access on supported Linux hosts.
+**Run only trusted code and connect only trusted clients.** Developer mode runs cells, shell commands, recipes and configured MCP servers with your user permissions. The optional [restricted profile](#execution-profiles) limits file, network and environment access on supported Linux hosts.
 
 **Release candidate 0.9.0-rc5.** In a fresh directory, download the bundle for x86-64 Linux and
 check its checksum. The exports affect only this shell. For another Linux computer or a Mac, change the
@@ -101,9 +101,119 @@ irippybox stop
 
 Commands in the same working directory and named session share state. In a plain terminal the session is `default`. An agent connected over MCP gets [its own session](#individual-and-shared-sessions). Use `--session NAME` or `IRIPPYBOX_SESSION` to choose another. The first `exec`, `run` or `bg` starts a local session. `irippybox sessions` lists the sessions in this directory for the current storage setting, who uses each and what runs there. `reset` clears Python state while retaining jobs. `stop` ends the session. Idle sessions expire after one hour when no work is active.
 
-Cells support top-level `await`, and their final expression is displayed. For multiline input, pipe it to `irippybox exec -`. Add `--json` for machine-readable replies. Run `irippybox --help` for all commands.
+Python cells support top-level `await`, and their final expression is displayed. For multiline input, pipe it to `irippybox exec -`. Add `--json` for machine-readable replies. Run `irippybox --help` for all commands.
 
 The final expression remains available as `_` even when its display is clipped. Built-in containers are formatted incrementally. Custom `__repr__` methods can still be expensive. For a compact view without calling those methods, use `preview(value)`. Inside a cell, `inspect` starts as a workspace helper. Use `import inspect as pyinspect` to use Python's standard module alongside it.
+
+## Optional languages
+
+In a [source build](#from-source), select a language on each call. Python remains the default.
+Each session starts kernels on first use. They share a working directory and session jobs.
+Use files to exchange data between kernels. Python helpers such as `bg` stay in Python.
+
+```sh
+irippybox exec --lang ts 'const n: number = await Promise.resolve(40)'
+irippybox exec --lang js 'n + 2'
+irippybox exec --lang julia 'a = [10, 32]'
+irippybox exec --lang julia 'sum(a)'
+irippybox exec --lang rust 'let x = 40;'
+irippybox exec --lang rust 'x + 2'
+irippybox exec --lang mojo 'var x = 40'
+irippybox exec --lang mojo 'print(x + 2)'
+irippybox inspect --lang rust
+irippybox reset --lang julia
+```
+
+MCP `execute`, `inspect`, `interrupt` and `reset` take an optional `language` string.
+The Python SDK accepts the same keyword, for example `session.execute("sum(a)", language="julia")`.
+Allow extra time for cold starts, package compilation and Rust dependencies.
+An SDK deadline can interrupt the kernel.
+
+**JavaScript and TypeScript** share one Node.js process on Linux, macOS and Windows.
+Install Node.js 22.13+ on PATH or set `IRIPPYBOX_NODE` to an absolute executable path.
+Use `javascript` or `js`, and `typescript` or `ts`. JavaScript needs only Node.
+For TypeScript, install the compiler in your trusted working directory with
+`npm install --save-dev typescript@6`. Alternatively, set `IRIPPYBOX_TYPESCRIPT` to the
+absolute path of an installed `node_modules/typescript` directory before starting the session.
+Install `@types/node` in the workspace for Node API types.
+
+Each TS cell gets a strict type check before any code runs. A missing compiler or
+type error stops the cell. The checker remembers declarations and assignments from
+successful TS cells. A name introduced by JS is available as `any`. The checker uses its own
+in-memory module with an ES2022 target and ignores project `tsconfig.json` settings.
+Only the new cell executes. Use `require("node:fs")` or `await importModule("node:path")`
+for modules. TS also accepts typed dynamic imports such as `await import("node:path")`
+with `@types/node` installed. Static imports, exports and JSX are unsupported. `inspect` shows lexical
+bindings such as `let` and `const`.
+
+**Julia, Rust and experimental Mojo** use local Jupyter kernels. Install only the ones
+you need. No notebook server is required. For example, in an activated Python 3.11+
+environment on Linux with Julia, Cargo and rust-src available, run the relevant commands below.
+
+```sh
+export IRIPPYBOX_PYTHON="$(command -v python)"
+python -m pip install 'jupyter-client>=8,<9'
+# Julia
+JUPYTER="$(command -v jupyter)" julia -e 'using Pkg; Pkg.add("IJulia"); Pkg.build("IJulia")'
+# Rust
+cargo install --locked evcxr_jupyter
+evcxr_jupyter --install
+# Mojo (tested with this pair on Linux x86-64)
+python -m pip install 'mojo==0.26.1.0' 'mojokernel==26.1.0.post4'
+mojokernel install --sys-prefix
+jupyter kernelspec list
+```
+
+Use trusted local kernelspecs. The adapter launches their commands with your permissions
+and connects over loopback. If several match, select the registered name with
+`IRIPPYBOX_JULIA_KERNEL`, `IRIPPYBOX_RUST_KERNEL` or `IRIPPYBOX_MOJO_KERNEL`.
+Set these in the environment that launches the session. Stop and restart the session after changes.
+Julia and Rust list variables with `inspect`. Use a cell to display an individual value.
+Mojo uses mojokernel's pexpect engine by default. It depends on the terminal REPL,
+can time out on long expressions and has no variable inspector. Use `print` for values.
+Jupyter replies include plain text and omit graphical output.
+
+**Reset and interruption.** Optional kernels require the developer profile.
+`reset --lang NAME` clears just that kernel. JS and TS reset together. Other kernels
+and background jobs continue. `stop` ends them all.
+
+`interrupt --lang NAME` and client disconnects first try to stop the current cell
+while keeping the kernel. They do not undo earlier side effects or replay code.
+
+| Kernel | What happens on interrupt |
+|---|---|
+| JS and TS | V8 interrupts a running loop. For asynchronous work, pass the cell's `irippyboxSignal` to APIs that accept an `AbortSignal`. |
+| Julia | The adapter requests a native kernel interrupt and waits for the kernel to become idle. |
+| Rust | A loop has about two seconds to exit cooperatively. After that, Evcxr's own interrupt can discard live values. It keeps item definitions. Check `:vars` after a warning. |
+| Mojo | The pexpect REPL can exit on Ctrl-C. Long loops should check the interrupt flag. |
+
+If an optional kernel still cannot finish after about six seconds, the supervisor
+stops it. A `worker_lost` error means that kernel's next call starts fresh. This can
+happen during a blocking native call or a promise that ignores cancellation.
+
+For a long Rust or Mojo loop, check the file named by `IRIPPYBOX_INTERRUPT` at
+intervals. The supervisor removes it before the next cell. These loops leave the
+kernel ready for more cells when interrupted.
+
+```rust
+let flag = std::path::Path::new(env!("IRIPPYBOX_INTERRUPT"));
+while !flag.exists() {
+    std::thread::sleep(std::time::Duration::from_millis(50));
+}
+```
+
+```mojo
+from std.os import getenv
+from std.pathlib import Path
+from std.time import sleep
+var flag = Path(getenv("IRIPPYBOX_INTERRUPT"))
+while not flag.exists():
+    sleep(0.05)
+```
+
+To run the optional integration tests from the source tree, set
+`IRIPPYBOX_TEST_KERNELS=julia,rust,mojo` (or a subset) and run
+`python -m unittest discover -s tests -p test_languages.py`.
 
 ## How it works
 
@@ -114,7 +224,7 @@ Coding agent (MCP)      Terminal (CLI)      Client SDKs
                               |
                    Local Rust supervisor
                     /         |          \
-           Python worker   Shell jobs   Optional disk archive
+           Kernels         Shell jobs   Optional disk archive
            variables       log slices   results and receipts
 ```
 
@@ -339,7 +449,7 @@ Start `irippybox mcp`, or run `irippybox` with no subcommand, as a stdio MCP ser
 }
 ```
 
-Launch the MCP server from the intended working directory. CLI and MCP calls share a session when the user, working directory, storage setting, profile, limits and session name match. Use `execute` for Python, `inspect` for variables, `jobs` and `result` for logs, `verify` and `receipt` for checks, and `handoff` and `resume` for continuity. Use `cancel` on a job, `interrupt` on the active cell or `reset` on the interpreter. Use `sessions` to [see and choose sessions](#individual-and-shared-sessions).
+Launch the MCP server from the intended working directory. CLI and MCP calls share a session when the user, working directory, storage setting, profile, limits and session name match. Use `execute` for cells (Python by default), `inspect` for variables, `jobs` and `result` for logs, `verify` and `receipt` for checks, and `handoff` and `resume` for continuity. Use `cancel` on a job, `interrupt` on the active cell or `reset` on the interpreter. Use `sessions` to [see and choose sessions](#individual-and-shared-sessions).
 
 **Replies.** Some clients show the model only `structuredContent` when a reply has it, and others show only text. Each reply is therefore complete either way. `execute`, `inspect`, `result` and `sessions` return their output as the first text item and have no `structuredContent`. A second text item in brackets gives what the next call needs, such as the exit code, `run_id`, `next_offset` or `error_code`. Programs find every field in `_meta["irippybox/details"]`. All other tools return `structuredContent`, which includes the `text`.
 
@@ -355,11 +465,11 @@ The same stdio command accepts legacy MCP handshakes for `2024-11-05`, `2025-03-
 
 For `result`, use `grep`, `tail` or an inclusive line range with either endpoint optional. MCP excerpts contain numbered text once. CLI JSON and SDK responses also include `lines`. For live bytes use `irippybox --json result 7 --offset 0 --limit 4096` or `job.read(0, limit=4096)`. Decode `data_base64` for exact bytes and check for gaps before advancing the cursor.
 
-Cells from a single MCP connection run in request order within a session. Cells for different sessions run at the same time. An overlapping Python request from another client returns a busy error that names whose cell is running. Interrupts and job queries work independently of the cell queue. The [agent skill](skills/irippybox/SKILL.md) gives clients a short guide to effective use.
+Cells from a single MCP connection run in request order within each kernel. Different kernels and sessions can run at the same time. An overlapping cell in the same kernel from another client returns a busy error that names whose cell is running. Interrupts and job queries work independently of the cell queue. The [agent skill](skills/irippybox/SKILL.md) gives clients a short guide to effective use.
 
 ### Cancelling a cell
 
-An SDK timeout, a CLI disconnect such as Ctrl-C, or MCP `notifications/cancelled` abandons that client's request. A cell cancelled in the queue or while Python starts skips execution. For a running cell the supervisor interrupts Python and its foreground shell job. Background jobs continue. An ordinary interrupt keeps the interpreter and connected MCP helpers available. A helper call already sent can still finish and have side effects.
+An SDK timeout, a CLI disconnect such as Ctrl-C, or MCP `notifications/cancelled` abandons that client's request. A cell cancelled in the queue or while Python starts skips execution. For a running cell the supervisor interrupts Python and its foreground shell job. Background jobs continue. An ordinary Python interrupt keeps the interpreter and connected MCP helpers available. A helper call already sent can still finish and have side effects.
 
 For a manual interrupt or an abandoned running cell, Python receives one `SIGINT`. If it stays blocked for 250 ms, the supervisor can send `SIGURG` once to wake it without a second interrupt. The worker reserves `SIGURG` for this purpose. If your code needs its own `SIGURG` handler, install it in a separate setup cell. The supervisor skips the wakeup when it sees a custom handler at the start of a cell. The same holds for signal 42, which replaces `SIGINT` while `os.system()` waits, because Python ignores `SIGINT` then.
 
@@ -367,7 +477,7 @@ Processes that the cell started with `subprocess` or `os.system()` get `SIGINT` 
 
 While a cell awaits, an interrupt cancels it like an asyncio task, so its cleanup can still await. Python code that is running gets `KeyboardInterrupt` directly.
 
-If an abandoned cell ignores the interrupt for about one second, the supervisor terminates the worker group. **This discards live Python variables and outgoing helper connections.** The next cell starts a fresh worker. A deliberate session-wide `irippybox interrupt` leaves the client connected and never triggers this forced stop on its own. For a particular shell job use `irippybox cancel ID`.
+If an abandoned Python cell ignores the interrupt for about one second, the supervisor terminates the worker group. **This discards live Python variables and outgoing helper connections.** The next cell starts a fresh worker. A deliberate `irippybox interrupt` of Python leaves the client connected and never triggers this forced stop on its own. [Optional kernels](#optional-languages) have their own interruption behavior. For a particular shell job use `irippybox cancel ID`.
 
 ## Client SDKs
 
@@ -698,7 +808,7 @@ parser-bug: used by you (2 min ago), codex-9f31b0aa (just now); running a cell f
 
 **Names.** An own session is named after the agent program and its conversation. With Claude Code, Gemini CLI and Grok an agent that restarts in the same conversation finds its session again, and `irippybox` in its shell uses the same one. Other programs give no conversation ID, so there the name lasts as long as the program runs. A new conversation gets a new session. In a shell, `--session own` means the agent's own session.
 
-**Working together.** Everyone in a session can run code there and read its data, and it runs one cell at a time. The first reply after someone joins says who shares the session. `reset` refuses while another agent has run Python there since the last reset, and `interrupt` refuses to stop another agent's cell. Both name that agent, and `force=true` overrides them. After a reset the others learn who cleared their variables. The terminal commands act at once.
+**Working together.** Everyone in a session can run code there and read its data, and each kernel runs one cell at a time. The first reply after someone joins says who shares the session. `reset` refuses while another agent has used that kernel since the last reset, and `interrupt` refuses to stop another agent's cell. Both name that agent, and `force=true` overrides them. After a reset the others learn who cleared their variables. The terminal commands act at once.
 
 **After an update.** A running MCP server and a running session keep the build that they started with. Reconnect irippybox in each client to get the new one. `irippybox --version` ends with a build ID, such as `(build 8e34f61a)`, which is the start of the program file's SHA-256 checksum. `irippybox sessions` points out each session that runs another build. Save what you need from such a session and run `irippybox --session NAME stop`. Its next cell or job starts it with the new build.
 

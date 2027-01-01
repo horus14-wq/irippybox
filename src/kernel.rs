@@ -1,4 +1,4 @@
-//! One ordered Python interpreter per session. The control socket is separate
+//! One ordered worker per language in each session. The control socket is separate
 //! from all three standard streams, including output from native extensions.
 #[cfg(unix)]
 #[path = "kernel/unix.rs"]
@@ -21,6 +21,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
+pub const LANGUAGES: [&str; 8] = [
+    "python",
+    "julia",
+    "rust",
+    "mojo",
+    "javascript",
+    "typescript",
+    "js",
+    "ts",
+];
+pub const BACKENDS: [&str; 5] = ["python", "julia", "rust", "mojo", "node"];
+pub fn backend(language: &str) -> &str {
+    match language {
+        "js" | "ts" | "javascript" | "typescript" => "node",
+        _ => language,
+    }
+}
+
+// Keep bootstrap bindings private to the worker, outside the REPL scope.
+const NODE_WORKER: &str = concat!(
+    "(() => {\n",
+    include_str!("../javascript/typescript.cjs"),
+    "\n",
+    include_str!("../javascript/worker.cjs"),
+    "\n})()"
+);
+
 const WORKER: &str = concat!(
     "IRIPPYBOX_VERSION = '",
     env!("CARGO_PKG_VERSION"),
@@ -28,6 +55,8 @@ const WORKER: &str = concat!(
     include_str!("../python/tools.py"),
     "\nEMBEDDED_HELPERS = {'mcp': mcp, 'irc': irc, 'wait_any':wait_any, 'watch':watch}\n",
     include_str!("../python/workflows.py"),
+    "\n",
+    include_str!("../python/kernels.py"),
     "\n",
     include_str!("../python/worker.py")
 );
@@ -182,39 +211,91 @@ fn collect_output(output: &Mutex<NativeOutput>) {
 
 struct Worker {
     child: Child,
-    io: BufReader<Stream>,
+    io: BufReader<system::Control>,
     reaped: bool,
     output: Arc<Mutex<NativeOutput>>,
     output_closed: mpsc::Receiver<()>,
-    /// The started program: Python, or the sandbox around it.
+    /// The worker or the sandbox around it.
     exit: Arc<Handle>,
-    python: Arc<Python>,
+    process: Arc<WorkerProcess>,
 }
 
 /// The interpreter itself, which also leads the process group of its cells.
-struct Python {
+struct WorkerProcess {
+    /// Optional kernels and their cells see the same cancellation flag.
+    cancellation: Option<tempfile::TempDir>,
+    #[cfg(unix)]
+    owns_terminal: bool,
     pid: Pid,
     #[cfg_attr(windows, expect(dead_code))]
     handle: Handle,
     alarm: system::Alarm,
 }
 
+impl WorkerProcess {
+    fn stop_terminal(&self) {
+        // Mojo's pexpect backend runs the REPL and debugger in their own
+        // session. End them before the Jupyter process can orphan them.
+        #[cfg(unix)]
+        if self.owns_terminal {
+            process::kill_child_sessions(self.pid);
+        }
+    }
+}
+
 impl Worker {
-    fn spawn() -> Result<Self> {
-        let (server, guest) = ipc::pair()?;
+    fn spawn(language: &str) -> Result<Self> {
         let info = if crate::profile::name() == "restricted" {
             Some(ipc::pair()?)
         } else {
             None
         };
         let info_guest = info.as_ref().map(|(_, guest)| guest);
-        let source = crate::files::unnamed(WORKER.as_bytes())
-            .context("cannot write the worker for Python to a temporary file")?;
-        let mut cmd = crate::profile::worker(python()?, info_guest)?;
-        cmd.args(["-u", "-X", "faulthandler", "-c", START])
-            .stdin(source);
-        let (mut child, output, alarm) = system::start(cmd, &guest, info_guest)
-            .context("cannot start Python, check IRIPPYBOX_PYTHON")?;
+        let mut cmd = if language == "node" {
+            let mut cmd = if let Some(path) = std::env::var_os("IRIPPYBOX_NODE") {
+                let node = std::path::PathBuf::from(path);
+                ensure!(
+                    node.is_absolute() && node.is_file(),
+                    "IRIPPYBOX_NODE must be an absolute path to Node.js"
+                );
+                Command::new(node)
+            } else {
+                Command::new("node")
+            };
+            cmd.args(["--input-type=commonjs", "-e", NODE_WORKER])
+                .stdin(std::process::Stdio::null());
+            cmd
+        } else {
+            let source = crate::files::unnamed(WORKER.as_bytes())
+                .context("cannot write the worker for Python to a temporary file")?;
+            let mut cmd = crate::profile::worker(python()?, info_guest)?;
+            cmd.args(["-u", "-X", "faulthandler", "-c", START])
+                .env("IRIPPYBOX_WORKER", language)
+                .stdin(source);
+            cmd
+        };
+        // One private directory for the lifetime of this worker. The flag
+        // is absent at the start of each cell. Creating it wakes a kernel
+        // even while that kernel is busy and cannot read its control socket.
+        let cancellation = if language == "python" {
+            None
+        } else {
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let dir = builder.prefix("irippybox-kernel-").tempdir()?;
+            cmd.env("IRIPPYBOX_INTERRUPT", dir.path().join("interrupt"));
+            Some(dir)
+        };
+        let (mut child, output, alarm, server) = system::start(cmd, info_guest, language == "node")
+            .context(if language == "node" {
+                "cannot start Node.js, check IRIPPYBOX_NODE"
+            } else {
+                "cannot start Python, check IRIPPYBOX_PYTHON"
+            })?;
         let started = child.id() as Pid;
         let identity = (|| -> Result<Pid> {
             if let Some((reader, writer)) = info {
@@ -236,15 +317,18 @@ impl Worker {
             }
         })();
         let parts = identity.and_then(|pid| {
-            let open = |pid| Handle::of(pid).context("cannot watch Python, pidfd support needed");
-            let python = Python {
+            let open = |pid| Handle::of(pid).context("cannot watch worker, pidfd support needed");
+            let process = WorkerProcess {
+                cancellation,
+                #[cfg(unix)]
+                owns_terminal: language == "mojo",
                 pid,
                 handle: open(pid)?,
                 alarm,
             };
-            Ok((python, open(started)?))
+            Ok((process, open(started)?))
         });
-        let (python, exit) = match parts {
+        let (process, exit) = match parts {
             Ok(parts) => parts,
             Err(error) => {
                 let _ = child.kill();
@@ -267,7 +351,7 @@ impl Worker {
             output,
             output_closed,
             exit: Arc::new(exit),
-            python: Arc::new(python),
+            process: Arc::new(process),
         })
     }
 
@@ -277,12 +361,13 @@ impl Worker {
         if self.reaped {
             return;
         }
+        self.process.stop_terminal();
         process::kill_session(self.child.id() as Pid);
         let _ = self.child.wait();
         self.reaped = true;
     }
 
-    /// Say how Python ended if it did so by itself.
+    /// Say how the worker ended if it did so by itself.
     fn cause(&self) -> Option<String> {
         // The connection closes shortly before the process has ended.
         self.exit.wait(Some(Duration::from_millis(200)));
@@ -324,9 +409,18 @@ impl Worker {
         loop {
             let message = read_frame(&mut self.io)?;
             let Some(rpc) = message.get("rpc") else {
-                ensure!(message["ok"].is_boolean(), "invalid Python reply");
+                ensure!(message["ok"].is_boolean(), "invalid worker reply");
                 return Ok(message);
             };
+            if rpc["op"] == "kernel_ready" {
+                // Drop startup banners only after a successful handshake.
+                let mut output = self.output.lock().unwrap();
+                output.drain();
+                output.take();
+                output.last.clear();
+                write_frame(self.io.get_mut(), &json!({"ok":true}))?;
+                continue;
+            }
             if rpc["op"] == "cell_ready" {
                 // Startup and framing can mask SIGINT. The worker has armed
                 // its handler now. Never start code for an abandoned call.
@@ -350,7 +444,7 @@ impl Drop for Worker {
 
 struct Execution {
     pid: Pid,
-    python: Arc<Python>,
+    process: Arc<WorkerProcess>,
     /// The start of the cell, before any process of its own.
     since: Moment,
     completion: Arc<Stream>,
@@ -359,24 +453,46 @@ struct Execution {
     can_wake: bool,
 }
 
-#[derive(Default)]
 pub struct Kernel {
+    language: &'static str,
     worker: Mutex<Option<Worker>>,
     // Separate lock so interrupts do not wait behind the execution they target.
     executing: Mutex<Option<Execution>>,
     // Reset only by the owner of the worker slot before publishing its PID.
     interrupted: AtomicBool,
     closed: AtomicBool,
-    /// Whether Python was ever ready for a cell in this session.
+    /// Whether this worker was ever ready for a cell in this session.
     started: AtomicBool,
 }
 
 impl Kernel {
+    pub fn new(language: &'static str) -> Self {
+        Self {
+            language,
+            worker: Mutex::default(),
+            executing: Mutex::default(),
+            interrupted: AtomicBool::default(),
+            closed: AtomicBool::default(),
+            started: AtomicBool::default(),
+        }
+    }
+    pub fn language(&self) -> &'static str {
+        self.language
+    }
+    pub fn label(&self) -> &'static str {
+        match self.language {
+            "rust" => "Rust",
+            "julia" => "Julia",
+            "mojo" => "Mojo",
+            "node" => "Node.js",
+            _ => "Python",
+        }
+    }
     pub fn started(&self) -> bool {
         self.started.load(Ordering::Acquire)
     }
 
-    /// End Python and the processes of its cells for good. This returns when
+    /// End the worker and the processes of its cells for good. This returns when
     /// they are gone.
     pub fn shutdown(&self, jobs: &Jobs) {
         self.closed.store(true, Ordering::Release);
@@ -406,7 +522,7 @@ impl Kernel {
     fn arm(&self, client: &Stream, can_wake: bool) -> Result<bool> {
         self.started.store(true, Ordering::Release);
         let mut active = self.executing.lock().unwrap();
-        let cell = active.as_mut().context("no active Python worker")?;
+        let cell = active.as_mut().context("no active worker")?;
         if self.interrupted.load(Ordering::Acquire) || ipc::disconnected(client)? {
             return Ok(false);
         }
@@ -435,7 +551,8 @@ impl Kernel {
         Err(crate::session::refuse(
             "busy",
             format!(
-                "Python in this session is busy with a cell from {}. Wait for it, interrupt it or choose another session",
+                "{} in this session is busy with a cell from {}. Wait for it, interrupt it or choose another session",
+                self.label(),
                 owner.as_deref().unwrap_or("another client")
             ),
         ))
@@ -453,12 +570,29 @@ impl Kernel {
         ensure!(!self.closed.load(Ordering::Acquire), "session is stopping");
         if req["op"] == "reset" {
             slot.take();
-            return Ok(json!({"ok":true,"text":"Python reset. Shell jobs and results retained."}));
+            return Ok(
+                json!({"ok":true,"text":format!("{} reset. Shell jobs and results retained.", self.label())}),
+            );
+        }
+        if self.language != "python" && crate::profile::name() == "restricted" {
+            return Err(crate::session::refuse(
+                "unsupported_profile",
+                "Optional kernels require the developer profile".to_owned(),
+            ));
         }
         if slot.is_none() {
-            *slot = Some(Worker::spawn()?);
+            *slot = Some(Worker::spawn(self.language)?);
         }
         let worker = slot.as_mut().unwrap();
+        // The preceding exchange, including its interrupt watcher, has
+        // finished. No late interrupt may spill over into this cell.
+        if let Some(dir) = &worker.process.cancellation {
+            match std::fs::remove_file(dir.path().join("interrupt")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         let (done, wake) = ipc::pair()?;
         let wake = Arc::new(wake);
         let control = worker.io.get_ref().try_clone()?;
@@ -470,7 +604,7 @@ impl Kernel {
             // the watcher before a subsequent cell can acquire the worker.
             *self.executing.lock().unwrap() = Some(Execution {
                 pid: worker.child.id() as Pid,
-                python: Arc::clone(&worker.python),
+                process: Arc::clone(&worker.process),
                 since: Moment::now(),
                 completion: Arc::clone(&wake),
                 agent: req["agent"].as_str().map(str::to_owned),
@@ -485,7 +619,7 @@ impl Kernel {
             drop(done);
             // Even a buffered success cannot make a forcibly killed worker reusable.
             forced = watcher.join().unwrap_or(true);
-            ensure!(!forced, "abandoned cell did not stop after interrupt");
+            ensure!(!forced, "cell did not stop after interrupt");
             response
         });
         let mut reply = response.map_err(|error| {
@@ -502,17 +636,17 @@ impl Kernel {
             if !self.started() && cause.is_some() && !output.is_empty() {
                 return crate::session::refuse(
                     "worker_lost",
-                    format!("Python could not start and your code did not run.\n{output}"),
+                    format!("{} could not start and your code did not run.\n{output}", self.label()),
                 );
             }
             let mut message = format!(
-                "Python worker disconnected ({error:#}). Live state lost, next call starts fresh. No code was replayed"
+                "{} worker disconnected ({error:#}). Live state lost, next call starts fresh. No code was replayed", self.label()
             );
             if let Some(cause) = cause {
-                message = format!("{cause}. {message}");
+                message = format!("{}. {message}", cause.replacen("Python", self.label(), 1));
             }
             if !output.is_empty() {
-                message.push_str("\nLast output of Python and its subprocesses:\n");
+                message.push_str(&format!("\nLast output of {} and its subprocesses:\n", self.label()));
                 message.push_str(&output);
             }
             crate::session::refuse("worker_lost", message)
@@ -545,7 +679,7 @@ impl Kernel {
         client: &Stream,
         wake: &Stream,
         exit: &Handle,
-        control: &Stream,
+        control: &system::Control,
         jobs: &Jobs,
     ) -> bool {
         // A forked child can keep the other end of the control socket open
@@ -554,20 +688,28 @@ impl Kernel {
         let release = || {
             let _ = control.shutdown(Shutdown::Both);
         };
-        let Ok(closed) = ipc::wait_closed(&[client, wake], Some(exit), None) else {
-            return false;
+        // Optional kernels get a bounded grace period for both explicit
+        // interrupts and abandoned requests. A client still waiting for the
+        // interrupted cell must not hang forever in a blocked native call.
+        let optional = self.language != "python";
+        let tick = optional.then_some(Duration::from_millis(100));
+        let abandoned = loop {
+            let Ok(closed) = ipc::wait_closed(&[client, wake], Some(exit), tick) else {
+                return false;
+            };
+            if closed.streams[1] {
+                return false;
+            }
+            if closed.process {
+                release();
+                return false;
+            }
+            if closed.streams[0] || (optional && self.interrupted.load(Ordering::Acquire)) {
+                break closed.streams[0];
+            }
         };
-        if closed.streams[1] {
-            return false;
-        }
-        if closed.process {
-            release();
-            return false;
-        }
-        // A CLI exit, SDK timeout or cancelled MCP call closes the write
-        // half of exactly one socket. Allow Python to unwind first.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        if !self.interrupt(false, jobs) {
+        let deadline = Instant::now() + Duration::from_secs(if optional { 6 } else { 1 });
+        if abandoned && !self.interrupt(false, jobs) {
             return false;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -624,13 +766,25 @@ impl Kernel {
             return false;
         };
         self.interrupted.store(true, Ordering::Release);
+        if let Some(dir) = &cell.process.cancellation {
+            // Only Python runs supervisor-owned foreground jobs. Leave
+            // those alone when a different kernel receives an interrupt.
+            if force {
+                cell.process.stop_terminal();
+                let _ = process::kill_group(cell.pid);
+            } else if cell.armed {
+                // Failing to signal is covered by the watchdog above.
+                let _ = std::fs::File::create_new(dir.path().join("interrupt"));
+            }
+            return true;
+        }
         if force {
             let _ = process::kill_group(cell.pid);
         } else if cell.armed {
-            cell.python.alarm.interrupt(&cell.python, cell.can_wake);
+            cell.process.alarm.interrupt(&cell.process, cell.can_wake);
             // Supervised shell jobs are cancelled separately, and MCP servers
             // have process groups of their own.
-            end_children(cell.python.pid, cell.since);
+            end_children(cell.process.pid, cell.since);
         }
         // Keep this cell current until we have handled its shell job.
         jobs.interrupt_foreground();
@@ -651,7 +805,7 @@ impl Kernel {
             if let Some(cell) = active.as_ref()
                 && Arc::ptr_eq(&completion, &cell.completion)
             {
-                cell.python.alarm.nudge(&cell.python);
+                cell.process.alarm.nudge(&cell.process);
             }
         }
         true

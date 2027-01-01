@@ -1140,7 +1140,8 @@ def main():
         if signal.getsignal(signal.SIGURG) == signal.SIG_DFL:
             signal.signal(signal.SIGURG, _wake_for_interrupt)
         signal.signal(DEFERRED_INTERRUPT, _interrupt_later)
-    if "" not in sys.path and not os.environ.get("PYTHONSAFEPATH"):
+    language = os.environ.pop("IRIPPYBOX_WORKER", "python")
+    if language == "python" and "" not in sys.path and not os.environ.get("PYTHONSAFEPATH"):
         # The supervisor leaves this out at first, so that a project file such
         # as token.py cannot replace a standard-library module imported above.
         # Cells still import from the working directory, as with python -c.
@@ -1150,7 +1151,7 @@ def main():
         transport.set_inheritable(False)
         with transport.makefile("rb") as reader, transport.makefile("wb") as writer:
             channel = Channel(reader, writer)
-            worker = Worker(channel)
+            worker = Worker(channel) if language == "python" else JupyterWorker(channel, language)
             try:
                 while True:
                     try:
@@ -1171,7 +1172,8 @@ def main():
             finally:
                 # Nobody reads the output of cells any more.
                 sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
-                worker.runner.close()
+                if language == "python":
+                    worker.runner.close()
 
 
 if __name__ == "__main__":
