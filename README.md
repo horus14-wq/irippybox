@@ -59,19 +59,20 @@ reload the client. See [other clients and uninstall instructions](GUIDE.md#conne
 
 ## Languages
 
-**RC6** lets you choose a language per call. Python is the default. Each runtime starts on
-first use and keeps its variables while the session runs. JavaScript and TypeScript share
-one Node.js runtime. Other languages have separate variables and can exchange data through files.
+In **RC6**, use `irippybox exec --lang NAME` to choose a language for each call. Python is
+the default. Each runtime starts on first use and keeps its variables while the session runs.
+JavaScript and TypeScript share one Node.js runtime. Other languages have separate variables
+and can exchange data through files.
 
-| Language | Flag | What to know |
-|---|---|---|
-| Python | `--lang python` | Use built-in helpers like `bg()` and `jobs()` to manage shell jobs. |
-| JavaScript | `--lang js` | Node.js 22.13+ supports top-level `await`. |
-| TypeScript | `--lang ts` | Each cell gets a strict type check before it runs. |
-| Julia | `--lang julia` | Run IJulia locally without a notebook server. |
-| Rust | `--lang rust` | Evcxr compiles cells using your Rust toolchain. |
-| Go | `--lang go` | Go 1.26+ builds the iXGo worker. Import pure Go packages directly or [precompile Cgo packages](GUIDE.md#go-cells-and-compiled-packages). |
-| Mojo | `--lang mojo` | Experimental via mojokernel on Linux x86-64 and Apple silicon. |
+| `--lang` | Language and runtime |
+|---|---|
+| `python` | **Python** 3.11+ with `bg()` and `jobs()` helpers |
+| `js` | **JavaScript** on Node.js 22.13+ with top-level `await` |
+| `ts` | **TypeScript** on Node.js with strict type checking before each cell runs |
+| `julia` | **Julia** via IJulia without a notebook server |
+| `rust` | **Rust** via Evcxr with Cargo and rustc |
+| `go` | **Go** via iXGo (Go 1.26+ for setup) with [module imports and compiled Cgo packages](GUIDE.md#go-cells-and-compiled-packages) |
+| `mojo` | **Mojo** (experimental) via mojokernel on Linux x86-64 and Apple silicon |
 
 Run `irippybox doctor --languages` to check availability. Install only the runtimes you need.
 Here TypeScript creates a typed list and JavaScript joins its entries into `'parser, auth'`.
