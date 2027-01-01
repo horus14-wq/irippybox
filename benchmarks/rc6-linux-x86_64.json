@@ -1,0 +1,381 @@
+{
+  "binary": "irippybox 0.9.0-rc6 (build 2f1129bd)",
+  "os": "Linux",
+  "arch": "x86_64",
+  "runs": 3,
+  "warm_per_run": 7,
+  "languages": {
+    "python": {
+      "versions": {
+        "version": "3.14.4"
+      },
+      "samples": [
+        {
+          "cold_ms": 222.433,
+          "warm_ms": [
+            8.882,
+            10.927,
+            19.715,
+            8.539,
+            10.739,
+            8.796,
+            7.562
+          ],
+          "rss_mib": 34.2,
+          "processes": 2,
+          "interrupt_ms": 16.027,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 301.106,
+          "warm_ms": [
+            36.522,
+            13.157,
+            22.386,
+            26.758,
+            12.368,
+            24.037,
+            22.443
+          ],
+          "rss_mib": 34.26,
+          "processes": 2,
+          "interrupt_ms": 18.507,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 223.318,
+          "warm_ms": [
+            8.786,
+            8.559,
+            5.789,
+            9.56,
+            5.772,
+            6.09,
+            9.267
+          ],
+          "rss_mib": 34.28,
+          "processes": 2,
+          "interrupt_ms": 9.575,
+          "state_retained": true
+        }
+      ],
+      "median": {
+        "cold_ms": 223.318,
+        "rss_mib": 34.26,
+        "interrupt_ms": 16.027,
+        "warm_ms": 9.56
+      }
+    },
+    "javascript": {
+      "versions": {
+        "version": "26.5.0"
+      },
+      "samples": [
+        {
+          "cold_ms": 198.32,
+          "warm_ms": [
+            11.949,
+            13.835,
+            8.027,
+            7.884,
+            17.377,
+            16.685,
+            9.921
+          ],
+          "rss_mib": 68.84,
+          "processes": 2,
+          "interrupt_ms": 99.045,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 259.465,
+          "warm_ms": [
+            16.353,
+            11.269,
+            26.448,
+            8.991,
+            7.256,
+            13.439,
+            19.224
+          ],
+          "rss_mib": 68.66,
+          "processes": 2,
+          "interrupt_ms": 90.781,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 223.496,
+          "warm_ms": [
+            11.878,
+            14.176,
+            8.019,
+            10.612,
+            10.336,
+            12.502,
+            17.608
+          ],
+          "rss_mib": 68.82,
+          "processes": 2,
+          "interrupt_ms": 97.253,
+          "state_retained": true
+        }
+      ],
+      "median": {
+        "cold_ms": 223.496,
+        "rss_mib": 68.82,
+        "interrupt_ms": 97.253,
+        "warm_ms": 11.949
+      }
+    },
+    "typescript": {
+      "versions": {
+        "version": "6.0.3",
+        "node_version": "26.5.0"
+      },
+      "samples": [
+        {
+          "cold_ms": 1472.931,
+          "warm_ms": [
+            99.646,
+            27.628,
+            25.178,
+            28.292,
+            38.084,
+            44.012,
+            36.808
+          ],
+          "rss_mib": 268.93,
+          "processes": 2,
+          "interrupt_ms": 100.525,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 1893.532,
+          "warm_ms": [
+            38.175,
+            83.01,
+            41.026,
+            39.251,
+            40.6,
+            32.435,
+            29.511
+          ],
+          "rss_mib": 279.79,
+          "processes": 2,
+          "interrupt_ms": 94.191,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 1316.425,
+          "warm_ms": [
+            90.569,
+            30.036,
+            30.959,
+            26.511,
+            34.604,
+            37.251,
+            26.444
+          ],
+          "rss_mib": 276.33,
+          "processes": 2,
+          "interrupt_ms": 98.139,
+          "state_retained": true
+        }
+      ],
+      "median": {
+        "cold_ms": 1472.931,
+        "rss_mib": 276.33,
+        "interrupt_ms": 98.139,
+        "warm_ms": 36.808
+      }
+    },
+    "julia": {
+      "versions": {
+        "version": "1.13.6",
+        "jupyter_client": "8.10.0"
+      },
+      "samples": [
+        {
+          "cold_ms": 1905.873,
+          "warm_ms": [
+            24.643,
+            18.009,
+            13.811,
+            22.438,
+            15.937,
+            16.824,
+            13.775
+          ],
+          "rss_mib": 340.2,
+          "processes": 3,
+          "interrupt_ms": 490.225,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 2475.377,
+          "warm_ms": [
+            20.017,
+            11.902,
+            17.756,
+            13.306,
+            32.088,
+            11.255,
+            23.742
+          ],
+          "rss_mib": 340.21,
+          "processes": 3,
+          "interrupt_ms": 484.381,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 1976.283,
+          "warm_ms": [
+            13.643,
+            17.137,
+            14.432,
+            22.895,
+            16.194,
+            11.971,
+            12.484
+          ],
+          "rss_mib": 340.25,
+          "processes": 3,
+          "interrupt_ms": 428.082,
+          "state_retained": true
+        }
+      ],
+      "median": {
+        "cold_ms": 1976.283,
+        "rss_mib": 340.21,
+        "interrupt_ms": 484.381,
+        "warm_ms": 16.194
+      }
+    },
+    "rust": {
+      "versions": {
+        "version": "1.100.1",
+        "evcxr": "0.23.0",
+        "jupyter_client": "8.10.0"
+      },
+      "samples": [
+        {
+          "cold_ms": 19431.219,
+          "warm_ms": [
+            1079.939,
+            834.95,
+            1600.313,
+            1171.146,
+            856.062,
+            1009.341,
+            821.752
+          ],
+          "rss_mib": 578.81,
+          "processes": 4,
+          "interrupt_ms": 17.921,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 19186.765,
+          "warm_ms": [
+            1652.815,
+            1448.994,
+            1232.726,
+            1065.485,
+            1038.012,
+            1110.167,
+            1068.184
+          ],
+          "rss_mib": 609.39,
+          "processes": 4,
+          "interrupt_ms": 22.319,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 11152.695,
+          "warm_ms": [
+            1094.868,
+            761.341,
+            747.309,
+            749.596,
+            683.174,
+            644.599,
+            688.726
+          ],
+          "rss_mib": 621.81,
+          "processes": 4,
+          "interrupt_ms": 18.403,
+          "state_retained": true
+        }
+      ],
+      "median": {
+        "cold_ms": 19186.765,
+        "rss_mib": 609.39,
+        "interrupt_ms": 18.403,
+        "warm_ms": 1038.012
+      }
+    },
+    "mojo": {
+      "versions": {
+        "version": "0.26.1.0",
+        "mojokernel": "26.1.0.post4",
+        "jupyter_client": "8.10.0"
+      },
+      "samples": [
+        {
+          "cold_ms": 14473.49,
+          "warm_ms": [
+            6268.722,
+            6237.112,
+            6098.366,
+            6055.685,
+            6740.524,
+            6751.019,
+            5981.462
+          ],
+          "rss_mib": 808.39,
+          "processes": 7,
+          "interrupt_ms": 1028.356,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 8579.212,
+          "warm_ms": [
+            1776.324,
+            1661.501,
+            1654.483,
+            1665.413,
+            1643.327,
+            1647.771,
+            1804.266
+          ],
+          "rss_mib": 458.35,
+          "processes": 7,
+          "interrupt_ms": 1024.967,
+          "state_retained": true
+        },
+        {
+          "cold_ms": 7357.235,
+          "warm_ms": [
+            1639.725,
+            1576.769,
+            1639.964,
+            1591.981,
+            1648.91,
+            1570.504,
+            1613.317
+          ],
+          "rss_mib": 459.58,
+          "processes": 7,
+          "interrupt_ms": 1028.536,
+          "state_retained": true
+        }
+      ],
+      "median": {
+        "cold_ms": 8579.212,
+        "rss_mib": 459.58,
+        "interrupt_ms": 1028.356,
+        "warm_ms": 1661.501
+      }
+    }
+  }
+}
