@@ -28,7 +28,8 @@ runtime library dependencies. Rust uses Serde, serde_json and getrandom.
 ## Select a language
 
 Python is the default. All four clients can execute, inspect, interrupt and reset a
-specific kernel. JavaScript and TypeScript share one Node process. Julia, Rust and
+specific kernel. JavaScript and TypeScript share one Node process. Go uses
+[iXGo with optional compiled packages](../GUIDE.md#go-cells-and-compiled-packages). Julia, Rust and
 experimental Mojo each have a separate Jupyter kernel. Run `irippybox doctor --languages`
 and preview any missing dependencies with `irippybox setup --lang NAME`. See the
 [runtime guide](../GUIDE.md#optional-languages) for installation and interrupt behavior.

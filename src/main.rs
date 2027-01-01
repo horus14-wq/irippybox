@@ -252,7 +252,7 @@ enum Action {
     Sdk,
     /// Check the session configuration or inspect optional runtimes.
     Doctor {
-        /// Check all six languages, including the TypeScript compiler.
+        /// Check all seven languages, including the TypeScript compiler.
         #[arg(long, conflicts_with = "language")]
         languages: bool,
         /// Check just one language.
@@ -263,6 +263,9 @@ enum Action {
     Setup {
         #[arg(long = "lang", value_parser = kernel::LANGUAGES)]
         language: String,
+        /// Compile a package into this folder's Go worker. Repeat for the full set.
+        #[arg(long = "package", value_name = "PATH")]
+        packages: Vec<String>,
         /// Download and configure the missing runtime in a private user directory.
         #[arg(long)]
         apply: bool,
@@ -401,20 +404,24 @@ fn run() -> Result<ExitCode> {
             language,
         } => {
             let result = if languages || language.is_some() {
-                languages::run(language.as_deref(), languages::Mode::Check)
+                languages::run(language.as_deref(), languages::Mode::Check, &[])
             } else {
                 provision::doctor(&name)
             };
             return display(result.unwrap_or_else(session::error), cli.json);
         }
-        Action::Setup { language, apply } => {
+        Action::Setup {
+            language,
+            apply,
+            packages,
+        } => {
             let mode = if apply {
                 languages::Mode::Apply
             } else {
                 languages::Mode::Preview
             };
             return display(
-                languages::run(Some(&language), mode).unwrap_or_else(session::error),
+                languages::run(Some(&language), mode, &packages).unwrap_or_else(session::error),
                 cli.json,
             );
         }

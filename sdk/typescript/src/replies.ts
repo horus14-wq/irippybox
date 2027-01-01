@@ -43,6 +43,8 @@ export interface LanguageInfo {
   jupyter_client?: string;
   evcxr?: string;
   mojokernel?: string;
+  ixgo?: string;
+  packages?: string[];
   node?: string;
   node_version?: string;
   reason?: string;

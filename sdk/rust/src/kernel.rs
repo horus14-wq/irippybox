@@ -15,6 +15,8 @@ pub enum Language {
     Julia,
     /// Evcxr.
     Rust,
+    /// iXGo with optional compiled packages.
+    Go,
     /// Experimental mojokernel support.
     Mojo,
 }
@@ -28,6 +30,7 @@ impl Language {
             Self::TypeScript => "typescript",
             Self::Julia => "julia",
             Self::Rust => "rust",
+            Self::Go => "go",
             Self::Mojo => "mojo",
         }
     }

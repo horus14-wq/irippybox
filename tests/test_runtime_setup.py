@@ -48,7 +48,8 @@ class RuntimeTests(unittest.TestCase):
     def test_diagnostics_report_missing_languages_without_installing(self):
         self.assertNotIn("languages", self.call("doctor"))
         all_languages = self.call("doctor", "--languages", ok=False)["languages"]
-        self.assertEqual(set(all_languages), {"python", "javascript", "typescript", "julia", "rust", "mojo"})
+        self.assertEqual(set(all_languages), {"python", "javascript", "typescript", "julia", "rust", "go", "mojo"})
+        self.assertIn("setup --lang go --apply", all_languages["go"]["hint"])
         self.assertEqual(all_languages["python"]["version"], ".".join(map(str, sys.version_info[:3])))
         self.assertFalse(all_languages["javascript"]["available"])
         self.assertIn("setup --lang javascript --apply", all_languages["javascript"]["hint"])
@@ -64,6 +65,20 @@ class RuntimeTests(unittest.TestCase):
                 self.assertIn("Node.js", preview["plan"][0])
                 if name == "ts":
                     self.assertIn("TypeScript", preview["plan"][1])
+        self.assertFalse(self.runtimes.exists())
+
+    def test_go_setup_requires_explicit_packages_and_apply(self):
+        program(self.cwd / "go", 'open("ran", "w").close()')
+        args = ("setup", "--lang", "go", "--package", "./native")
+        plan = self.call(*args, "--package", "example.org/driver")
+        self.assertFalse(plan["applied"] or plan["changed"])
+        self.assertIn("./native, example.org/driver", plan["text"])
+        for invalid in ("./...", "std", "all", "cmd", "example.org/name@latest", ""):
+            self.call(*args, f"--package={invalid}", ok=False)
+        self.call("setup", "--lang", "js", "--package", "./native", ok=False)
+        with patch.dict(self.env, IRIPPYBOX_PROFILE="restricted"):
+            self.call(*args, "--apply", ok=False)
+        self.assertFalse((self.cwd / "ran").exists())
         self.assertFalse(self.runtimes.exists())
 
     def test_working_python_is_kept(self):
@@ -183,7 +198,7 @@ class InstallerTests(unittest.TestCase):
         self.root.mkdir()
         # Mirror the embedded program and supply only local fixture URLs.
         self.tools = {"__name__": "offline"}
-        for filename in ("installer.py", "languages.py"):
+        for filename in ("installer.py", "go_setup.py", "languages.py"):
             source = (ROOT / "python" / filename).read_text(encoding="utf-8")
             exec(compile(source, filename, "exec"), self.tools)
         self.tools["check"] = lambda *args: {"available": True}

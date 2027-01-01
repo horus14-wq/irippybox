@@ -31,6 +31,9 @@ Optional languages require developer mode. Use trusted executables, compiler pac
 Jupyter kernelspecs and package sources. Language setup only installs dependencies with
 `--apply`. Direct downloads are checked against the digests embedded in the CLI. Python,
 Julia and Cargo package installation can run third-party code as your user.
+Only build Go workers from trusted modules and dependencies. A linked package's
+`init` functions run when that folder's worker starts, before the first cell.
+Go diagnostics read the installed metadata without starting the worker.
 
 Other processes of the same user can reach that user's sessions. This is a known limit and
 not a vulnerability. The [guide](GUIDE.md#execution-profiles) describes the restricted

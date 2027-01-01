@@ -70,10 +70,21 @@ class ProtocolTests(unittest.TestCase):
         for name in ("execute", "inspect", "interrupt", "reset"):
             language = tools[name]["inputSchema"]["properties"]["language"]
             self.assertEqual(language["default"], "python")
-            self.assertTrue({"julia", "mojo", "rust", "javascript", "typescript"} <= set(language["enum"]))
+            self.assertTrue({"julia", "mojo", "rust", "go", "javascript", "typescript"} <= set(language["enum"]))
         self.assertTrue(replies[2]["result"]["isError"])
         self.assertFalse((self.cwd / "ran").exists())
         self.assertEqual(replies[3]["result"]["content"][0]["text"].strip(), "42")
+
+    @unittest.skipUnless(os.environ.get("IRIPPYBOX_TEST_GO"), "run scripts/check-go.sh")
+    def test_go_execution(self):
+        def go(index, tool, **args):
+            return request(index, "tools/call", modern_params(name=tool, arguments={"language": "go", **args}))
+
+        replies = self.exchange(go(1, "execute", code="n := 41"),
+                                go(2, "execute", code="n+1"),
+                                go(3, "inspect", name="n"))
+        self.assertEqual(replies[2]["result"]["content"][0]["text"].strip(), "42")
+        self.assertEqual(replies[3]["result"]["content"][0]["text"].strip(), "41")
 
     def test_legacy_handshake_and_tool_catalog_for_all_versions(self):
         for version in LEGACY:

@@ -1,5 +1,5 @@
-//! Node cannot adopt an inherited Winsock handle as a net.Socket on
-//! Windows. Use a local, single-client named pipe and verify its peer
+//! Go and Node.js use a local, single-client named pipe on
+//! Windows. Verify that the worker opened the other end
 //! before sending any code. Ordinary stdout and stderr remain separate.
 use super::{PIPE_BYTES, owned};
 use crate::ipc::Stream;
@@ -22,21 +22,21 @@ use windows_sys::Win32::System::Pipes::{
 
 pub enum Control {
     Socket(Stream),
-    Node(File),
+    Pipe(File),
 }
 
 impl Control {
     pub fn try_clone(&self) -> io::Result<Self> {
         match self {
             Self::Socket(socket) => socket.try_clone().map(Self::Socket),
-            Self::Node(pipe) => pipe.try_clone().map(Self::Node),
+            Self::Pipe(pipe) => pipe.try_clone().map(Self::Pipe),
         }
     }
 
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match self {
             Self::Socket(socket) => socket.shutdown(how),
-            Self::Node(pipe) => {
+            Self::Pipe(pipe) => {
                 // SAFETY: the server handle is borrowed for the call.
                 if unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) } == 0 {
                     return Err(io::Error::last_os_error());
@@ -51,7 +51,7 @@ impl Read for Control {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Socket(socket) => socket.read(buf),
-            Self::Node(pipe) => pipe.read(buf),
+            Self::Pipe(pipe) => pipe.read(buf),
         }
     }
 }
@@ -60,14 +60,14 @@ impl Write for Control {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Socket(socket) => socket.write(buf),
-            Self::Node(pipe) => pipe.write(buf),
+            Self::Pipe(pipe) => pipe.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Socket(socket) => socket.flush(),
-            Self::Node(pipe) => pipe.flush(),
+            Self::Pipe(pipe) => pipe.flush(),
         }
     }
 }
@@ -89,7 +89,7 @@ fn connect(pipe: &File, child: &mut Child) -> io::Result<()> {
         }
         if let Some(exit) = child.try_wait()? {
             return Err(io::Error::other(format!(
-                "Node.js exited during startup ({exit})"
+                "worker exited during startup ({exit})"
             )));
         }
         if Instant::now() >= deadline {
@@ -115,7 +115,7 @@ fn connect(pipe: &File, child: &mut Child) -> io::Result<()> {
 
 pub fn start(mut command: Command) -> io::Result<(Child, File)> {
     let number = u128::from_ne_bytes(crate::files::random()?);
-    let name = format!(r"\\.\pipe\irippybox-node-{number:032x}");
+    let name = format!(r"\\.\pipe\irippybox-control-{number:032x}");
     // SAFETY: the name is NUL-terminated, the new handle uses the process
     // default security descriptor and is never inherited.
     let pipe = File::from(owned(unsafe {
@@ -130,7 +130,7 @@ pub fn start(mut command: Command) -> io::Result<(Child, File)> {
             null(),
         )
     })?);
-    command.env("IRIPPYBOX_NODE_PIPE", name);
+    command.env("IRIPPYBOX_PIPE", name);
     let mut child = crate::spawn_child(command)?;
     if let Err(error) = connect(&pipe, &mut child) {
         process::kill_session(child.id() as Pid);

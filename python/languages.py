@@ -118,6 +118,8 @@ def check(language, active, spec_source):
             info = node_info(active)
         elif language == "typescript":
             info = compiler_info(active, node_info(active))
+        elif language == "go":
+            info = go_info(active)
         else:
             info = jupyter_info(language, active, spec_source)
         return {"available": True, **info}
@@ -129,6 +131,9 @@ def check(language, active, spec_source):
                 hint = "Correct or unset IRIPPYBOX_NODE"
             elif language == "typescript" and "IRIPPYBOX_TYPESCRIPT" in os.environ and "compiler" in reason:
                 hint = "Correct or unset IRIPPYBOX_TYPESCRIPT"
+        elif language == "go":
+            if not shutil.which("go"):
+                hint = f"Install Go 1.26+ on PATH, then run {hint}"
         else:
             key = f"IRIPPYBOX_{language.upper()}_KERNEL"
             if key in os.environ:
@@ -149,6 +154,10 @@ def describe(name, info):
         details.append(f"Node.js {info['node_version']}")
     if "evcxr" in info:
         details.append(f"Evcxr {info['evcxr']}")
+    if "ixgo" in info:
+        details.append(f"iXGo {info['ixgo']}")
+        if info["packages"]:
+            details.append("compiled packages " + ", ".join(info["packages"]))
     if "mojokernel" in info:
         details.append(f"mojokernel {info['mojokernel']}")
     return f"{name:<12} {source:<8} " + "  ".join(filter(None, details))
@@ -164,7 +173,14 @@ def main(request):
     reply = {"ok": ready, "languages": reports, "directory": request["root"]}
     if mode != "check":
         reply.update(changed=request["installed_python"], applied=False, plan=[])
-        if ready:
+        if selected == "go":
+            try:
+                lines = go_setup(request, active, reply)
+                reply["ok"] = True
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                reply["ok"] = False
+                lines.append(f"Setup failed. {error}")
+        elif ready:
             lines.append("Python installed." if request["installed_python"] else "Already available. No changes needed.")
         else:
             try:

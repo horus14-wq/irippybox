@@ -29,6 +29,7 @@ def node_available():
 NODE = node_available()
 requires_node = unittest.skipUnless(NODE, "Node.js 22.13+")
 requires_ts = unittest.skipUnless(NODE and TYPESCRIPT.exists(), "Node.js and the TypeScript compiler API")
+requires_go = unittest.skipUnless(os.environ.get("IRIPPYBOX_TEST_GO"), "run scripts/check-go.sh")
 
 
 class LanguageTests(unittest.TestCase):
@@ -83,6 +84,118 @@ class LanguageTests(unittest.TestCase):
                                  cwd=self.cwd, capture_output=True)
         self.assertNotEqual(invalid.returncode, 0)
         self.assertFalse(Path(self.cwd, "ran").exists())
+
+    @requires_go
+    def test_go(self):
+        self.call("exec", "x = 777")
+        report = self.request("doctor", "--lang", "go")["languages"]["go"]
+        self.assertEqual(report["packages"], [])
+        self.assertTrue(report["ixgo"])
+        self.assertFalse(self.request("setup", "--lang", "go", "--apply")["changed"])
+        code = '''import (
+            "fmt"
+            "os"
+            "strings"
+        )
+        x := 40
+        fmt.Println("hello")
+        x + 2 // trailing comment'''
+        self.assertEqual(self.call("exec", "--lang", "go", code), "hello\n42")
+        self.assertEqual(self.call("exec", "--lang", "go", 'fmt.Printf("%d", x)'), "40")
+        self.assertIn("var x", self.call("inspect", "--lang", "go"))
+        self.assertEqual(self.call("inspect", "--lang", "go", "x"), "40")
+        self.call("inspect", "--lang", "go", "x++;x", ok=False)
+        self.assertIn("boom", self.call("exec", "--lang", "go", 'panic("boom")', ok=False))
+        self.call("exec", "--lang", "go", 'x = "no"', ok=False)
+        huge = self.request("exec", "--lang", "go", 'strings.Repeat("界", 50000)')
+        self.assertTrue(huge["truncated"])
+        self.assertNotIn("\ufffd", huge["text"])
+        native = self.request("exec", "--lang", "go", 'fmt.Print(strings.Repeat("z", 100000), "END")')
+        self.assertTrue(native["truncated"])
+        self.assertTrue(native["text"].endswith("END"))
+        # A replay of this call would recreate a marker removed by the test.
+        self.call("exec", "--lang", "go", 'os.WriteFile("once", nil, 0600)')
+        marker = Path(self.cwd, "once")
+        marker.unlink()
+        with self.running("go", 'os.WriteFile("ready", nil, 0600); for {}') as pending:
+            self.interrupt(pending, "go")
+        self.assertEqual(self.call("exec", "--lang", "go", "x+2"), "42")
+        self.assertFalse(marker.exists())
+        self.call("reset", "--lang", "go")
+        self.call("exec", "--lang", "go", "x", ok=False)
+        self.assertEqual(self.call("exec", "x"), "777")
+
+    @requires_go
+    def test_go_module(self):
+        root = Path(self.cwd)
+        (root / "go.mod").write_text("module example.org/demo\n\ngo 1.26.0\n")
+        (root / "go-calc").mkdir()
+        (root / "go-calc" / "calc.go").write_text("package calc\nfunc Twice(x int) int {return x*2}\n")
+        code = 'import "example.org/demo/go-calc"; n := 21; calc.Twice(n)'
+        self.assertEqual(self.call("exec", "--lang", "go", code), "42")
+        self.assertEqual(self.call("exec", "--lang", "go", "calc.Twice(n+1)"), "44")
+
+    @unittest.skipUnless(os.environ.get("IRIPPYBOX_TEST_CGO"), "requires a working C compiler")
+    def test_go_compiled_packages(self):
+        root = Path(self.cwd)
+        sdk = "github.com/horus14-wq/irippybox/sdk/go"
+        mod = (f"module example.org/demo\n\ngo 1.26.0\n\nrequire {sdk} v0.0.0\n"
+               f'replace {sdk} => "{(ROOT / "sdk/go").as_posix()}"\n')
+        (root / "go.mod").write_text(mod)
+        (root / "native").mkdir()
+        src = root / "native" / "counter.go"
+        source = '''package native
+// static int add(int x, int y) { return x+y; }
+import "C"
+import "os"
+func init() { os.WriteFile("initialized", nil, 0600) }
+type Counter struct { n int }
+func New(n int) *Counter {return &Counter{n:n}}
+func (c *Counter) Add(x int) int {
+    c.n=int(C.add(C.int(c.n),C.int(x)))
+    return c.n
+}
+'''
+        src.write_text(source)
+        setup = ("setup", "--lang", "go", "--package", "./native", "--package", sdk)
+        self.call("exec", "--lang", "go", "x:=41")
+        self.assertFalse(self.request(*setup)["changed"])
+        first = self.request(*setup, "--apply")
+        self.assertTrue(first["ok"] and first["changed"], first)
+        packages = ["example.org/demo/native", sdk]
+        self.assertEqual(first["languages"]["go"]["packages"], packages)
+        self.assertFalse(self.request(*setup, "--apply")["changed"])
+        old = self.request("doctor", "--lang", "go")["languages"]["go"]
+        self.assertEqual(old["packages"], packages)
+        self.assertFalse((root / "initialized").exists())
+        self.assertEqual(self.call("exec", "--lang", "go", "x+1"), "42")
+        self.call("reset", "--lang", "go")
+        self.call("exec", "--lang", "go", 'import "example.org/demo/native"; c:=native.New(40)')
+        self.assertTrue((root / "initialized").is_file())
+        self.assertEqual(self.call("exec", "--lang", "go", f'import "{sdk}"; irippybox.Go'), "go")
+        self.assertEqual(self.call("exec", "--lang", "go", "c.Add(2)"), "42")
+        with self.running("go", 'import "os"; os.WriteFile("ready",nil,0600); for {}') as pending:
+            self.interrupt(pending, "go")
+        self.assertEqual(self.call("exec", "--lang", "go", "c.Add(1)"), "43")
+        src.write_text("bad go code")
+        failed = self.request(*setup, "--apply")
+        self.assertFalse(failed["ok"] or failed["changed"] or failed["applied"], failed)
+        self.assertEqual(self.request("doctor", "--lang", "go")["languages"]["go"], old)
+        src.write_text(source.replace("return x+y;", "return x+y+1;"))
+        rebuilt = self.request(*setup, "--apply")
+        self.assertTrue(rebuilt["ok"] and rebuilt["changed"], rebuilt)
+        self.assertEqual(self.call("exec", "--lang", "go", "c.Add(1)"), "44")
+        self.call("reset", "--lang", "go")
+        code = 'import "example.org/demo/native"; native.New(39).Add(2)'
+        self.assertEqual(self.call("exec", "--lang", "go", code), "42")
+        other = json.loads(subprocess.check_output(
+            [BINARY, "--json", "doctor", "--lang", "go"], env=self.env, cwd=root / "native"))
+        self.assertEqual(other["languages"]["go"]["packages"], [])
+        self.assertEqual((root / "go.mod").read_text(), mod)
+        self.assertFalse((root / "go.sum").exists())
+        plain = self.request("setup", "--lang", "go", "--apply")
+        self.assertTrue(plain["ok"] and plain["changed"], plain)
+        self.assertEqual(plain["languages"]["go"]["packages"], [])
 
     @requires_ts
     def test_node_shares_js_ts_and_isolates_python(self):

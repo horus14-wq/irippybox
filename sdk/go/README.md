@@ -90,6 +90,9 @@ those strings and other command arguments.
 
 Select a kernel without changing the default Python interpreter. JavaScript and
 TypeScript share Node. Julia, Rust and experimental Mojo run in separate kernels.
+Use `s.Kernel(irippybox.Go)` for Go after `irippybox setup --lang go --apply`.
+The Go worker uses iXGo and can include compiled packages. The SDK itself
+does not require the worker to run other languages.
 Inside the example's `run` function, use the same session and context.
 
 ```go
@@ -109,7 +112,7 @@ fmt.Println(answer) // 42
 
 The handle also supports `Inspect`, `Interrupt`, `Reset` and `ExecuteResult`.
 Check `Interrupted` and `StateLost` on failed cells. `s.Languages(ctx)` returns
-a report for all six runtimes, including unavailable entries on a command error.
+a report for all seven languages, including unavailable entries on a command error.
 
 ## Sessions and cancellation
 

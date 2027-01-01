@@ -14,6 +14,7 @@ const (
 	TypeScript Language = "typescript"
 	Julia      Language = "julia"
 	Rust       Language = "rust"
+	Go         Language = "go"
 	Mojo       Language = "mojo"
 )
 
@@ -34,7 +35,7 @@ func kernelCall[T interface{ common() Reply }](ctx context.Context, k Kernel, in
 		if command != "doctor" {
 			return call[T](ctx, k.session, input, command, args...)
 		}
-	case JavaScript, TypeScript, Julia, Rust, Mojo, "js", "ts":
+	case JavaScript, TypeScript, Julia, Rust, Go, Mojo, "js", "ts":
 	default:
 		var zero T
 		return zero, errors.New("unknown irippybox language")
@@ -73,19 +74,21 @@ func (k Kernel) Reset(ctx context.Context) (Reply, error) {
 
 // LanguageInfo describes an available runtime or what is missing.
 type LanguageInfo struct {
-	Available     bool   `json:"available"`
-	Path          string `json:"path"`
-	Version       string `json:"version"`
-	Managed       bool   `json:"managed"`
-	Kernel        string `json:"kernel"`
-	Adapter       string `json:"adapter"`
-	JupyterClient string `json:"jupyter_client"`
-	Evcxr         string `json:"evcxr"`
-	Mojokernel    string `json:"mojokernel"`
-	Node          string `json:"node"`
-	NodeVersion   string `json:"node_version"`
-	Reason        string `json:"reason"`
-	Hint          string `json:"hint"`
+	Available     bool     `json:"available"`
+	Path          string   `json:"path"`
+	Version       string   `json:"version"`
+	Managed       bool     `json:"managed"`
+	Kernel        string   `json:"kernel"`
+	Adapter       string   `json:"adapter"`
+	JupyterClient string   `json:"jupyter_client"`
+	Evcxr         string   `json:"evcxr"`
+	IXGo          string   `json:"ixgo"`
+	Packages      []string `json:"packages"`
+	Mojokernel    string   `json:"mojokernel"`
+	Node          string   `json:"node"`
+	NodeVersion   string   `json:"node_version"`
+	Reason        string   `json:"reason"`
+	Hint          string   `json:"hint"`
 }
 
 // LanguageReport includes unavailable runtimes even when err is a CommandError.

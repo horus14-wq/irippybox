@@ -51,6 +51,8 @@ and shared sessions.
 
 RC6 adds `language=` to `execute`, `execute_result`, `inspect`, `interrupt` and
 `reset`. The default is Python. JavaScript and TypeScript share variables.
+After `irippybox setup --lang go --apply`, use `session.execute("n := 40", language="go")`
+and `session.execute("n+2", language="go")` to use a persistent iXGo worker.
 Julia, Rust and experimental Mojo run in separate kernels. Use `session.languages()`
 for all runtimes, or select one. Async clients await the same methods.
 

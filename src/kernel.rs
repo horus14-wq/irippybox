@@ -21,17 +21,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
-pub const LANGUAGES: [&str; 8] = [
+pub const LANGUAGES: [&str; 9] = [
     "python",
     "julia",
     "rust",
+    "go",
     "mojo",
     "javascript",
     "typescript",
     "js",
     "ts",
 ];
-pub const BACKENDS: [&str; 5] = ["python", "julia", "rust", "mojo", "node"];
+pub const BACKENDS: [&str; 6] = ["python", "julia", "rust", "go", "mojo", "node"];
 pub fn backend(language: &str) -> &str {
     match language {
         "js" | "ts" | "javascript" | "typescript" => "node",
@@ -260,7 +261,11 @@ impl Worker {
             None
         };
         let info_guest = info.as_ref().map(|(_, guest)| guest);
-        let mut cmd = if language == "node" {
+        let mut cmd = if language == "go" {
+            let mut cmd = crate::languages::go()?;
+            cmd.stdin(std::process::Stdio::null());
+            cmd
+        } else if language == "node" {
             let mut cmd = crate::languages::node()?;
             cmd.args(["--input-type=commonjs", "-e", NODE_WORKER])
                 .stdin(std::process::Stdio::null());
@@ -295,12 +300,14 @@ impl Worker {
             cmd.env("IRIPPYBOX_INTERRUPT", dir.path().join("interrupt"));
             Some(dir)
         };
-        let (mut child, output, alarm, server) = system::start(cmd, info_guest, language == "node")
-            .context(if language == "node" {
-                "cannot start Node.js, check IRIPPYBOX_NODE"
-            } else {
-                "cannot start Python, check IRIPPYBOX_PYTHON"
-            })?;
+        let (mut child, output, alarm, server) =
+            system::start(cmd, info_guest, matches!(language, "node" | "go")).context(
+                match language {
+                    "node" => "cannot start Node.js, check IRIPPYBOX_NODE",
+                    "go" => "cannot start Go, run irippybox setup --lang go --apply",
+                    _ => "cannot start Python, check IRIPPYBOX_PYTHON",
+                },
+            )?;
         let started = child.id() as Pid;
         let identity = (|| -> Result<Pid> {
             if let Some((reader, writer)) = info {
@@ -487,6 +494,7 @@ impl Kernel {
     pub fn label(&self) -> &'static str {
         match self.language {
             "rust" => "Rust",
+            "go" => "Go",
             "julia" => "Julia",
             "mojo" => "Mojo",
             "node" => "Node.js",
@@ -663,14 +671,24 @@ impl Kernel {
             output.drain();
             if let Some((native, missing)) = output.take().filter(|(text, _)| !text.is_empty()) {
                 let text = reply["text"].as_str().unwrap_or_default();
-                let gap = if text.is_empty() || text.ends_with('\n') {
-                    ""
+                if self.language == "go" {
+                    // All Go output, including fmt.Print, goes to this pipe.
+                    // The control frame carries just the final value or error.
+                    reply["text"] = json!(if text.is_empty() {
+                        native
+                    } else {
+                        format!("{native}\n{text}")
+                    });
                 } else {
-                    "\n"
-                };
-                reply["text"] = json!(format!(
-                    "{text}{gap}[Output of subprocesses and native code]\n{native}"
-                ));
+                    let gap = if text.is_empty() || text.ends_with('\n') {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                    reply["text"] = json!(format!(
+                        "{text}{gap}[Output of subprocesses and native code]\n{native}"
+                    ));
+                }
                 if missing {
                     reply["truncated"] = json!(true);
                 }

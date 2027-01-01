@@ -67,7 +67,7 @@ pub type Control = Stream;
 pub fn start(
     mut command: Command,
     info: Option<&Stream>,
-    _node: bool,
+    _named_pipe: bool,
 ) -> io::Result<(Child, Pipe, Alarm, Control)> {
     let (server, guest) = ipc::pair()?;
     let fd = guest.as_raw_fd();

@@ -32,6 +32,7 @@ CELLS = {
     "javascript": ("const n = 40", "n + 2", NODE_LOOP),
     "typescript": ("const n: number = 40", "n + 2", NODE_LOOP),
     "julia": ("n = 40", "n + 2", 'write("ready", "ok"); sleep(120)'),
+    "go": ("n := 40", "n + 2", 'import "os"\nos.WriteFile("ready", []byte("ok"), 0600)\nfor {}'),
     "rust": ("let n = 40;", "n + 2",
              'std::fs::write("ready", "ok").unwrap(); '
              'while !std::path::Path::new(env!("IRIPPYBOX_INTERRUPT")).exists() {'
@@ -143,7 +144,7 @@ def measure(binary, languages, runs, warm):
             if not reply["ok"]:
                 raise RuntimeError(reply["text"])
             info = reply["languages"][language]
-            versions = {key: info[key] for key in ("version", "node_version", "evcxr", "mojokernel",
+            versions = {key: info[key] for key in ("version", "node_version", "evcxr", "ixgo", "mojokernel",
                                                     "jupyter_client") if key in info}
             result["languages"][language] = {"versions": versions, "samples": []}
     for index in range(runs):

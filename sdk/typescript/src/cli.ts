@@ -37,7 +37,7 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
-const languages = ["python", "javascript", "typescript", "js", "ts", "julia", "rust", "mojo"] as const;
+const languages = ["python", "javascript", "typescript", "js", "ts", "julia", "rust", "go", "mojo"] as const;
 export type Language = typeof languages[number];
 
 export function languageArgs(language?: Language): string[] {

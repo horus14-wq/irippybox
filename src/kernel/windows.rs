@@ -1,10 +1,10 @@
 //! How Windows starts, reads and interrupts the worker.
 use super::WorkerProcess;
-#[path = "windows_node.rs"]
-mod node;
+#[path = "windows_pipe.rs"]
+mod named_pipe;
 use crate::ipc::Stream;
 use crate::process::{self, Handle};
-pub use node::Control;
+pub use named_pipe::Control;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -181,14 +181,14 @@ impl Alarm {
 pub fn start(
     mut command: Command,
     _info: Option<&Stream>,
-    node: bool,
+    named_pipe: bool,
 ) -> io::Result<(Child, Pipe, Alarm, Control)> {
     let alarm = event(false)?;
     let (output, writer) = Pipe::new()?;
     command.stdout(writer.try_clone()?).stderr(writer);
-    if node {
-        let (child, pipe) = node::start(command)?;
-        return Ok((child, output, Alarm(alarm), Control::Node(pipe)));
+    if named_pipe {
+        let (child, pipe) = named_pipe::start(command)?;
+        return Ok((child, output, Alarm(alarm), Control::Pipe(pipe)));
     }
     let (server, guest) = crate::ipc::pair()?;
     let shared = [

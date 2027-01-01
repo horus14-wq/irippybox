@@ -31,6 +31,21 @@ impl Drop for Workspace {
 }
 
 #[test]
+fn go_uses_a_compiled_worker_when_available() -> Result<()> {
+    let dir = Workspace::new()?;
+    let session = dir.session().build()?;
+    let go = session.kernel(Language::Go);
+    let report = match go.doctor() {
+        Err(Error::Rejected(reply)) if reply.languages.contains_key("go") => return Ok(()),
+        result => result?,
+    };
+    assert!(report.languages["go"].ixgo.is_some());
+    assert_eq!(go.execute("x := 21; x * 2")?, "42");
+    assert_eq!(go.inspect(Some("x"))?.text, "21");
+    Ok(())
+}
+
+#[test]
 fn language_handles_share_only_the_selected_kernel() -> Result<()> {
     let dir = Workspace::new()?;
     let session = dir.session().build()?;

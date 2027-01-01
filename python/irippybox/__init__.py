@@ -122,6 +122,8 @@ class LanguageInfo(TypedDict, total=False):
     jupyter_client: str
     evcxr: str
     mojokernel: str
+    ixgo: str
+    packages: list[str]
     node: str
     node_version: str
     reason: str

@@ -9,10 +9,10 @@ async function serve() {
   const { createInterface } = require('node:readline')
   const { inspect } = require('node:util')
   const control = process.platform === 'win32'
-    ? createConnection(process.env.IRIPPYBOX_NODE_PIPE)
+    ? createConnection(process.env.IRIPPYBOX_PIPE)
     : new Socket({ fd: Number(process.env.IRIPPYBOX_FD) })
   delete process.env.IRIPPYBOX_FD
-  delete process.env.IRIPPYBOX_NODE_PIPE
+  delete process.env.IRIPPYBOX_PIPE
   const flag = process.env.IRIPPYBOX_INTERRUPT
   const lines = createInterface({ input: control })[Symbol.asyncIterator]()
   const send = value => control.write(JSON.stringify(value) + '\n')

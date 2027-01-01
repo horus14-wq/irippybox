@@ -70,6 +70,9 @@ func TestLanguageSelection(t *testing.T) {
 printf '%s\n' '{"ok":true,"text":"42"}'
 `)
 	ctx := context.Background()
+	if _, err := s.Kernel(irippybox.Go).Execute(ctx, "n := 42"); err != nil {
+		t.Fatal(err)
+	}
 	k := s.Kernel(irippybox.Rust)
 	if value, err := k.Execute(ctx, "let x = 42;"); err != nil || value != "42" {
 		t.Fatal(value, err)
@@ -94,7 +97,8 @@ printf '%s\n' '{"ok":true,"text":"42"}'
 	}
 	args, err := os.ReadFile(filepath.Join(dir, "args"))
 	prefix := "--session=-owner\n--json\n"
-	want := prefix + "exec\n--lang\nrust\n-\n" + prefix + "inspect\n--lang\nrust\n--\n-x\n" +
+	want := prefix + "exec\n--lang\ngo\n-\n" +
+		prefix + "exec\n--lang\nrust\n-\n" + prefix + "inspect\n--lang\nrust\n--\n-x\n" +
 		prefix + "interrupt\n--lang\nrust\n" + prefix + "reset\n--lang\nrust\n" +
 		prefix + "doctor\n--lang\nrust\n" + prefix + "doctor\n--languages\n"
 	if err != nil || string(args) != want {

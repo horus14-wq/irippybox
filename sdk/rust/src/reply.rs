@@ -131,6 +131,11 @@ pub struct LanguageInfo {
     pub jupyter_client: Option<String>,
     /// Evcxr version, when known.
     pub evcxr: Option<String>,
+    /// iXGo version, when known.
+    pub ixgo: Option<String>,
+    /// Packages compiled into the selected Go worker.
+    #[serde(default)]
+    pub packages: Vec<String>,
     /// Mojo kernel version, when known.
     pub mojokernel: Option<String>,
     /// Node executable hosting the TypeScript compiler.

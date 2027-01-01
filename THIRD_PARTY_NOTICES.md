@@ -19,6 +19,12 @@ are in `licenses/rust/`. See `COPYRIGHT-library.html` for the terms that apply
 to individual Rust library components. The runtime notices are listed
 separately from Cargo dependencies in `DEPENDENCIES.json`.
 
+The optional Go worker is built on the user's machine. Its source and module
+checksums are embedded in the CLI. Setup uses Go to obtain
+[iXGo 1.3.1](https://github.com/goplus/ixgo/tree/v1.3.1) (Apache 2.0) and its
+dependencies. See `golang/go.mod` and `golang/go.sum` for the module versions.
+Additional packages selected with `--package` are subject to their own terms.
+
 - `licenses/musl/COPYRIGHT` comes from the [musl 1.2.5 source archive](https://musl.libc.org/releases/musl-1.2.5.tar.gz).
   See [Rust's musl build recipe](https://github.com/rust-lang/rust/blob/1.100.1/src/ci/docker/scripts/musl.sh)
   for the upstream version and patches.

@@ -993,7 +993,10 @@ impl Service {
             ));
         }
         if req["op"] == "execute"
-            && crate::kernel::backend(req["language"].as_str().unwrap_or("python")) != "node"
+            && !matches!(
+                crate::kernel::backend(req["language"].as_str().unwrap_or("python")),
+                "node" | "go"
+            )
             && let Some(theirs) = req["python"].as_str()
             && let ours = interpreter()
             && theirs != ours

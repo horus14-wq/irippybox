@@ -96,6 +96,8 @@ you create it.
 Pass the same `language` option to `execute`, `executeResult`, `inspect`,
 `interrupt` and `reset`. Python is the default. JS and TS share Node and reset
 together. Julia, Rust and experimental Mojo use separate Jupyter kernels.
+For Go, run `irippybox setup --lang go --apply` and use
+`await session.execute("n := 42", { language: "go" })`.
 
 ```js
 import { withSession } from "irippybox";

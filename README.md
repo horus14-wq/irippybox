@@ -15,7 +15,7 @@
 
 irippybox gives any coding agent a persistent Python session and background shell jobs on your own machine. Use it over MCP, from the terminal or from your own programs. It doesn't replace your agent or call a model. It's the place your agents work.
 
-The [RC6 source build](GUIDE.md#from-source) adds JavaScript, TypeScript, Julia, Rust and experimental Mojo. Each language keeps its own variables except JavaScript and TypeScript, which share Node.js. The TypeScript compiler checks each TS cell before it runs.
+The [RC6 source build](GUIDE.md#from-source) adds JavaScript, TypeScript, Julia, Rust, [Go](GUIDE.md#go-cells-and-compiled-packages) and experimental Mojo. Each language keeps its own variables except JavaScript and TypeScript, which share Node.js. The TypeScript compiler checks each TS cell before it runs. Go can keep a live connection or other object from a compiled package between cells.
 
 ## Why use it
 

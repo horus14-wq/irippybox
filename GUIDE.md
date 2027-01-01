@@ -121,7 +121,7 @@ irippybox setup --lang julia --apply
 ```
 
 `doctor` alone checks the normal Python session. With `--languages`, it reports paths,
-versions, kernels and repair hints for all six languages. The command exits with status 1
+versions, kernels and repair hints for all seven languages. The command exits with status 1
 if any selected runtime is missing. Use `--lang NAME` to check just one. Diagnostics check
 dependencies without starting a REPL. Run a real cell to verify the kernel can start.
 
@@ -139,6 +139,7 @@ server, global npm installation or edits to your project's dependencies are requ
 | `ts` or `typescript` | Check Node.js and the compiler API. Set up Node if needed, then install TypeScript 6.0.3 if missing. |
 | `julia` | Use Julia on PATH or download 1.13.6 on supported platforms. Install IJulia in a separate depot. |
 | `rust` | Requires cargo and rustc. Use an existing evcxr_jupyter, download Evcxr 0.23.0 or build it with Cargo. |
+| `go` | Requires Go 1.26+ on PATH. Build a private [iXGo](https://github.com/goplus/ixgo) 1.3.1 worker. Add `--package PATH` for a compiled package. |
 | `mojo` | Experimental. Install Mojo 0.26.1.0 with mojokernel 26.1.0.post4 on Linux x86-64 or macOS ARM64. Use uv for a Python 3.12 environment. |
 
 For Julia, Rust and Mojo, setup also creates a virtual environment for the Jupyter client.
@@ -164,6 +165,8 @@ irippybox exec --lang julia 'a = [10, 32]'
 irippybox exec --lang julia 'sum(a)'
 irippybox exec --lang rust 'let x = 40;'
 irippybox exec --lang rust 'x + 2'
+irippybox exec --lang go 'n := 40'
+irippybox exec --lang go 'n + 2'
 irippybox exec --lang mojo 'var x = 40'
 irippybox exec --lang mojo 'print(x + 2)'
 irippybox inspect --lang rust
@@ -174,6 +177,62 @@ MCP `execute`, `inspect`, `interrupt` and `reset` take an optional `language` st
 All four [client SDKs](#client-sdks) can select a language and check its availability.
 Allow extra time for cold starts, package compilation and Rust dependencies.
 An SDK deadline can interrupt the kernel.
+
+### Go cells and compiled packages
+
+Set up the default worker once. A Go cell accepts declarations, statements and
+expressions. It shows printed output followed by the last expression's value.
+
+```sh
+irippybox setup --lang go --apply
+irippybox exec --lang go 'import "strings"; words := []string{"hello", "Go"}'
+irippybox exec --lang go 'strings.Join(words, ", ")'
+irippybox inspect --lang go words
+```
+
+Run from your Go module to import its pure Go packages by their usual import paths.
+iXGo interprets cells in order. If a statement fails, earlier successful statements
+and their side effects remain. A short declaration such as `n := 40` is local to
+the REPL's main function. Use `var n = 40` if a named function needs to refer to it.
+Define a type's methods before creating values of that type. Adding a method can
+change iXGo's runtime representation and require you to recreate older values.
+
+For Cgo or a package that's slow to interpret, compile the package into the worker.
+Use a local package such as `--package ./native` or a dependency already in your
+module. For example, in a fresh directory with Go and a C compiler installed,
+these commands create a disposable module and use an in-memory SQLite database.
+
+```sh
+go mod init example.org/demo
+go get github.com/mattn/go-sqlite3@v1.14.32
+irippybox setup --lang go --package github.com/mattn/go-sqlite3
+irippybox setup --lang go --package github.com/mattn/go-sqlite3 --apply
+irippybox doctor --lang go
+irippybox exec --lang go 'import "database/sql"; import _ "github.com/mattn/go-sqlite3"; db, err := sql.Open("sqlite3", ":memory:"); err'
+irippybox exec --lang go '_, err = db.Exec("CREATE TABLE t(n); INSERT INTO t VALUES(40),(2)"); err'
+irippybox exec --lang go 'var answer int; err = db.QueryRow("SELECT SUM(n) FROM t").Scan(&answer); answer'
+irippybox exec --lang go 'db.Close()'
+```
+
+The query returns `42` because the connection stays open across cells.
+For your own Cgo code, put `import "C"` in the package. The build needs a working C toolchain and any
+headers and libraries the package uses. Setup generates iXGo bindings and links
+the package into a single worker. Its `init` functions run when the worker starts.
+A native object stays in that process across cells. You can mix it with ordinary
+Go values without serializing it or rerunning prior cells.
+
+Repeat `--package` for the full set of packages in this working directory. Use
+concrete package paths from a trusted module or workspace. Setup builds in a
+private directory and uses Go's module and build caches. Rerun the same setup
+command after editing a compiled package. Unchanged builds are reused. A failed
+build leaves the previous selection in place. To return to the default worker,
+run `irippybox setup --lang go --apply` without packages in that directory.
+
+Changing the selection affects new workers. A live session keeps the old worker
+until `reset --lang go` or `stop`. Reset clears Go variables. Other languages
+and jobs keep running. Some packages use features that iXGo cannot interpret or
+export. A long session with many interpreted methods can also reach iXGo's
+method limit. Compiling those packages up front reduces that cost.
 
 ### Manual setup
 
@@ -232,6 +291,7 @@ while keeping the kernel. They do not undo earlier side effects or replay code.
 |---|---|
 | JS and TS | V8 interrupts a running loop. For asynchronous work, pass the cell's `irippyboxSignal` to APIs that accept an `AbortSignal`. |
 | Julia | The adapter requests a native kernel interrupt and waits for the kernel to become idle. |
+| Go | iXGo stops an interpreted loop and keeps earlier values. A blocked native call can require a forced stop. |
 | Rust | A loop has about two seconds to exit cooperatively. After that, Evcxr's own interrupt can discard live values. It keeps item definitions. Check `:vars` after a warning. |
 | Mojo | The pexpect REPL can exit on Ctrl-C. Long loops should check the interrupt flag. |
 
@@ -267,6 +327,9 @@ To exercise setup as well, set `IRIPPYBOX_BIN` to an absolute executable path an
 `IRIPPYBOX_RUNTIME_DIR` to a disposable absolute directory. Run
 `bash scripts/check-kernels.sh rust mojo julia` with the languages to test.
 This installs missing components and can download several hundred megabytes.
+With the same environment variables and Go 1.26+, `bash scripts/check-go.sh`
+builds and tests Go. Set `IRIPPYBOX_TEST_CGO=1` to also exercise a local Cgo
+package and the race detector on supported platforms.
 The public CI workflow has a manual run option for Apple silicon and Windows x64.
 Both test Julia and Rust. The Apple silicon run also tests Mojo. Ordinary pushes
 and release builds skip these external kernel downloads.
@@ -378,7 +441,7 @@ Setup probes the selected Python in isolation and pins its executable for the cl
 | Goal | Command |
 |---|---|
 | Check setup | `irippybox doctor` |
-| Check all six runtimes | `irippybox doctor --languages` |
+| Check all seven languages | `irippybox doctor --languages` |
 | Preview setup for one language | `irippybox setup --lang julia` |
 | Install missing components | `irippybox setup --lang julia --apply` |
 | Run a Rust cell | `irippybox exec --lang rust '6 * 7'` |

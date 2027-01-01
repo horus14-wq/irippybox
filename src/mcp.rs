@@ -633,7 +633,8 @@ fn parse_call(params: &Value) -> std::result::Result<Value, String> {
             .is_some_and(|name| crate::kernel::LANGUAGES.contains(&name))
     {
         return Err(
-            "language must be python, julia, rust, mojo, javascript (js) or typescript (ts)".into(),
+            "language must be python, julia, rust, go, mojo, javascript (js) or typescript (ts)"
+                .into(),
         );
     }
     for (key, value) in args {
@@ -851,7 +852,7 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
     let mut tools = vec![
         (
             "execute",
-            "Execute trusted code with user permissions. Python is the default. Variables persist per kernel. JavaScript and TypeScript share Node.js. Julia, Rust and experimental Mojo need local Jupyter kernels. In Python use sh(command), bg(command), jobs[id], workspace(), preview(value) and top-level await. Start servers and long commands with bg, because sh waits until the command and its background children end. Return small excerpts.",
+            "Execute trusted code with user permissions. Python is the default. Variables persist per kernel. JavaScript and TypeScript share Node.js. Go uses iXGo with optional compiled packages. Julia, Rust and experimental Mojo need local Jupyter kernels. In Python use sh(command), bg(command), jobs[id], workspace(), preview(value) and top-level await. Start servers and long commands with bg, because sh waits until the command and its background children end. Return small excerpts.",
             json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         ),
         (
@@ -876,7 +877,7 @@ fn tool_catalog(tasks: bool, ui: bool) -> Value {
         ),
         (
             "inspect",
-            "Inspect Python or Node.js state or one name. Julia and Rust support variable lists.",
+            "Inspect Python, Go or Node.js state or one name. Julia and Rust support variable lists.",
             json!({"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}),
         ),
         (

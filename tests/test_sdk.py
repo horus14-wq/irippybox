@@ -62,6 +62,8 @@ class SessionSdkTests(unittest.TestCase):
             self.assertEqual(session.execute("40 + 2", language="rust"), "hello")
             self.assertEqual(calls[-1][0][4:], ["exec", "--lang", "rust", "-"])
             self.assertEqual(calls[-1][1]["input"], "40 + 2")
+            self.assertEqual(session.execute("n := 42", language="go"), "hello")
+            self.assertEqual(calls[-1][0][4:], ["exec", "--lang", "go", "-"])
 
         argv, kwargs = calls[0]
         self.assertNotIn("print('hello')", argv)

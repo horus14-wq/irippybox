@@ -204,11 +204,19 @@ def install_jupyter(name, home, sources, request):
         run_install(home, env, interpreter, "-I", "-m", "mojokernel", "install", "--sys-prefix")
 
 
+def select_runtime(root, name, home):
+    with tempfile.NamedTemporaryFile(dir=root, delete=False) as selection:
+        selection.write(home.name.encode("ascii"))
+    try:
+        os.replace(selection.name, root / (name + ".current"))
+    finally:
+        Path(selection.name).unlink(missing_ok=True)
+
+
 def provision(name, active, request):
     root = Path(request["root"])
     sources = request["downloads"].get(name, {})
     home = Path(tempfile.mkdtemp(prefix=name + "-", dir=root))
-    pointer = root / (name + ".current")
     try:
         if name == "javascript":
             binary(sources[host()], home, "node")
@@ -219,12 +227,7 @@ def provision(name, active, request):
         report = check(name, {**active, name: home}, request["spec"])
         if not report["available"]:
             raise RuntimeError(report["reason"])
-        with tempfile.NamedTemporaryFile(dir=root, delete=False) as selection:
-            selection.write(home.name.encode("ascii"))
-        try:
-            os.replace(selection.name, pointer)
-        finally:
-            Path(selection.name).unlink(missing_ok=True)
+        select_runtime(root, name, home)
     except BaseException:
         shutil.rmtree(home, ignore_errors=True)
         raise

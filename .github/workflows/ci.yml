@@ -84,10 +84,14 @@ jobs:
           path: mairc-src
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        if: matrix.arch == 'amd64'
         with:
-          go-version-file: mairc-src/go.mod
-          cache-dependency-path: mairc-src/go.sum
+          go-version: '1.26.8'
+          cache-dependency-path: golang/go.sum
+      - name: Test Go cells, module imports and compiled packages
+        env:
+          IRIPPYBOX_RUNTIME_DIR: ${{ runner.temp }}/go-runtimes
+          IRIPPYBOX_TEST_CGO: ${{ matrix.arch == 'amd64' && '1' || '' }}
+        run: bash scripts/check-go.sh
       - name: Check private notifications, handoffs and event delivery
         if: matrix.arch == 'amd64'
         run: |
@@ -203,10 +207,13 @@ jobs:
         with:
           node-version: '22.18.0'
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        if: matrix.arch == 'arm64'
         with:
-          go-version: '1.25'
-          cache: false
+          go-version: '1.26.8'
+          cache-dependency-path: golang/go.sum
+      - name: Test Go cells and module imports
+        env:
+          IRIPPYBOX_RUNTIME_DIR: ${{ runner.temp }}/go-runtimes
+        run: bash scripts/check-go.sh
       - name: Check the Go, Rust and TypeScript clients
         if: matrix.arch == 'arm64'
         run: |
@@ -344,8 +351,13 @@ jobs:
           node-version: '22.18.0'
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: '1.25'
-          cache: false
+          go-version: '1.26.8'
+          cache-dependency-path: golang/go.sum
+      - name: Test Go cells and module imports
+        env:
+          IRIPPYBOX_RUNTIME_DIR: ${{ runner.temp }}/go-runtimes
+          CGO_ENABLED: '0'
+        run: bash scripts/check-go.sh
       - name: Check the Go, Rust and TypeScript clients
         run: |
           failed=0

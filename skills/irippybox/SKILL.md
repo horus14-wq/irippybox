@@ -13,7 +13,9 @@ description: Use irippybox to keep Python variables between commands, run long b
 
 Python is the default. Use `irippybox doctor --languages` to find installed runtimes. Preview missing dependencies with `irippybox setup --lang rust`. Adding `--apply` downloads and installs them for this user.
 
-Where installed, use `execute(language="rust", code="let x = 42;")` or `irippybox exec --lang rust 'x'`. Other choices are `julia`, experimental `mojo`, `js` and `ts`. JS and TS share variables. TS checks each cell with the TypeScript compiler before running it. Pass the same language to inspect, interrupt or reset. The helpers below are Python only.
+Where installed, use `execute(language="rust", code="let x = 42;")` or `irippybox exec --lang rust 'x'`. Other choices are `go`, `julia`, experimental `mojo`, `js` and `ts`. JS and TS share variables. TS checks each cell with the TypeScript compiler before running it. Pass the same language to inspect, interrupt or reset. The helpers below are Python only.
+
+Go uses iXGo. Import pure Go packages from a module directly. For trusted Cgo packages, preview `irippybox setup --lang go --package ./native`. Repeat `--package` for the full set. A new build takes effect at the next Go start or reset. Reset discards Go variables.
 
 For cancellable Node.js calls, pass `{signal: irippyboxSignal}`. In long Rust and Mojo loops, exit when the file named by `IRIPPYBOX_INTERRUPT` appears. An Evcxr interrupt can drop Rust values. Check `:vars` before continuing. An optional kernel that stays blocked is stopped and loses its variables. No cells are replayed.
 

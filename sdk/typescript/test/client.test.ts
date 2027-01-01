@@ -79,6 +79,8 @@ test("a language selects a kernel without exposing code in argv", async (t) => {
   `);
   assert.deepEqual(JSON.parse(await session.execute("let x = 42;", { language: "rust" })),
     [["exec", "--lang", "rust", "-"], "let x = 42;"]);
+  assert.deepEqual(JSON.parse(await session.execute("x := 42", { language: "go" })),
+    [["exec", "--lang", "go", "-"], "x := 42"]);
   const opts = { language: "ts" } as const;
   assert.deepEqual(JSON.parse((await session.inspect("-x", opts)).text)[0], ["inspect", "--lang", "ts", "--", "-x"]);
   assert.deepEqual(JSON.parse((await session.interrupt(opts)).text)[0], ["interrupt", "--lang", "ts"]);

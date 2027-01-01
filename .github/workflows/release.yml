@@ -69,7 +69,9 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" --title "$GITHUB_REF_NAME" \
             * \
-            --notes 'RC6 adds persistent JavaScript, TypeScript, Julia, Rust and experimental Mojo alongside Python. JavaScript and TypeScript share a Node.js process. TypeScript checks each cell before running it.
+            --notes 'RC6 adds persistent JavaScript, TypeScript, Julia, Rust, Go and experimental Mojo alongside Python. JavaScript and TypeScript share a Node.js process. TypeScript checks each cell before running it.
+
+          Go uses one iXGo worker per session. With Go 1.26+ installed, run `irippybox setup --lang go --apply`. Add `--package PATH` to compile trusted Cgo or other packages into the worker for this directory.
 
           Run `irippybox doctor --languages` to see which runtimes are available. Preview an install with `irippybox setup --lang julia` and add `--apply` to install missing components. The [language guide](https://github.com/horus14-wq/irippybox/blob/v0.9.0-rc6/GUIDE.md#optional-languages) covers platforms, prerequisites and manual setup.
 

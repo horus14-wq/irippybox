@@ -54,7 +54,8 @@ working directory, name, storage, profile and limits match.
 
 Use a borrowed kernel handle to select a language without affecting other calls.
 The default is Python. JavaScript and TypeScript share Node. Julia, Rust and
-experimental Mojo run in separate kernels.
+experimental Mojo run in separate kernels. For Go, run
+`irippybox setup --lang go --apply` and select `session.kernel(Language::Go)`.
 
 ```rust
 use irippybox_sdk::{Language, Result, Session};
@@ -71,7 +72,7 @@ fn main() -> Result<()> {
 ```
 
 The same handle supports `inspect`, `interrupt` and `execute_result`.
-`session.languages()` checks all six runtimes. If any are missing, match
+`session.languages()` checks all seven languages. If any are missing, match
 `Error::Rejected(reply)` to inspect `reply.languages`. Rejected cells can
 carry `interrupted` and `state_lost`.
 

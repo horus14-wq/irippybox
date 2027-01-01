@@ -4,6 +4,7 @@
 use crate::{files, kernel, profile, provision};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,12 +17,13 @@ pub enum Mode {
     Apply,
 }
 
-const NAMES: [&str; 6] = [
+const NAMES: [&str; 7] = [
     "python",
     "javascript",
     "typescript",
     "julia",
     "rust",
+    "go",
     "mojo",
 ];
 
@@ -71,6 +73,39 @@ fn selected(root: &Path, name: &str) -> Option<PathBuf> {
 /// Look up a managed runtime without creating directories on a normal call.
 pub fn active(name: &str) -> Option<PathBuf> {
     selected(&root().ok()?, name)
+}
+
+// A compiled package can run its own init functions at worker startup. Never
+// load one from another project merely because it was the last one installed.
+fn go_key() -> Result<String> {
+    let dir = env::current_dir()?.canonicalize()?;
+    let digest = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
+    Ok(format!("go_{}", &digest[..24]))
+}
+
+fn go_home(root: &Path, key: &str) -> Option<PathBuf> {
+    selected(root, key).or_else(|| selected(root, "go"))
+}
+
+pub fn go() -> Result<Command> {
+    let folder = go_home(&root()?, &go_key()?)
+        .context("Go worker missing. Run irippybox setup --lang go --apply")?;
+    Ok(Command::new(folder.join(if cfg!(windows) {
+        "irippybox-go.exe"
+    } else {
+        "irippybox-go"
+    })))
+}
+
+fn go_sources() -> Value {
+    json!({
+        "go.mod":include_str!("../golang/go.mod"),
+        "go.sum":include_str!("../golang/go.sum"),
+        "worker.go":include_str!("../golang/worker.go"),
+        "cells.go":include_str!("../golang/cells.go"),
+        "control_unix.go":include_str!("../golang/control_unix.go"),
+        "control_windows.go":include_str!("../golang/control_windows.go")
+    })
 }
 
 /// Keep the virtual environment's path, including its interpreter symlink.
@@ -153,8 +188,12 @@ fn bootstrap(root: &Path) -> Result<()> {
 }
 
 /// Check one or all languages, or provision one on an explicit setup request.
-pub fn run(language: Option<&str>, mode: Mode) -> Result<Value> {
+pub fn run(language: Option<&str>, mode: Mode, packages: &[String]) -> Result<Value> {
     profile::scope()?;
+    ensure!(
+        packages.is_empty() || language == Some("go"),
+        "--package requires --lang go"
+    );
     ensure!(
         profile::name() == "developer",
         "Optional language diagnostics and setup require the developer profile. Use doctor to check restricted Python."
@@ -195,15 +234,24 @@ pub fn run(language: Option<&str>, mode: Mode) -> Result<Value> {
             }));
         }
     }
+    let key = go_key()?;
     let active: serde_json::Map<_, _> = NAMES
         .into_iter()
-        .filter_map(|name| selected(&root, name).map(|path| (name.to_owned(), json!(path))))
+        .filter_map(|name| {
+            let home = if name == "go" {
+                go_home(&root, &key)
+            } else {
+                selected(&root, name)
+            };
+            home.map(|path| (name.to_owned(), json!(path)))
+        })
         .collect();
     let input = json!({
-        "program": concat!(include_str!("../python/installer.py"), "\n", include_str!("../python/languages.py")),
+        "program": concat!(include_str!("../python/installer.py"), "\n", include_str!("../python/go_setup.py"), "\n", include_str!("../python/languages.py")),
         "spec": include_str!("../python/kernel_spec.py"),
         "downloads": serde_json::from_str::<Value>(include_str!("../python/runtime_downloads.json"))?,
         "root":root, "active":active, "names":NAMES, "language":language,
+        "go_key":key, "go_sources":go_sources(), "packages":packages,
         "mode": match mode { Mode::Check => "check", Mode::Preview => "preview", Mode::Apply => "apply" },
         "installed_python":installed_python
     });
