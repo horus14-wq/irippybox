@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -18,8 +19,9 @@ const launcher = process.platform === "win32" ? readFileSync(execFileSync(
 /** Exercise process boundaries without connecting to any daemon or chat service. */
 function cli(t: TestContext, source: string, timeoutMs?: number): Session {
   const cwd = mkdtempSync(join(tmpdir(), "irippybox-transport-"));
-  // Windows removes no folder that is in use, and a killed program needs a moment to end.
-  t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  // A killed launcher can still own the directory on Windows. Async removal
+  // retries even an initial EBUSY while allowing the child to finish closing.
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const script = join(cwd, "local cli.mjs");
   const binary = launcher ? join(cwd, "local cli.exe") : script;
   if (launcher) {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -11,7 +12,7 @@ const binary = process.env.IRIPPYBOX_BIN || (existsSync(debug) ? debug : "irippy
 function workspace(t: TestContext) {
   // The name is short because the path of a socket has a limit.
   const cwd = mkdtempSync(join(tmpdir(), "node-"));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   // Do not inherit any routes, storage, client configuration or MCP settings.
   const env = { HOME: cwd, PATH: process.env.PATH, IRIPPYBOX_PYTHON: process.env.IRIPPYBOX_PYTHON };
   const data = join(cwd, "AppData");
