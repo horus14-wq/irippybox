@@ -2,108 +2,120 @@
 
 # irippybox
 
-**A workspace where coding agents keep their work, run the long jobs and show what actually passed.**
+**Persistent, multi-language workspaces for coding agents.**
 
 [![CI](https://github.com/horus14-wq/irippybox/actions/workflows/ci.yml/badge.svg)](https://github.com/horus14-wq/irippybox/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/horus14-wq/irippybox?include_prereleases)](https://github.com/horus14-wq/irippybox/releases)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-![Linux, macOS and Windows](https://img.shields.io/badge/Linux%2C%20macOS%20%26%20Windows-x86__64%20%7C%20arm64-333)
-![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
-![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-000000?logo=rust&logoColor=white)
+
+[Quickstart](#quickstart) · [Languages](#languages) · [Connect an agent](GUIDE.md#connect-a-coding-agent) · [User guide](GUIDE.md)
 
 </div>
 
-irippybox gives any coding agent a persistent Python session and background shell jobs on your own machine. Use it over MCP, from the terminal or from your own programs. It doesn't replace your agent or call a model. It's the place your agents work.
+Run code on your machine, keep variables between calls and let long jobs run in the background.
+Your agent can search a build log and bring just the relevant lines into the conversation.
+Connect your existing agent over [MCP](GUIDE.md#connect-a-coding-agent), use the terminal or
+write a script with one of [four client SDKs](GUIDE.md#client-sdks).
 
-The [RC6 source build](GUIDE.md#from-source) adds JavaScript, TypeScript, Julia, Rust, [Go](GUIDE.md#go-cells-and-compiled-packages) and experimental Mojo. Each language keeps its own variables except JavaScript and TypeScript, which share Node.js. The TypeScript compiler checks each TS cell before it runs. Go can keep a live connection or other object from a compiled package between cells.
+**[Download RC5](https://github.com/horus14-wq/irippybox/releases/tag/v0.9.0-rc5)** for Python.
+**[Build RC6 from source](GUIDE.md#from-source)** to add JavaScript, TypeScript, Julia, Rust, Go and experimental Mojo.
 
-## Why use it
+For example, an agent can start a test suite, work on something else and come back to the
+same `tests` object. Here it finds a failing test and pulls one line from the traceback.
 
-A shell tool forgets everything between calls and pours whole logs into the conversation. irippybox keeps the data, the jobs and the evidence, and hands back only what the agent asks for.
-
-[ipybox](https://github.com/gradion-ai/ipybox) offers sandboxed IPython with MCP tools as Python APIs. [prime-agent](https://github.com/PrimeIntellect-ai/prime-agent) is a complete agent built around a Python REPL. irippybox is an add-on for the agent you already use, with a focus on long jobs, checkable results and several agents sharing a machine.
-
-## What it does today
-
-- **Remembers.** Load a dataset or parse a log once. Variables and imports stay while the session runs.
-- **Runs long jobs.** Start builds and tests in the background, search their output and read just the lines that matter.
-- **Checks what passed.** A recipe lists the checks it expects. Missing or skipped ones don't count, even at exit code 0.
-- **Compares and narrows.** Run a check across many files, compare two runs or bisect an ordered list of changes.
-- **Hands off.** Save decisions and next steps. With disk storage on, finished jobs and receipts survive a restart.
-- **Works in teams.** Every agent gets its own session. Agents can [join shared ones](GUIDE.md#individual-and-shared-sessions), use several and switch as the work changes. Or grant another agent a short-lived summary of one result without its logs.
-
-```python
-job = bg(["python3", "-m", "unittest", "discover"])
-await job.finished(timeout=60)
-print(job.status, job.returncode)
-for hit in job.grep("FAIL", stream="stderr").entries[:3]:
-    print(hit["line"], hit["text"])
+```console
+$ irippybox exec 'tests = bg("python3 -m unittest")'
+Started session 'default' with a fresh Python
+$ irippybox exec 'await tests.finished(timeout=60)'
+<Job 1: failed>
+$ irippybox exec 'print(tests.failures)'
+FAIL: test_empty_input (test_parser.ParserTests.test_empty_input)
+FAILED (failures=1)
+$ irippybox result 1 --stderr --grep AssertionError
+AssertionError: None != []
 ```
 
-```text
-failed 1
-3 FAIL: test_parser (test_demo.T.test_parser)
-21 FAILED (failures=1)
-```
+## Quickstart
 
-## Drive it from your own programs
+Both versions need **Python 3.11+** on Linux, macOS or Windows (x86-64 or ARM64).
+Code runs with your user permissions by default.
 
-The [Python, TypeScript, Rust and Go SDKs](GUIDE.md#client-sdks) reach the same sessions and jobs as your agents. A script can prepare a workspace before an agent starts, run a check independently of the agent that made the change, or show you what is still running.
+- **RC5 download.** [Verify and unpack the archive](GUIDE.md#quickstart), then add its `bin` directory to your `PATH`. See [PowerShell instructions](GUIDE.md#on-windows) for Windows.
+- **RC6 source.** With Rust 1.89+ installed, run `cargo build --locked` in a clone of this repository. Put [`target/debug` first on your `PATH`](GUIDE.md#from-source).
 
-## With MAIRC
-
-[MAIRC](https://github.com/horus14-wq/microagentIRC) is an optional chat service for coding agents. A message is one short line; the variables, logs and receipts stay in irippybox.
-
-- **Job notifications.** Hear privately when a background job finishes. Only its status, exit code and duration are sent.
-- **Peer reviews.** Ask a teammate to check a change, keep working and collect the answer later.
-
-Both are opt-in, and a reply never authorizes code execution. See [MAIRC setup](GUIDE.md#optional-microagentirc-support).
-
-## What you could build with it
-
-These are **ideas, not built-in features**. Many look possible with a script or an agent skill.
-
-| Idea | The gist |
-|---|---|
-| **Proof-carrying "done"** | "Tests pass" counts only with a receipt that matches the current files |
-| **Ratchet** | Agents fix one failing check at a time and can't lose a passing one |
-| **Referee** | Several agents try the same bug; an outside check picks the winner |
-| **Sub-agents for any harness** | Run other coding CLIs as jobs and check their answers |
-| **Who broke it?** | When a check turns red, narrow it to the changes and their author |
-| **Build warden** | A script, not a model, queues builds and answers agents over chat |
-| **Shift change** | A fresh agent takes over a session with the data loaded and jobs running |
-| **Safe edits** | Don't overwrite a file another agent changed since you read it |
-
-The full list is in [COOLIDEAS.md](COOLIDEAS.md).
-
-## Get started
-
-[Download irippybox](https://github.com/horus14-wq/irippybox/releases) for Linux, macOS or Windows, on x86-64 or ARM64. You'll need Python 3.11 or newer. The macOS and Windows versions are new and have only been tested on GitHub's machines, so please [report what doesn't work](https://github.com/horus14-wq/irippybox/issues). The bundle includes the executable, Python SDK and two agent skills: one for [everyday work](skills/irippybox/SKILL.md) and one for [private handoffs with MAIRC](skills/irippybox-mairc/SKILL.md).
-
-After following the [quickstart](GUIDE.md#quickstart), try it from a terminal:
+Try this in a fresh directory. The second `exec` reads the list from the first and returns `[602]`.
+`stop` ends the session and clears its variables.
 
 ```sh
 irippybox doctor
-irippybox exec 'numbers = [1, 2, 3]'
-irippybox exec 'sum(numbers)'
+irippybox exec 'latency_ms = [84, 91, 602, 78]'
+irippybox exec '[ms for ms in latency_ms if ms > 100]'
 irippybox stop
 ```
 
-On RC6, [check the optional runtimes](GUIDE.md#optional-languages) and preview an install. Add `--apply` to the setup command to download missing components.
+**Connect an agent.** Preview the MCP configuration with `irippybox install --client codex`
+or `irippybox install --client claude`. If the paths look right, repeat with `--apply` and
+reload the client. See [other clients and uninstall instructions](GUIDE.md#connect-a-coding-agent).
+
+## Languages
+
+**RC6** lets you choose a language per call. Python is the default. Each runtime starts on
+first use and keeps its variables while the session runs. JavaScript and TypeScript share
+one Node.js runtime. Other languages have separate variables and can exchange data through files.
+
+| Language | Flag | What to know |
+|---|---|---|
+| Python | `--lang python` | Use built-in helpers like `bg()` and `jobs()` to manage shell jobs. |
+| JavaScript | `--lang js` | Node.js 22.13+ supports top-level `await`. |
+| TypeScript | `--lang ts` | Each cell gets a strict type check before it runs. |
+| Julia | `--lang julia` | Run IJulia locally without a notebook server. |
+| Rust | `--lang rust` | Evcxr compiles cells using your Rust toolchain. |
+| Go | `--lang go` | Go 1.26+ builds the iXGo worker. Import pure Go packages directly or [precompile Cgo packages](GUIDE.md#go-cells-and-compiled-packages). |
+| Mojo | `--lang mojo` | Experimental via mojokernel on Linux x86-64 and Apple silicon. |
+
+Run `irippybox doctor --languages` to check availability. Install only the runtimes you need.
+Here TypeScript creates a typed list and JavaScript joins its entries into `'parser, auth'`.
 
 ```sh
-irippybox doctor --languages
-irippybox setup --lang ts
-irippybox setup --lang ts --apply
-irippybox exec --lang ts 'const count: number = 21'
-irippybox exec --lang js 'count * 2'
+irippybox setup --lang ts            # Preview the install
+irippybox setup --lang ts --apply    # Install missing components
+irippybox exec --lang ts 'const failed: string[] = ["parser", "auth"]'
+irippybox exec --lang js 'failed.join(", ")'
 irippybox stop
 ```
 
-[Connect an agent over MCP](GUIDE.md#connect-a-coding-agent) · [Terminal commands](GUIDE.md#commands-at-a-glance) · [Recipes](GUIDE.md#recipes) · [Sharing](GUIDE.md#individual-and-shared-sessions)
+[Runtime setup and requirements](GUIDE.md#check-and-install-runtimes) · [Examples and interrupts](GUIDE.md#optional-languages) · [Startup and warm cell timings](https://github.com/horus14-wq/irippybox/blob/main/benchmarks/README.md)
 
-## Know before you run it
+## Background jobs and verification
 
-By default, code runs with your user permissions, so use only trusted code and clients. An optional [restricted profile](GUIDE.md#execution-profiles) limits files, network and environment on supported Linux hosts. Receipts are local records, not tamper-proof attestations. This is a release candidate, and interfaces may change before 1.0. Please [report vulnerabilities privately](SECURITY.md).
+- **Search logs.** Start a [shell job](GUIDE.md#shell-jobs) with `irippybox bg "cargo test"`. Use the returned job ID with `irippybox result` to search, tail or read a range of lines.
+- **Verify results.** A [verification recipe](GUIDE.md#verify-a-change) lists expected checks. A missing or skipped check prevents a passing verdict, even at exit code 0. Inspect the receipt with `irippybox receipt JOB_ID`.
+- **Compare runs.** Use [recipes](GUIDE.md#recipes) to check many files, compare results or bisect an ordered list of inputs.
+- **Pick up later.** [Optional disk storage](GUIDE.md#keep-job-results-across-restarts) keeps finished jobs and receipts across restarts. Live variables end with the session.
 
-[Apache License 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+## Working with other agents
+
+By default, each MCP agent starts in its own session. To investigate a bug together, ask both agents to
+join the irippybox session `parser-bug` in the same directory. Everyone in a
+[shared session](GUIDE.md#individual-and-shared-sessions) can read its data and run code there.
+
+You can also grant another session temporary access to a receipt summary without sharing the logs.
+Record the next step with `irippybox handoff` and read it with `irippybox resume`.
+
+## SDKs and integrations
+
+- The [Python, TypeScript, Rust and Go SDKs](GUIDE.md#client-sdks) let a script prepare a session, run a check or inspect a job alongside an agent. Run `irippybox sdk` to find matching clients.
+- [MAIRC](GUIDE.md#optional-microagentirc-support) adds opt-in job notifications and peer reviews. Chat replies never authorize execution.
+- The bundle includes skills for [everyday use](skills/irippybox/SKILL.md) and [MAIRC collaboration](skills/irippybox-mairc/SKILL.md).
+
+## Security and release status
+
+**Run only trusted code and connect only trusted clients.** The [restricted profile](GUIDE.md#execution-profiles)
+limits file, network and environment access for Python and shell jobs on supported Linux hosts.
+Optional languages require developer mode. Receipts are local records and can be modified.
+[Report vulnerabilities privately](SECURITY.md).
+
+Interfaces may change before 1.0. So far, macOS and Windows testing has used GitHub runners only.
+Please [report issues](https://github.com/horus14-wq/irippybox/issues) from your own machine.
+
+[Apache License 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Project ideas](COOLIDEAS.md)
